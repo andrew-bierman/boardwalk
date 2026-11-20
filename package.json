@@ -1,0 +1,56 @@
+{
+  "name": "board-cloudflare",
+  "version": "0.1.0",
+  "description": "Run Vercel Board on Cloudflare — a Board Backend backed by SQLite Durable Objects.",
+  "type": "module",
+  "license": "MPL-2.0",
+  "author": "Andrew Bierman",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/andrew-bierman/board-cloudflare.git"
+  },
+  "keywords": [
+    "cloudflare",
+    "durable-objects",
+    "cloudflare-workers",
+    "vercel-board",
+    "vercel",
+    "board",
+    "backend",
+    "ai-agents",
+    "agent-orchestration",
+    "coding-agents"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "templates",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "conformance": "bun run scripts/conformance.ts",
+    "receipt:workerd": "bun run scripts/receipt-workerd.ts",
+    "build": "tsdown",
+    "prepublishOnly": "bun check && bun test && bun run build",
+    "fmt:check": "bun fmt --check"
+  },
+  "dependencies": {
+    "@vercel/board": "0.53.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20260830.1",
+    "@types/bun": "1.4.4",
+    "tsdown": "0.23.7",
+    "wrangler": "4.151.3"
+  }
+}

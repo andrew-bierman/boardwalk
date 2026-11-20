@@ -1,0 +1,180 @@
+/**
+ * The workerd receipt: proves the real-runtime behaviors the bun:sqlite shim structurally
+ * cannot — `board()` serving under workerd, exact status codes crossing the Worker→DO
+ * boundary, an SSE frame arriving, and a stream reconnecting from its cursor after a DO
+ * restart. It shells out to the `wrangler dev` CLI (as a Node process — wrangler's
+ * programmatic APIs hang or miswire under the Bun runtime) against `templates/worker/`
+ * and writes evidence/workerd-0.1.0.json.
+ *
+ * Construction gate (current): the template mounts an inline stub that refuses every
+ * protocol method with its family's 501, and the receipt proves the runtime facts
+ * everything else leans on — board() imports and serves under workerd, an authenticated
+ * request reaches the backend, and the verifier fails closed. The 409 crossing, SSE, and
+ * restart cases arrive with the real backend (they extend this script).
+ *
+ * Flags: `--json out=<path>` writes the receipt JSON to `path` (default evidence/).
+ */
+import { mkdirSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+const evidenceDir = new URL("../evidence/", import.meta.url);
+const defaultReceiptPath = new URL("workerd-0.1.0.json", evidenceDir);
+const templateDir = fileURLToPath(
+  new URL("../templates/worker/", import.meta.url),
+);
+const wranglerBin = fileURLToPath(
+  new URL("../node_modules/wrangler/bin/wrangler.js", import.meta.url),
+);
+const DEV_VARS = "BOARD_TOKEN=receipt-test-token\n";
+
+const parseOut = (argv: readonly string[]): URL => {
+  for (const arg of argv) {
+    if (arg.startsWith("--json out=")) {
+      const out = arg.slice("--json out=".length).trim();
+      if (out === "") break;
+      return out.startsWith("/")
+        ? new URL(`file://${out}`)
+        : new URL(out, evidenceDir);
+    }
+  }
+  return defaultReceiptPath;
+};
+
+type Check = { name: string; ok: boolean; detail: string };
+
+/** Waits until wrangler's stdout says Ready (or the deadline passes). */
+const waitUntilReady = async (
+  stream: ReadableStream<Uint8Array>,
+  deadlineMs: number,
+): Promise<boolean> => {
+  const decoder = new TextDecoder();
+  const reader = stream.getReader();
+  let text = "";
+  const deadline = Date.now() + deadlineMs;
+  while (Date.now() < deadline) {
+    const chunk = await Promise.race([
+      reader.read(),
+      new Promise<"timeout">((resolve) =>
+        setTimeout(
+          () => resolve("timeout"),
+          Math.max(deadline - Date.now(), 250),
+        ),
+      ),
+    ]);
+    if (chunk === "timeout") break;
+    if (chunk.done) break;
+    text += decoder.decode(chunk.value, { stream: true });
+    if (text.includes("Ready on") || text.includes("Listening at")) {
+      reader.releaseLock();
+      return true;
+    }
+  }
+  reader.releaseLock();
+  return false;
+};
+
+type Proc = ReturnType<typeof Bun.spawn>;
+
+const run = async (): Promise<void> => {
+  const receiptPath = parseOut(process.argv.slice(2));
+  const checks: Check[] = [];
+  const startedAt = new Date().toISOString();
+  const port = 18790;
+  const base = `http://127.0.0.1:${port}`;
+  let proc: Proc | null = null;
+
+  const record = (name: string, ok: boolean, detail = ""): void => {
+    checks.push({ name, ok, detail });
+    console.log(`  ${ok ? "✓" : "✗"} ${name}${detail ? ` — ${detail}` : ""}`);
+  };
+
+  // wrangler dev forwards worker vars from .dev.vars (not the shell environment); the
+  // receipt writes a disposable one so the verifier's credential exists in dev.
+  await Bun.write(`${templateDir}.dev.vars`, DEV_VARS);
+  try {
+    proc = Bun.spawn(
+      ["node", wranglerBin, "dev", "--port", String(port), "--ip", "127.0.0.1"],
+      {
+        cwd: templateDir,
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, WRANGLER_SEND: "false" },
+      },
+    );
+    const ready = await waitUntilReady(proc.stdout as ReadableStream<Uint8Array>, 60_000);
+    if (!ready) {
+      const stderr = await new Response(proc.stderr as ReadableStream<Uint8Array>).text();
+      record("wrangler dev started", false, stderr.slice(-600));
+    } else {
+      // wrangler's outer server answers 503 until the user worker is actually serving.
+      let discovery: Response;
+      let attempts = 0;
+      do {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        discovery = await fetch(`${base}/`);
+        attempts += 1;
+      } while (discovery.status === 503 && attempts < 25);
+
+      // 1. Discovery: board() imports and serves under workerd — the runtime fact.
+      const discoveryBody = (await discovery
+        .json()
+        .catch(() => null)) as Record<string, unknown> | null;
+      record(
+        "discovery",
+        discovery.status === 200 &&
+          typeof discoveryBody?.version === "string" &&
+          typeof discoveryBody?.url === "string",
+        `status ${discovery.status} after ${attempts} polls`,
+      );
+
+      // 2. An authenticated request reaches the backend: the stub refuses a task read
+      //    with 501 no_tasks, which proves auth passed AND the backend was consulted.
+      const tasks = await fetch(`${base}/tasks`, {
+        headers: { authorization: "Bearer receipt-test-token" },
+      });
+      const tasksBody = (await tasks.json().catch(() => null)) as {
+        error?: { code?: string };
+      } | null;
+      record(
+        "authenticated request reaches the backend",
+        tasks.status === 501 && tasksBody?.error?.code === "no_tasks",
+        `status ${tasks.status} code ${tasksBody?.error?.code ?? "none"}`,
+      );
+
+      // 3. Fail closed: the same request without the token answers 401.
+      const unauthed = await fetch(`${base}/tasks`);
+      record(
+        "unauthenticated request answers 401",
+        unauthed.status === 401,
+        `status ${unauthed.status}`,
+      );
+    }
+  } catch (error) {
+    record("workerd runtime started", false, String(error));
+  } finally {
+    proc?.kill();
+    await Bun.write(`${templateDir}.dev.vars`, "").catch(() => {});
+  }
+
+  const receipt = {
+    backend: "board-cloudflare (construction gate — stub template)",
+    suite: "scripts/receipt-workerd.ts",
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    ok: checks.every((check) => check.ok),
+    checks,
+  };
+
+  const directory = new URL(".", receiptPath);
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`);
+
+  console.log(`  receipt: ${receiptPath.pathname}`);
+  console.log(`  ok: ${receipt.ok}`);
+  process.exitCode = receipt.ok ? 0 : 1;
+};
+
+run().catch((error: unknown) => {
+  console.error("board-cloudflare workerd receipt crashed:", error);
+  process.exit(1);
+});

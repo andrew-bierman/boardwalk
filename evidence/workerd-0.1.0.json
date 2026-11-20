@@ -1,0 +1,24 @@
+{
+  "backend": "board-cloudflare (construction gate — stub template)",
+  "suite": "scripts/receipt-workerd.ts",
+  "startedAt": "2026-11-20T15:19:25.758Z",
+  "finishedAt": "2026-11-20T15:19:27.122Z",
+  "ok": true,
+  "checks": [
+    {
+      "name": "discovery",
+      "ok": true,
+      "detail": "status 200 after 1 polls"
+    },
+    {
+      "name": "authenticated request reaches the backend",
+      "ok": true,
+      "detail": "status 501 code no_tasks"
+    },
+    {
+      "name": "unauthenticated request answers 401",
+      "ok": true,
+      "detail": "status 401"
+    }
+  ]
+}
