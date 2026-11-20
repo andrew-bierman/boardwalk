@@ -1,0 +1,195 @@
+/**
+ * The Durable Object's importable core: the JSON protocol that crosses the
+ * Worker→DO boundary, and the assembly of the real backend over the runtime's
+ * `ctx.storage`.
+ *
+ * Everything here runs anywhere — under Bun (the tests inject a transport backed
+ * by `handleBackendRequest` over the shim store) and inside workerd (the DO class
+ * in board-do.ts is a thin wrapper around it). Only board-do.ts names
+ * `cloudflare:workers`, which exists solely inside workerd.
+ */
+import {
+  type Backend,
+  type Caller,
+  type Method,
+  HttpError,
+} from "@vercel/board";
+import { createBackend } from "../backend.ts";
+import type { SqlRow, Storage } from "../storage/interface.ts";
+
+/** Every protocol method, by name, as Board's own routing lists them. */
+export const METHODS: readonly Method[] = [
+  "discovery",
+  "me",
+  "channels",
+  "createChannel",
+  "actors",
+  "channelMessages",
+  "threads",
+  "message",
+  "post",
+  "posted",
+  "edit",
+  "delete",
+  "react",
+  "label",
+  "schedule",
+  "schedules",
+  "cancelSchedule",
+  "tasks",
+  "createTask",
+  "createTasks",
+  "createdTasks",
+  "claimReadyTask",
+  "claimTask",
+  "renewTask",
+  "releaseTask",
+  "completeTask",
+  "failTask",
+  "blockTask",
+  "unblockTask",
+  "reopenTask",
+  "assignTask",
+  "setTaskNeeds",
+  "cancelTask",
+  "grants",
+  "createGrant",
+  "createGrants",
+  "updateGrant",
+  "explain",
+  "revokeGrant",
+  "schemas",
+  "schema",
+  "createSchema",
+  "upload",
+  "attachment",
+  "uploadStart",
+  "uploadFinish",
+  "watchers",
+  "register",
+  "matches",
+  "ack",
+  "events",
+  "syncImport",
+  "syncReceipt",
+  "syncThread",
+  "syncFind",
+  "syncCopies",
+  "inboxPush",
+  "inboxNext",
+  "inboxAck",
+  "inbox",
+  "typing",
+  "readSource",
+  "joinSource",
+  "synced",
+  "linked",
+];
+
+const METHOD_NAMES: ReadonlySet<string> = new Set<string>(METHODS);
+
+/** One request crossing the Worker→DO boundary, as the wire carries it. */
+export interface BackendRequest {
+  method: Method;
+  caller: Caller;
+  input: unknown;
+}
+
+/** A backend method's failure, serialized: HttpError's exact semantics, flat. */
+export interface ErrorAnswer {
+  ok: false;
+  status: number;
+  code: string;
+  message: string;
+  hint?: string;
+}
+
+/** What the DO answers for one request: the method's output, or the error flat. */
+export type BackendAnswer = { ok: true; output: unknown } | ErrorAnswer;
+
+const isMethod = (value: unknown): value is Method =>
+  typeof value === "string" && METHOD_NAMES.has(value);
+
+/**
+ * Answers one boundary request against a backend: invokes the named method with
+ * the reconstructed caller and a signal, and returns the output as-is, or the
+ * thrown HttpError flattened to `{ ok: false, status, code, message, hint? }`.
+ * A method that throws anything else is the bug R4 names: it flattens to 500
+ * `internal` here rather than escaping the protocol as a foreign object.
+ */
+export async function handleBackendRequest(
+  backend: Backend,
+  request: BackendRequest,
+  signal: AbortSignal = new AbortController().signal,
+): Promise<BackendAnswer> {
+  const handler = isMethod(request.method)
+    ? (backend[request.method] as
+        | ((
+            caller: Caller,
+            input: unknown,
+            signal: AbortSignal,
+          ) => Promise<unknown>)
+        | undefined)
+    : undefined;
+  if (typeof handler !== "function") {
+    return {
+      ok: false,
+      status: 501,
+      code: "not_supported",
+      message: `this backend keeps nothing here, so ${String(request.method)} is refused`,
+    };
+  }
+  try {
+    return {
+      ok: true,
+      output: await handler(request.caller, request.input, signal),
+    };
+  } catch (error) {
+    if (error instanceof HttpError) {
+      const answer: ErrorAnswer = {
+        ok: false,
+        status: error.status,
+        code: error.code,
+        message: error.message,
+      };
+      if (error.hint !== undefined) answer.hint = error.hint;
+      return answer;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: false, status: 500, code: "internal", message };
+  }
+}
+
+/**
+ * The slice of the Durable Object runtime the core reads: the SQLite storage
+ * `ctx.storage` presents. Structural, so the DO class passes its `ctx` as-is
+ * and no test needs the workerd types to assemble the same shape.
+ */
+export interface DoStorageContext {
+  storage: {
+    sql: {
+      exec(query: string, ...bindings: unknown[]): { toArray(): unknown[] };
+    };
+    transactionSync<T>(callback: () => T): T;
+  };
+}
+
+/** The DO's `ctx.storage` as this package's Storage seam, mapped one-to-one. */
+export function storageFromContext(context: DoStorageContext): Storage {
+  const sql = context.storage.sql;
+  return {
+    sql: {
+      exec: (query, ...bindings) => {
+        const rows = sql.exec(query, ...bindings).toArray();
+        return { toArray: () => rows as SqlRow[] };
+      },
+    },
+    transactionSync: <T>(callback: () => T): T =>
+      context.storage.transactionSync(callback),
+  };
+}
+
+/** The real backend, assembled over the Durable Object's own storage. */
+export function createDoBackend(context: DoStorageContext): Backend {
+  return createBackend({ storage: storageFromContext(context) });
+}

@@ -1,3 +1,4 @@
-// The package root re-exports the public surface: `cf()` and its option types.
-// The real surface lands with the Worker-mount unit; until then the package builds.
-export {};
+// The package root: `cf()` and its option types, and nothing else — the
+// board-beads convention of a minimal export surface.
+export { cf } from "./cf.ts";
+export type { CfBinding, CfObjectStub, CfOptions, CfTransport } from "./cf.ts";
