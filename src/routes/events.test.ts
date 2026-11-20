@@ -1,0 +1,370 @@
+import { describe, expect, test } from "bun:test";
+import type { Caller } from "@vercel/board";
+import { createEventsRoutes, type EventsMethod } from "./events.ts";
+import { createWaiters, type Waiters } from "../events/waiters.ts";
+import type { AuthorBlob } from "../model/types.ts";
+import { ShimStorage } from "../storage/shim.ts";
+import { BoardStore } from "../store/store.ts";
+
+const AUTHOR: AuthorBlob = {
+  by: { actor: "ada", principal: "prj_1", profile: null },
+  view: { kind: "person", handle: "ada", name: "Ada", avatar: null },
+};
+
+const CALLER: Caller = { self: null, origin: {} };
+
+/** The cadence the tests run at: the default 500 ms is for production. */
+const CADENCE_MS = 20;
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+interface Fixture {
+  store: BoardStore;
+  waiters: Waiters;
+  events: EventsMethod;
+  head(): string;
+  /** Points the commit wake at another registry — a restart's hand-off. */
+  rewire(registry: Waiters): void;
+}
+
+function makeFixture(waitersOverrides: { maxWaiters?: number } = {}): Fixture {
+  const store = new BoardStore(new ShimStorage(":memory:"));
+  const waiters = createWaiters({
+    cadenceMs: CADENCE_MS,
+    ...waitersOverrides,
+  });
+  let wakeTarget: Waiters = waiters;
+  store.onCommit((seqs) => wakeTarget.wake(seqs));
+  const { events } = createEventsRoutes(store, waiters);
+  return {
+    store,
+    waiters,
+    events,
+    head: () => String(store.journalHead()),
+    rewire: (registry) => {
+      wakeTarget = registry;
+    },
+  };
+}
+
+function post(store: BoardStore, text: string, channel = "dev"): string {
+  const written = store.post({ channel, text, author: AUTHOR });
+  if (!written.ok) throw new Error("fixture post failed");
+  return written.value.id;
+}
+
+function postedOf(
+  page: { events: { type: string; message?: { id: string } }[] },
+  id: string,
+): boolean {
+  return page.events.some(
+    (event) => event.type === "message.posted" && event.message?.id === id,
+  );
+}
+
+describe("the events long-poll", () => {
+  test("a write then a poll from the start answers at once, in seq order", async () => {
+    const fx = makeFixture();
+    try {
+      fx.store.createChannel("dev"); // seq 1: channel.created, no message
+      const root = post(fx.store, "one"); // seq 2
+      const made = fx.store.reply({
+        channel: "dev",
+        text: "two",
+        thread: root,
+        after: null,
+        author: AUTHOR,
+      });
+      if (!made.ok) throw new Error("fixture reply failed");
+
+      const page = await fx.events(
+        CALLER,
+        { after: "0" },
+        new AbortController().signal,
+      );
+      expect(page.events.map((event) => event.cursor)).toEqual(["1", "2", "3"]);
+      expect(page.events[0]!.type).toBe("channel.created");
+
+      const posted = page.events[1]!;
+      expect(posted.type).toBe("message.posted");
+      expect(posted.createdAt).toEqual(expect.any(String));
+      expect(posted.message?.id).toBe(root);
+      if (posted.type !== "message.posted")
+        throw new Error("not a posted event");
+      // The payload reads as clients see it: ids are refs.
+      expect(posted.payload).toMatchObject({
+        channel: "dev",
+        text: "one",
+        thread: root,
+        re: null,
+        replyTo: null,
+      });
+
+      const reply = page.events[2]!;
+      expect(reply.message?.id).toBe(made.value.id);
+      expect(page.cursor).toBe("3");
+    } finally {
+      fx.store.close();
+    }
+  });
+
+  test("reading on from the page's cursor never repeats what it read", async () => {
+    const fx = makeFixture();
+    try {
+      post(fx.store, "one");
+      post(fx.store, "two");
+      const first = await fx.events(
+        CALLER,
+        { after: "0" },
+        new AbortController().signal,
+      );
+      expect(first.events).toHaveLength(2);
+      const second = await fx.events(
+        CALLER,
+        { after: first.cursor },
+        new AbortController().signal,
+      );
+      expect(second.events).toEqual([]);
+    } finally {
+      fx.store.close();
+    }
+  });
+
+  test("a long-poll with no writes answers empty after its wait", async () => {
+    const fx = makeFixture();
+    try {
+      const started = Date.now();
+      const page = await fx.events(
+        CALLER,
+        { after: fx.head(), wait: 0.3 },
+        new AbortController().signal,
+      );
+      expect(page.events).toEqual([]);
+      expect(Date.now() - started).toBeGreaterThanOrEqual(250);
+    } finally {
+      fx.store.close();
+    }
+  });
+
+  test("a write released a held poller early, with the event it waited for", async () => {
+    const fx = makeFixture();
+    try {
+      post(fx.store, "one");
+      const started = Date.now();
+      const held = fx.events(
+        CALLER,
+        { after: fx.head(), wait: 5 },
+        new AbortController().signal,
+      );
+      await sleep(50);
+      const later = post(fx.store, "while it waits"); // the commit wakes the hold
+      const page = await held;
+      expect(postedOf(page, later)).toBe(true);
+      expect(Date.now() - started).toBeLessThan(3_000);
+    } finally {
+      fx.store.close();
+    }
+  });
+
+  test("a registry lost mid-wait delays delivery, never loses it: the poller replays from its cursor", async () => {
+    const fx = makeFixture();
+    try {
+      post(fx.store, "one");
+      const held = fx.events(
+        CALLER,
+        { after: fx.head(), wait: 5 },
+        new AbortController().signal,
+      );
+      await sleep(40);
+      // The restart: the old registry (and the hold registered on it) is
+      // gone; a fresh one takes over the commit wake.
+      fx.rewire(createWaiters({ cadenceMs: CADENCE_MS }));
+      const later = post(fx.store, "after the restart"); // wakes only the new registry
+      const page = await held;
+      expect(postedOf(page, later)).toBe(true);
+    } finally {
+      fx.store.close();
+    }
+  });
+
+  test("an empty first-page cursor reads as the feed's start", async () => {
+    const fx = makeFixture();
+    try {
+      // The store's messages read answers "" when nothing was read yet;
+      // a client turning that straight into an `after` reads from 0.
+      const id = post(fx.store, "one");
+      const page = await fx.events(
+        CALLER,
+        { after: "" },
+        new AbortController().signal,
+      );
+      expect(page.events).toHaveLength(1);
+      expect(page.events[0]!.message?.id).toBe(id);
+    } finally {
+      fx.store.close();
+    }
+  });
+
+  test("omitted after reads from now; a cursor past the head clamps to it", async () => {
+    const fx = makeFixture();
+    try {
+      const id = post(fx.store, "one");
+      const fromNow = await fx.events(CALLER, {}, new AbortController().signal);
+      expect(fromNow.events).toEqual([]);
+      expect(fromNow.cursor).toBe(fx.head());
+
+      const future = await fx.events(
+        CALLER,
+        { after: "999999" },
+        new AbortController().signal,
+      );
+      expect(future.events).toEqual([]);
+      // The clamped head, so reading on can never skip the unwritten middle.
+      expect(future.cursor).toBe(fx.head());
+      expect(id).toBe("1");
+    } finally {
+      fx.store.close();
+    }
+  });
+
+  test("a garbage cursor is a 400 invalid_cursor", async () => {
+    const fx = makeFixture();
+    try {
+      await expect(
+        fx.events(
+          CALLER,
+          { after: "not-a-cursor" },
+          new AbortController().signal,
+        ),
+      ).rejects.toMatchObject({ status: 400, code: "invalid_cursor" });
+      await expect(
+        fx.events(CALLER, { after: "01" }, new AbortController().signal),
+      ).rejects.toMatchObject({ status: 400, code: "invalid_cursor" });
+    } finally {
+      fx.store.close();
+    }
+  });
+
+  test("last is 501 not_supported", async () => {
+    const fx = makeFixture();
+    try {
+      await expect(
+        fx.events(CALLER, { last: 5 }, new AbortController().signal),
+      ).rejects.toMatchObject({ status: 501, code: "not_supported" });
+    } finally {
+      fx.store.close();
+    }
+  });
+
+  test("an abort releases a held poller promptly and frees its slot", async () => {
+    const fx = makeFixture();
+    try {
+      post(fx.store, "one");
+      const controller = new AbortController();
+      const started = Date.now();
+      const held = fx.events(
+        CALLER,
+        { after: fx.head(), wait: 5 },
+        controller.signal,
+      );
+      await sleep(40);
+      controller.abort();
+      const page = await held;
+      expect(page.events).toEqual([]);
+      expect(page.cursor).toBe(fx.head());
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(fx.waiters.size).toBe(0);
+    } finally {
+      fx.store.close();
+    }
+  });
+
+  test("saturation answers the overflow a typed refusal with retry guidance, and the first hold still resolves on write", async () => {
+    const fx = makeFixture({ maxWaiters: 1 });
+    try {
+      post(fx.store, "one");
+      const head = fx.head();
+      const first = fx.events(
+        CALLER,
+        { after: head, wait: 5 },
+        new AbortController().signal,
+      );
+      await sleep(40);
+      await expect(
+        fx.events(
+          CALLER,
+          { after: head, wait: 5 },
+          new AbortController().signal,
+        ),
+      ).rejects.toMatchObject({
+        status: 503,
+        code: "events_saturated",
+        retryAfter: 30,
+      });
+
+      const later = post(fx.store, "two"); // releases the held waiter
+      const page = await first;
+      expect(postedOf(page, later)).toBe(true);
+      expect(fx.waiters.size).toBe(0);
+    } finally {
+      fx.store.close();
+    }
+  });
+
+  test("filters run against the message as it stands when the row is read", async () => {
+    const fx = makeFixture();
+    try {
+      fx.store.createChannel("other");
+      post(fx.store, "tagged", "dev");
+      const other = fx.store.post({
+        channel: "other",
+        text: "elsewhere",
+        author: AUTHOR,
+      });
+      if (!other.ok) throw new Error("fixture post failed");
+      fx.store.post({
+        channel: "dev",
+        text: "plain",
+        labels: { triage: "" },
+        author: AUTHOR,
+      });
+
+      const channel = await fx.events(
+        CALLER,
+        { after: "0", channel: "dev" },
+        new AbortController().signal,
+      );
+      // channel.created names no message, so a channel filter drops it.
+      expect(channel.events).toHaveLength(2);
+      expect(
+        channel.events.every((event) => event.message?.channel === "dev"),
+      ).toBe(true);
+
+      const labeled = await fx.events(
+        CALLER,
+        { after: "0", label: [["triage", null]] },
+        new AbortController().signal,
+      );
+      expect(labeled.events).toHaveLength(1);
+      expect(labeled.events[0]!.message?.labels).toMatchObject({ triage: "" });
+
+      const text = await fx.events(
+        CALLER,
+        { after: "0", text: "TAGGED" },
+        new AbortController().signal,
+      );
+      expect(text.events).toHaveLength(1);
+      expect(text.events[0]!.message?.text).toBe("tagged");
+
+      const by = await fx.events(
+        CALLER,
+        { after: "0", by: "nobody" },
+        new AbortController().signal,
+      );
+      expect(by.events).toEqual([]);
+    } finally {
+      fx.store.close();
+    }
+  });
+});
