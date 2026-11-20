@@ -55,6 +55,14 @@ export interface BoardStoreOptions {
   now?: () => string;
 }
 
+/**
+ * One post-commit wake: the journal sequences a successful write appended.
+ * Listeners run synchronously after the transaction boundary, never inside
+ * it and never awaited — they carry a nudge, not data: the journal rows on
+ * disk stay the only truth a listener can read them from.
+ */
+export type CommitListener = (journal: readonly number[]) => void;
+
 export interface PostInput {
   channel: string;
   text: string;
@@ -160,6 +168,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Decodes a stored author blob; null when it isn't one. */
+function decodeStoredAuthor(value: SqlValue): AuthorBlob | null {
+  const parsed = decodeStoredJson(value);
+  if (!isRecord(parsed)) return null;
+  const by = parsed.by;
+  const view = parsed.view;
+  if (!isRecord(by)) return null;
+  const actor = by.actor;
+  const principal = by.principal;
+  const profile = by.profile;
+  if (typeof actor !== "string" || typeof principal !== "string") return null;
+  if (profile !== null && typeof profile !== "string") return null;
+  if (view !== null && !isRecord(view)) return null;
+  return {
+    by: { actor, principal, profile },
+    view: (view ?? null) as AuthorBlob["view"],
+  };
+}
+
 /**
  * The board's storage core. Every byte of board state lives in the SQLite
  * storage it was built over — messages and their threads, tasks and their
@@ -170,6 +197,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  */
 export class BoardStore {
   private readonly now: () => string;
+  private readonly commitListeners = new Set<CommitListener>();
 
   constructor(
     private readonly storage: Storage,
@@ -1116,10 +1144,17 @@ export class BoardStore {
         (reply) => String(reply.id) === options.after,
       );
       start = index === -1 ? 0 : index + 1;
+      const limit = clampLimit(options.limit);
+      return this.readReplies(ordered.slice(start, start + limit));
     }
+    // Without an `after`, the read answers the thread's newest replies.
     const limit = clampLimit(options.limit);
+    return this.readReplies(ordered.slice(-limit));
+  }
+
+  /** Reads one page of replies in order, skipping rows that don't decode. */
+  private readReplies(page: { id: number }[]): MessageView[] {
     const read = this.reader();
-    const page = ordered.slice(start, start + limit);
     return page
       .map((reply) => this.readMessage(read, reply.id))
       .filter((entry): entry is { ok: true; value: MessageView } => entry.ok)
@@ -1173,42 +1208,152 @@ export class BoardStore {
     };
   }
 
+  /**
+   * One channel's feed, as the protocol's channel-messages read answers it:
+   * those after one of the channel's cursors, or — with no cursor — the newest
+   * `limit` of them, oldest first either way. The cursor is the message the
+   * page stops at; a channel with nothing in it yet starts at `"0"`.
+   */
+  channelFeed(
+    channel: string,
+    options: { after?: string; limit?: number } = {},
+  ): StoreResult<{ messages: MessageView[]; cursor: string }> {
+    let after: number | null = null;
+    if (options.after !== undefined) {
+      const decoded = decodeMessageCursor(options.after);
+      if (!decoded.ok) return refused({ code: "invalid_cursor" });
+      after = Number(decoded.value);
+    }
+    const limit = clampLimit(options.limit);
+    const rows =
+      after === null
+        ? this.storage.sql
+            .exec(
+              "SELECT id FROM messages WHERE channel = ? ORDER BY id DESC LIMIT ?",
+              channel,
+              limit,
+            )
+            .toArray()
+            .reverse()
+        : this.storage.sql
+            .exec(
+              "SELECT id FROM messages WHERE channel = ? AND id > ? ORDER BY id LIMIT ?",
+              channel,
+              after,
+              limit,
+            )
+            .toArray();
+    const ids = rows.map((row) => Number(row.id));
+    const read = this.reader();
+    const messages = ids
+      .map((id) => this.readMessage(read, id))
+      .filter((entry): entry is { ok: true; value: MessageView } => entry.ok)
+      .map((entry) => entry.value);
+    const last = ids[ids.length - 1];
+    const stopped =
+      last === undefined
+        ? after === null
+          ? "0"
+          : (options.after ?? "0")
+        : encodeMessageCursor(messageRef(last));
+    return { ok: true, value: { messages, cursor: stopped } };
+  }
+
+  /** Every author the board has seen, one entry per channel they wrote in. */
+  seenActors(): Array<{ author: AuthorBlob; channel: string }> {
+    const rows = this.storage.sql
+      .exec("SELECT DISTINCT author, channel FROM messages")
+      .toArray();
+    const seen: Array<{ author: AuthorBlob; channel: string }> = [];
+    for (const row of rows) {
+      const author = decodeStoredAuthor(row.author ?? null);
+      if (author === null) continue;
+      seen.push({ author, channel: String(row.channel) });
+    }
+    return seen;
+  }
+
   threadsPage(
-    options: { channel?: string; boundary?: string; limit?: number } = {},
+    options: {
+      channel?: string;
+      /** The boundary the page reads back before, as a page's `older` carries it. */
+      boundary?: string;
+      /** The boundary the page reads on from, as a page's `cursor` carries it. */
+      after?: string;
+      /** One thread's root, for a read held to a single thread. */
+      thread?: string;
+      /** Label conditions one of the thread's live messages must meet, all of them; null requires the label unset. */
+      labels?: ReadonlyArray<readonly [string, readonly string[] | null]>;
+      limit?: number;
+    } = {},
   ): StoreResult<ThreadsPage> {
-    let boundary: ThreadBoundary | null = null;
+    let backward: ThreadBoundary | null = null;
+    let forward: ThreadBoundary | null = null;
     if (options.boundary !== undefined) {
       const decoded = decodeThreadBoundary(options.boundary);
       if (!decoded.ok) return refused({ code: "invalid_cursor" });
-      boundary = decoded.value;
+      backward = decoded.value;
+    }
+    if (options.after !== undefined) {
+      const decoded = decodeThreadBoundary(options.after);
+      if (!decoded.ok) return refused({ code: "invalid_cursor" });
+      forward = decoded.value;
     }
     const limit = clampLimit(options.limit);
+    const ascending = forward !== null;
+    const dir = ascending ? "ASC" : "DESC";
     const where: string[] = ["m.id = m.thread"];
     const args: SqlValue[] = [];
     if (options.channel !== undefined) {
       where.push("m.channel = ?");
       args.push(options.channel);
     }
-    if (boundary) {
-      where.push("(a.activity < ? OR (a.activity = ? AND m.id < ?))");
-      args.push(boundary.updated_at, boundary.updated_at, Number(boundary.id));
+    if (options.thread !== undefined) {
+      const root = parseMessageRef(options.thread);
+      if (root === null)
+        return { ok: true, value: { threads: [], cursor: null, older: null } };
+      where.push("m.id = ?");
+      args.push(root);
     }
-    const rows = this.storage.sql
-      .exec(
-        `SELECT m.id, a.activity FROM messages m
-         JOIN (SELECT thread, MAX(COALESCE(edited_at, created_at)) AS activity FROM messages GROUP BY thread) a
-           ON a.thread = m.thread
-         WHERE ${where.join(" AND ")}
-         ORDER BY a.activity DESC, m.id DESC
-         LIMIT ?`,
-        ...args,
-        limit + 1,
-      )
-      .toArray();
-    const more = rows.length > limit;
+    if (backward) {
+      where.push("(a.activity < ? OR (a.activity = ? AND m.id < ?))");
+      args.push(backward.updated_at, backward.updated_at, Number(backward.id));
+    }
+    if (forward) {
+      where.push("(a.activity > ? OR (a.activity = ? AND m.id > ?))");
+      args.push(forward.updated_at, forward.updated_at, Number(forward.id));
+    }
+    const wanted = options.labels ?? [];
     const read = this.reader();
+    const selected =
+      wanted.length === 0
+        ? this.storage.sql
+            .exec(
+              `SELECT m.id, a.activity FROM messages m
+               JOIN (SELECT thread, MAX(COALESCE(edited_at, created_at)) AS activity FROM messages GROUP BY thread) a
+                 ON a.thread = m.thread
+               WHERE ${where.join(" AND ")}
+               ORDER BY a.activity ${dir}, m.id ${dir}
+               LIMIT ?`,
+              ...args,
+              limit + 1,
+            )
+            .toArray()
+        : this.storage.sql
+            .exec(
+              `SELECT m.id, a.activity FROM messages m
+               JOIN (SELECT thread, MAX(COALESCE(edited_at, created_at)) AS activity FROM messages GROUP BY thread) a
+                 ON a.thread = m.thread
+               WHERE ${where.join(" AND ")}
+               ORDER BY a.activity ${dir}, m.id ${dir}`,
+              ...args,
+            )
+            .toArray()
+            .filter((row) => this.threadMatches(read, Number(row.id), wanted));
+    const more = selected.length > limit;
+    const rows = selected.slice(0, limit);
     const threads: ThreadSummary[] = [];
-    for (const row of rows.slice(0, limit)) {
+    for (const row of rows) {
       const id = Number(row.id);
       const root = this.readMessage(read, id);
       if (!root.ok) continue;
@@ -1229,13 +1374,11 @@ export class BoardStore {
         last: last !== null && last.ok ? last.value : null,
       });
     }
+    const lastRow = rows[threads.length - 1];
     const lastBoundary: ThreadBoundary | null =
-      threads.length > 0
-        ? {
-            updated_at: String(rows[threads.length - 1]!.activity),
-            id: String(rows[threads.length - 1]!.id),
-          }
-        : null;
+      lastRow === undefined
+        ? null
+        : { updated_at: String(lastRow.activity), id: String(lastRow.id) };
     return {
       ok: true,
       value: {
@@ -1244,6 +1387,31 @@ export class BoardStore {
         older: more && lastBoundary ? encodeThreadBoundary(lastBoundary) : null,
       },
     };
+  }
+
+  /** Whether one of a thread's live messages carries every label condition. */
+  private threadMatches(
+    read: ReadSql,
+    thread: number,
+    wanted: ReadonlyArray<readonly [string, readonly string[] | null]>,
+  ): boolean {
+    const rows = read(
+      "SELECT deleted, labels FROM messages WHERE thread = ?",
+      thread,
+    );
+    for (const row of rows) {
+      if (row.deleted === 1) continue;
+      const parsed = decodeStoredJson(row.labels ?? null);
+      if (!isRecord(parsed)) continue;
+      const visible = labelApi.fromStoredLabels(parsed as BoardLabels);
+      const hits = wanted.every(([name, values]) => {
+        const value = visible[name];
+        if (values === null) return value === undefined;
+        return value !== undefined && values.includes(value);
+      });
+      if (hits) return true;
+    }
+    return false;
   }
 
   /** Task roots, optionally by (lease-adjusted) state, oldest first. */
@@ -1316,7 +1484,33 @@ export class BoardStore {
   }
 
   private run<C, T>(input: CommitInput<C, T>): CommitOutcome<C, T> {
-    return commit(this.storage, input, { now: this.now });
+    const outcome = commit(this.storage, input, { now: this.now });
+    if (outcome.ok && outcome.journal.length > 0)
+      this.wakeListeners(outcome.journal);
+    return outcome;
+  }
+
+  /**
+   * Registers a post-commit wake listener and answers its unsubscribe.
+   * Listeners fire after a write commits, with the journal rows it appended;
+   * one that throws is dropped — a wake never fails the write that fired it.
+   */
+  onCommit(listener: CommitListener): () => void {
+    this.commitListeners.add(listener);
+    return () => {
+      this.commitListeners.delete(listener);
+    };
+  }
+
+  /** Fires the wakes after the transaction boundary, never inside it. */
+  private wakeListeners(journal: readonly number[]): void {
+    for (const listener of [...this.commitListeners]) {
+      try {
+        listener(journal);
+      } catch {
+        // A wake is a nudge, not a write participant.
+      }
+    }
   }
 
   private guardPayload(
