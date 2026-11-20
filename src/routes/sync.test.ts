@@ -1,0 +1,762 @@
+import { describe, expect, test } from "bun:test";
+import type { VerifiedCaller } from "@vercel/board";
+import { FULL_ACCESS, compileAccess } from "@vercel/board/access";
+import { createWaiters } from "../events/waiters.ts";
+import { BoardStore } from "../store/store.ts";
+import { SyncStore } from "../store/sync-store.ts";
+import { ShimStorage } from "../storage/shim.ts";
+import { createWatchersRoutes, type WatchersRoutes } from "./watchers.ts";
+import { createSyncRoutes, type SyncRoutes } from "./sync.ts";
+
+// ── callers ───────────────────────────────────────────────────────────────
+
+const adaCaller = (): VerifiedCaller => ({
+  identity: {
+    principal: {
+      id: "prj_run",
+      kind: "deployment",
+      handle: "run",
+      expiresAt: null,
+      access: FULL_ACCESS,
+    },
+    author: { actor: "agent:ada", principal: "prj_run", profile: null },
+    actor: {
+      id: "agent:ada",
+      kind: "agent",
+      handle: "ada",
+      name: "Ada",
+      avatar: null,
+    },
+  },
+  origin: {},
+});
+
+const bobCaller = (): VerifiedCaller => ({
+  identity: {
+    principal: {
+      id: "prj_other",
+      kind: "deployment",
+      handle: "other",
+      expiresAt: null,
+      access: FULL_ACCESS,
+    },
+    author: { actor: "agent:bob", principal: "prj_other", profile: null },
+    actor: {
+      id: "agent:bob",
+      kind: "agent",
+      handle: "bob",
+      name: "Bob",
+      avatar: null,
+    },
+  },
+  origin: {},
+});
+
+const narrowedCaller = (): VerifiedCaller => ({
+  identity: {
+    principal: {
+      id: "prj_run",
+      kind: "deployment",
+      handle: "run",
+      expiresAt: null,
+      scope: "dev=read,post,sync",
+      access: FULL_ACCESS.narrow(
+        compileAccess({ dev: ["read", "post", "sync"] }),
+      ),
+    },
+    author: { actor: "agent:narrow", principal: "prj_run", profile: null },
+    actor: {
+      id: "agent:narrow",
+      kind: "agent",
+      handle: "narrow",
+      name: "Narrow",
+      avatar: null,
+    },
+  },
+  origin: {},
+});
+
+// ── fixture ───────────────────────────────────────────────────────────────
+
+interface Fixture {
+  store: BoardStore;
+  sync: SyncStore;
+  storage: ShimStorage;
+  watchers: {
+    register(
+      caller: VerifiedCaller,
+      body: Parameters<WatchersRoutes["register"]>[1],
+    ): ReturnType<WatchersRoutes["register"]>;
+  };
+  routes: {
+    syncImport(
+      caller: VerifiedCaller,
+      body: Parameters<SyncRoutes["syncImport"]>[1],
+    ): ReturnType<SyncRoutes["syncImport"]>;
+    syncReceipt(
+      caller: VerifiedCaller,
+      body: Parameters<SyncRoutes["syncReceipt"]>[1],
+    ): ReturnType<SyncRoutes["syncReceipt"]>;
+    syncThread(
+      caller: VerifiedCaller,
+      body: Parameters<SyncRoutes["syncThread"]>[1],
+    ): ReturnType<SyncRoutes["syncThread"]>;
+    syncFind(
+      caller: VerifiedCaller,
+      body: Parameters<SyncRoutes["syncFind"]>[1],
+    ): ReturnType<SyncRoutes["syncFind"]>;
+    syncCopies(
+      caller: VerifiedCaller,
+      body: Parameters<SyncRoutes["syncCopies"]>[1],
+    ): ReturnType<SyncRoutes["syncCopies"]>;
+    inboxPush(
+      caller: VerifiedCaller,
+      body: Parameters<SyncRoutes["inboxPush"]>[1],
+    ): ReturnType<SyncRoutes["inboxPush"]>;
+    inboxNext(
+      caller: VerifiedCaller,
+      body: Parameters<SyncRoutes["inboxNext"]>[1],
+    ): ReturnType<SyncRoutes["inboxNext"]>;
+    inboxAck(
+      caller: VerifiedCaller,
+      body: Parameters<SyncRoutes["inboxAck"]>[1],
+    ): ReturnType<SyncRoutes["inboxAck"]>;
+    inbox(
+      caller: VerifiedCaller,
+      body: Parameters<SyncRoutes["inbox"]>[1],
+    ): ReturnType<SyncRoutes["inbox"]>;
+    typing(
+      caller: VerifiedCaller,
+      body: Parameters<SyncRoutes["typing"]>[1],
+    ): ReturnType<SyncRoutes["typing"]>;
+    readSource(
+      caller: VerifiedCaller,
+      body: Parameters<SyncRoutes["readSource"]>[1],
+    ): ReturnType<SyncRoutes["readSource"]>;
+    joinSource(
+      caller: VerifiedCaller,
+      body: Parameters<SyncRoutes["joinSource"]>[1],
+    ): ReturnType<SyncRoutes["joinSource"]>;
+    synced(
+      caller: VerifiedCaller,
+      body: Parameters<SyncRoutes["synced"]>[1],
+    ): ReturnType<SyncRoutes["synced"]>;
+    linked(
+      caller: VerifiedCaller,
+      body: Parameters<SyncRoutes["linked"]>[1],
+    ): ReturnType<SyncRoutes["linked"]>;
+  };
+  caller: VerifiedCaller;
+}
+
+const tick = { n: 0 };
+const clock = (): string =>
+  new Date(Date.UTC(2026, 0, 1, 0, 0, 0) + tick.n++ * 1000).toISOString();
+
+const signal = (): AbortSignal => new AbortController().signal;
+
+/** The sync routes with the call's signal bound, so tests name what they pass. */
+function boundSync(routes: SyncRoutes): Fixture["routes"] {
+  return {
+    syncImport: (caller, body) => routes.syncImport(caller, body, signal()),
+    syncReceipt: (caller, body) => routes.syncReceipt(caller, body, signal()),
+    syncThread: (caller, body) => routes.syncThread(caller, body, signal()),
+    syncFind: (caller, body) => routes.syncFind(caller, body, signal()),
+    syncCopies: (caller, body) => routes.syncCopies(caller, body, signal()),
+    inboxPush: (caller, body) => routes.inboxPush(caller, body, signal()),
+    inboxNext: (caller, body) => routes.inboxNext(caller, body, signal()),
+    inboxAck: (caller, body) => routes.inboxAck(caller, body, signal()),
+    inbox: (caller, body) => routes.inbox(caller, body, signal()),
+    typing: (caller, body) => routes.typing(caller, body, signal()),
+    readSource: (caller, body) => routes.readSource(caller, body, signal()),
+    joinSource: (caller, body) => routes.joinSource(caller, body, signal()),
+    synced: (caller, body) => routes.synced(caller, body, signal()),
+    linked: (caller, body) => routes.linked(caller, body, signal()),
+  };
+}
+
+function makeFixture(): Fixture {
+  const storage = new ShimStorage(":memory:");
+  const store = new BoardStore(storage, { now: clock });
+  const sync = new SyncStore(storage, {
+    now: clock,
+    reads: {
+      eventsAfter: (after, limit) => store.eventsAfter(after, limit),
+      journalHead: () => store.journalHead(),
+      message: (id) => {
+        const read = store.getMessage(String(id));
+        return read.ok ? read.value : null;
+      },
+    },
+  });
+  const waiters = createWaiters({ cadenceMs: 20 });
+  store.onCommit((seqs) => waiters.wake(seqs));
+  const watchers = createWatchersRoutes(store, sync, waiters);
+  return {
+    store,
+    sync,
+    storage,
+    watchers: {
+      register: (caller, body) => watchers.register(caller, body, signal()),
+    },
+    routes: boundSync(createSyncRoutes(store, sync)),
+    caller: adaCaller(),
+  };
+}
+
+const author = {
+  id: "conformance:user:run",
+  handle: "conformance",
+  name: "Conformance",
+  isBot: false,
+  avatar: null as string | null,
+};
+
+const origin = {
+  channel: "conformance:run",
+  thread: "conformance:run:1",
+  subthread: null as string | null,
+  message: "1",
+  context: null as string | null,
+};
+
+/** Registers a sync for the fixture caller, as the sync checks do. */
+async function registerSync(fx: Fixture, key = "conformance"): Promise<void> {
+  await fx.watchers.register(fx.caller, {
+    watch: {},
+    sync: [{ key, platform: key }],
+  });
+}
+
+type PostImport = Extract<
+  Parameters<SyncRoutes["syncImport"]>[1],
+  { op: "post" }
+>;
+
+async function importRoot(
+  fx: Fixture,
+  extra: Partial<PostImport> = {},
+): Promise<string> {
+  const body: PostImport = {
+    op: "post",
+    author,
+    from: "conformance",
+    channel: "dev",
+    text: "conformance: from a platform",
+    labels: { conformance: "run1" },
+    noSync: true,
+    origin,
+    id: "conformance-sync-run1",
+    ...extra,
+  };
+  const imported = await fx.routes.syncImport(fx.caller, body);
+  if (imported.message === null) throw new Error("the import made no message");
+  return imported.message;
+}
+
+/** The failure a refused promise settled with, as its HttpError carries it. */
+async function refuses(
+  attempt: Promise<unknown>,
+  status: number,
+  code: string,
+): Promise<void> {
+  try {
+    await attempt;
+  } catch (error) {
+    const http = error as { status?: number; code?: string };
+    expect(http.status).toBe(status);
+    expect(http.code).toBe(code);
+    return;
+  }
+  throw new Error(`expected ${status} ${code}, and the call succeeded`);
+}
+
+// ── tests ─────────────────────────────────────────────────────────────────
+
+describe("sync routes", () => {
+  test("an import lands as its importer's profile, with its external refs readable", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const id = await importRoot(fx);
+
+    const thread = await fx.store.getMessage(id);
+    expect(thread.ok).toBe(true);
+    if (!thread.ok) throw new Error("unreadable");
+    const view = thread.value;
+    expect(view.by.actor).toBe("prj_run+conformance:user:run");
+    expect(view.by.principal).toBe("prj_run");
+    expect(view.by.profile).toBe("conformance:user:run");
+    expect(view.author?.name).toBe("Conformance");
+    expect(view.author?.via).toBeDefined();
+    expect(view.from).toBe("conformance");
+    expect(view.origin?.thread).toBe(origin.thread);
+
+    const found = await fx.routes.syncFind(fx.caller, {
+      thread: origin.thread,
+      message: origin.message,
+    });
+    expect(found.message).toBe(id);
+    expect(found.thread).not.toBeNull();
+
+    const synced = await fx.routes.syncThread(fx.caller, {
+      thread: found.thread!,
+    });
+    expect(synced.root).toBe(id);
+    expect(synced.thread).toBe(found.thread!);
+    expect(synced.channel).toBe("dev");
+  });
+
+  test("an import's mentions of its platform's users are named by their board actor", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const imported = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      channel: "dev",
+      text: "conformance: cc @[conformance:user:run-cc]",
+      mentioned: [
+        {
+          id: "conformance:user:run-cc",
+          handle: "conformance-cc",
+          name: "Conformance Cc",
+          isBot: false,
+          avatar: null,
+        },
+      ],
+      labels: { conformance: "run1" },
+      noSync: true,
+      origin,
+    });
+    expect(imported.message).not.toBeNull();
+    const read = fx.store.getMessage(imported.message!);
+    expect(read.ok && read.value.text).toBe(
+      "conformance: cc @[prj_run+conformance:user:run-cc]",
+    );
+  });
+
+  test("an import replays by its id, and a second root on the platform thread is refused", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const id = await importRoot(fx);
+
+    const replay = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      channel: "dev",
+      text: "conformance: from a platform",
+      noSync: true,
+      origin: null,
+      id: "conformance-sync-run1",
+    });
+    expect(replay.message).toBe(id);
+
+    // A message written but never recorded (a crash between the two writes)
+    // converges on the next import: the records are (re-)made, not refused.
+    const orphanId = await importRoot(fx, {
+      id: "orphaned",
+      origin: {
+        channel: "conformance:run",
+        thread: "conformance:run:orphan",
+        subthread: null,
+        message: "1",
+        context: null,
+      },
+    });
+    fx.storage.sql.exec(
+      "DELETE FROM sync_external_threads WHERE external = ?",
+      "conformance:run:orphan",
+    );
+    fx.storage.sql.exec(
+      "DELETE FROM sync_find WHERE key = ?",
+      "conformance:run:orphan\u001f1",
+    );
+    const replayed = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      channel: "dev",
+      text: "conformance: from a platform",
+      noSync: true,
+      origin: {
+        channel: "conformance:run",
+        thread: "conformance:run:orphan",
+        subthread: null,
+        message: "1",
+        context: null,
+      },
+      id: "orphaned",
+    });
+    expect(replayed.message).toBe(orphanId);
+    const found = await fx.routes.syncFind(fx.caller, {
+      thread: "conformance:run:orphan",
+      message: "1",
+    });
+    expect(found.message).toBe(orphanId);
+    expect(found.thread).toBe(orphanId);
+
+    await refuses(
+      fx.routes.syncImport(fx.caller, {
+        op: "post",
+        author,
+        from: "conformance",
+        channel: "dev",
+        text: "conformance: a second root",
+        noSync: true,
+        origin: { ...origin, message: "3" },
+      }),
+      409,
+      "already_synced",
+    );
+  });
+
+  test("an import edits and deletes by its origin", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const id = await importRoot(fx);
+
+    const edited = await fx.routes.syncImport(fx.caller, {
+      op: "edit",
+      author,
+      from: "conformance",
+      origin: { thread: origin.thread, message: origin.message },
+      text: "conformance: edited on the platform",
+    });
+    expect(edited.message).toBe(id);
+    const read = fx.store.getMessage(id);
+    expect(read.ok && read.value.text).toBe(
+      "conformance: edited on the platform",
+    );
+
+    const deleted = await fx.routes.syncImport(fx.caller, {
+      op: "delete",
+      author,
+      from: "conformance",
+      origin: { thread: origin.thread, message: origin.message },
+    });
+    expect(deleted.message).toBe(id);
+    const tomb = fx.store.getMessage(id);
+    expect(tomb.ok && tomb.value.deleted).toBe(true);
+
+    // An edit for an origin the board never synced answers null, not an error.
+    const stray = await fx.routes.syncImport(fx.caller, {
+      op: "edit",
+      author,
+      from: "conformance",
+      origin: { thread: "conformance:run:zz", message: "9" },
+      text: "conformance: nothing here",
+    });
+    expect(stray.message).toBeNull();
+  });
+
+  test("receipts record copies by target; another sync's never show; synced shows the row", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const id = await importRoot(fx);
+    const external = { thread: "conformance:run:2", message: "2" };
+
+    const attached = await fx.routes.syncReceipt(fx.caller, {
+      kind: "thread",
+      message: id,
+      target: external.thread,
+      targetKind: "thread",
+      cause: "request",
+    });
+    expect(attached.attached).toBe(true);
+
+    await expect(
+      fx.routes.syncReceipt(fx.caller, {
+        kind: "message",
+        message: id,
+        target: external.thread,
+        external,
+      }),
+    ).resolves.toEqual({ ok: true });
+
+    const own = await fx.routes.syncCopies(fx.caller, { message: [id] });
+    expect(JSON.stringify(own.copies[id]?.[external.thread])).toBe(
+      JSON.stringify(external),
+    );
+
+    const where = await fx.routes.synced(fx.caller, { id });
+    expect(
+      where.targets.some(
+        (row) =>
+          row.target === external.thread && row.message === external.message,
+      ),
+    ).toBe(true);
+
+    // A second principal with its own sync sees none of these copies.
+    await fx.watchers.register(bobCaller(), {
+      watch: {},
+      sync: [{ key: "other", platform: "other" }],
+    });
+    const theirs = await fx.routes.syncCopies(bobCaller(), { message: [id] });
+    expect(Object.keys(theirs.copies[id] ?? {})).toEqual([]);
+  });
+
+  test("a message receipt without the thread target is refused as not_a_target", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const id = await importRoot(fx);
+    await refuses(
+      fx.routes.syncReceipt(fx.caller, {
+        kind: "message",
+        message: id,
+        target: "conformance:run:9",
+        external: { thread: "conformance:run:9", message: "1" },
+      }),
+      400,
+      "not_a_target",
+    );
+  });
+
+  test("inbox events lease one platform thread at a time, in order, until acked", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const push = (
+      n: string,
+    ): Parameters<SyncRoutes["inboxPush"]>[1]["events"][number] => ({
+      id: `conformance-inbox-run-${n}`,
+      event: {
+        kind: "message",
+        channel: "conformance:run",
+        thread: "conformance:run:inbox",
+        subthread: null,
+        message: n,
+        isRoot: n === "1",
+        text: `conformance: inbox event ${n}`,
+        context: null,
+        author,
+      },
+      raw: { n },
+    });
+    const pushed = [push("1"), push("2")];
+    await expect(
+      fx.routes.inboxPush(fx.caller, { key: "conformance", events: pushed }),
+    ).resolves.toEqual({ ok: true });
+    // The same ids again: ignored, nothing doubles.
+    await expect(
+      fx.routes.inboxPush(fx.caller, {
+        key: "conformance",
+        events: [pushed[0]!],
+      }),
+    ).resolves.toEqual({ ok: true });
+
+    const lease = async () =>
+      (
+        await fx.routes.inboxNext(fx.caller, {
+          key: "conformance",
+          limit: 50,
+        })
+      ).items.filter((item) => item.thread === "conformance:run:inbox");
+
+    const first = await lease();
+    expect(first.length).toBe(1);
+    expect(
+      first[0]!.event.kind === "message" ? first[0]!.event.message : null,
+    ).toBe("1");
+    expect(JSON.stringify(first[0]!.raw)).toBe(JSON.stringify({ n: "1" }));
+    expect(first[0]!.key).toBe("conformance");
+
+    // Leased once: while the lease holds, this thread hands out nothing new.
+    const held = await lease();
+    expect(held.length).toBe(0);
+
+    await expect(
+      fx.routes.inboxAck(fx.caller, {
+        key: "conformance",
+        id: first[0]!.id,
+        lease: first[0]!.lease,
+      }),
+    ).resolves.toEqual({ ok: true });
+
+    const second = await lease();
+    expect(second.length).toBe(1);
+    expect(
+      second[0]!.event.kind === "message" ? second[0]!.event.message : null,
+    ).toBe("2");
+    await expect(
+      fx.routes.inboxAck(fx.caller, {
+        key: "conformance",
+        id: second[0]!.id,
+        lease: second[0]!.lease,
+      }),
+    ).resolves.toEqual({ ok: true });
+    expect((await lease()).length).toBe(0);
+
+    // The debug read lists raw events newest first.
+    const raw = await fx.routes.inbox(fx.caller, { key: "conformance" });
+    expect(raw.events.length).toBe(2);
+    expect(raw.events[0]!.event.message).toBe("2");
+  });
+
+  test("an inbox event id over 300 characters is a protocol error, a 300-character one lands", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const longId = "conformance-inbox-run-long-".padEnd(300, "x");
+    const event = {
+      kind: "message",
+      channel: "conformance:run",
+      thread: "conformance:run:long",
+      subthread: null,
+      message: "1",
+      isRoot: true,
+      text: "conformance: a long id",
+      context: null,
+      author,
+    } as const;
+    await expect(
+      fx.routes.inboxPush(fx.caller, {
+        key: "conformance",
+        events: [{ id: longId, event, raw: null }],
+      }),
+    ).resolves.toEqual({ ok: true });
+    await refuses(
+      fx.routes.inboxPush(fx.caller, {
+        key: "conformance",
+        events: [{ id: `${longId}x`, event, raw: null }],
+      }),
+      400,
+      "invalid_request",
+    );
+  });
+
+  test("a caller narrowed with x-board-can is refused sync's records", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const id = await importRoot(fx);
+    const narrow = narrowedCaller();
+    await refuses(
+      fx.routes.syncImport(narrow, {
+        op: "post",
+        author,
+        from: "conformance",
+        channel: "dev",
+        text: "conformance: a narrowed import",
+        origin,
+      }),
+      403,
+      "forbidden",
+    );
+    await refuses(
+      fx.routes.syncReceipt(narrow, {
+        kind: "failed",
+        message: id,
+        target: "conformance:run:1",
+        error: "narrowed",
+      }),
+      403,
+      "forbidden",
+    );
+    await refuses(
+      fx.routes.inboxPush(narrow, {
+        key: "conformance",
+        events: [
+          {
+            id: "conformance-narrowed",
+            event: {
+              kind: "message",
+              channel: "conformance:run",
+              thread: "conformance:run:narrowed",
+              subthread: null,
+              message: "1",
+              isRoot: true,
+              text: "conformance: a narrowed push",
+              context: null,
+              author,
+            },
+            raw: null,
+          },
+        ],
+      }),
+      403,
+      "forbidden",
+    );
+    await refuses(
+      fx.routes.inboxNext(narrow, { key: "conformance", limit: 1 }),
+      403,
+      "forbidden",
+    );
+    await refuses(
+      fx.routes.inboxAck(narrow, {
+        key: "conformance",
+        id: "conformance-narrowed",
+        lease: "conformance",
+      }),
+      403,
+      "forbidden",
+    );
+  });
+
+  test("typing answers no targets, sources answer not_synced_here, linked answers not found", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const id = await importRoot(fx);
+    await expect(fx.routes.typing(fx.caller, { id })).resolves.toEqual({
+      targets: [],
+    });
+    await refuses(
+      fx.routes.readSource(fx.caller, { key: "conformance", target: "#dev" }),
+      404,
+      "not_synced_here",
+    );
+    await refuses(
+      fx.routes.joinSource(fx.caller, { key: "conformance", target: "#dev" }),
+      404,
+      "not_synced_here",
+    );
+    await refuses(
+      fx.routes.linked(fx.caller, { url: "https://conformance.invalid/run" }),
+      404,
+      "message_not_found",
+    );
+    // Typing still holds to readability and the post permission.
+    await refuses(
+      fx.routes.typing(fx.caller, { id: "999999" }),
+      404,
+      "message_not_found",
+    );
+  });
+
+  test("sync writes need the sync permission somewhere", async () => {
+    const fx = makeFixture();
+    const reader: VerifiedCaller = {
+      identity: {
+        principal: {
+          id: "prj_reader",
+          kind: "deployment",
+          handle: "reader",
+          expiresAt: null,
+          access: FULL_ACCESS.narrow(compileAccess({ dev: ["read"] })),
+        },
+        author: {
+          actor: "agent:reader",
+          principal: "prj_reader",
+          profile: null,
+        },
+        actor: {
+          id: "agent:reader",
+          kind: "agent",
+          handle: "reader",
+          name: "Reader",
+          avatar: null,
+        },
+      },
+      origin: {},
+    };
+    await refuses(
+      fx.routes.syncImport(reader, {
+        op: "post",
+        author,
+        from: "conformance",
+        channel: "dev",
+        text: "conformance: no sync here",
+        origin,
+      }),
+      403,
+      "forbidden",
+    );
+  });
+});

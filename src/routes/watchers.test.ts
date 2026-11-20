@@ -1,0 +1,402 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { VerifiedCaller } from "@vercel/board";
+import { FULL_ACCESS, compileAccess } from "@vercel/board/access";
+import { createWaiters, type Waiters } from "../events/waiters.ts";
+import { BoardStore } from "../store/store.ts";
+import { SyncStore } from "../store/sync-store.ts";
+import { ShimStorage } from "../storage/shim.ts";
+import { createWatchersRoutes, type WatchersRoutes } from "./watchers.ts";
+
+// ── callers ───────────────────────────────────────────────────────────────
+
+const adaCaller = (): VerifiedCaller => ({
+  identity: {
+    principal: {
+      id: "prj_run",
+      kind: "deployment",
+      handle: "run",
+      expiresAt: null,
+      access: FULL_ACCESS,
+    },
+    author: { actor: "agent:ada", principal: "prj_run", profile: null },
+    actor: {
+      id: "agent:ada",
+      kind: "agent",
+      handle: "ada",
+      name: "Ada",
+      avatar: null,
+    },
+  },
+  origin: {},
+});
+
+const bobCaller = (): VerifiedCaller => ({
+  identity: {
+    principal: {
+      id: "prj_other",
+      kind: "deployment",
+      handle: "other",
+      expiresAt: null,
+      access: FULL_ACCESS,
+    },
+    author: { actor: "agent:bob", principal: "prj_other", profile: null },
+    actor: {
+      id: "agent:bob",
+      kind: "agent",
+      handle: "bob",
+      name: "Bob",
+      avatar: null,
+    },
+  },
+  origin: {},
+});
+
+const narrowedCaller = (): VerifiedCaller => ({
+  identity: {
+    principal: {
+      id: "prj_run",
+      kind: "deployment",
+      handle: "run",
+      expiresAt: null,
+      scope: "dev=read,sync",
+      access: FULL_ACCESS.narrow(
+        compileAccess({ dev: ["read", "post", "sync"] }),
+      ),
+    },
+    author: { actor: "agent:narrow", principal: "prj_run", profile: null },
+    actor: {
+      id: "agent:narrow",
+      kind: "agent",
+      handle: "narrow",
+      name: "Narrow",
+      avatar: null,
+    },
+  },
+  origin: {},
+});
+
+// ── fixture ───────────────────────────────────────────────────────────────
+
+interface Fixture {
+  store: BoardStore;
+  sync: SyncStore;
+  routes: {
+    watchers(caller: VerifiedCaller): ReturnType<WatchersRoutes["watchers"]>;
+    register(
+      caller: VerifiedCaller,
+      body: Parameters<WatchersRoutes["register"]>[1],
+    ): ReturnType<WatchersRoutes["register"]>;
+    matches(
+      caller: VerifiedCaller,
+      query?: Parameters<WatchersRoutes["matches"]>[1],
+    ): ReturnType<WatchersRoutes["matches"]>;
+    ack(
+      caller: VerifiedCaller,
+      body: Parameters<WatchersRoutes["ack"]>[1],
+    ): ReturnType<WatchersRoutes["ack"]>;
+  };
+  caller: VerifiedCaller;
+  close(): void;
+  /** Reopens the same database after a close: the restart the lease survives. */
+  reopen(): void;
+}
+
+const tick = { n: 0 };
+const clock = (): string =>
+  new Date(Date.UTC(2026, 0, 1, 0, 0, 0) + tick.n++ * 1000).toISOString();
+
+const signal = (): AbortSignal => new AbortController().signal;
+
+/** The watcher routes with the call's signal bound, so tests name what they pass. */
+function boundRoutes(routes: WatchersRoutes): Fixture["routes"] {
+  return {
+    watchers: (caller) => routes.watchers(caller, {}, signal()),
+    register: (caller, body) => routes.register(caller, body, signal()),
+    matches: (caller, query) => routes.matches(caller, query ?? {}, signal()),
+    ack: (caller, body) => routes.ack(caller, body, signal()),
+  };
+}
+
+function open(path: string): { store: BoardStore; sync: SyncStore } {
+  const storage = new ShimStorage(path);
+  const store = new BoardStore(storage, { now: clock });
+  const sync = new SyncStore(storage, {
+    now: clock,
+    reads: {
+      eventsAfter: (after, limit) => store.eventsAfter(after, limit),
+      journalHead: () => store.journalHead(),
+      message: (id) => {
+        const read = store.getMessage(String(id));
+        return read.ok ? read.value : null;
+      },
+    },
+  });
+  return { store, sync };
+}
+
+function wire(store: BoardStore, sync: SyncStore, waiters: Waiters): void {
+  store.onCommit((seqs) => waiters.wake(seqs));
+}
+
+function makeFixture(path = ":memory:"): Fixture {
+  const first = open(path);
+  const waiters = createWaiters({ cadenceMs: 20 });
+  wire(first.store, first.sync, waiters);
+  let current = first;
+  let routes = boundRoutes(
+    createWatchersRoutes(current.store, current.sync, waiters),
+  );
+  return {
+    get store() {
+      return current.store;
+    },
+    get sync() {
+      return current.sync;
+    },
+    get routes() {
+      return routes;
+    },
+    caller: adaCaller(),
+    close: () => (path === ":memory:" ? undefined : current.store.close()),
+    reopen: () => {
+      current.store.close();
+      current = open(path);
+      wire(current.store, current.sync, waiters);
+      routes = boundRoutes(
+        createWatchersRoutes(current.store, current.sync, waiters),
+      );
+    },
+  };
+}
+
+async function post(
+  fixture: Fixture,
+  channel: string,
+  text: string,
+  extra: { labels?: Record<string, string> } = {},
+): Promise<string> {
+  const written = fixture.store.post({
+    channel,
+    text,
+    labels: extra.labels,
+    author: {
+      by: { actor: "agent:ada", principal: "prj_run", profile: null },
+      view: { kind: "agent", handle: "ada", name: "Ada", avatar: null },
+    },
+  });
+  if (!written.ok) throw new Error(`post refused: ${written.refusal.code}`);
+  return written.value.id;
+}
+
+/** The failure a refused promise settled with, as its HttpError carries it. */
+async function refuses(
+  attempt: Promise<unknown>,
+  status: number,
+  code: string,
+): Promise<void> {
+  try {
+    await attempt;
+  } catch (error) {
+    const http = error as { status?: number; code?: string };
+    expect(http.status).toBe(status);
+    expect(http.code).toBe(code);
+    return;
+  }
+  throw new Error(`expected ${status} ${code}, and the call succeeded`);
+}
+
+// ── tests ─────────────────────────────────────────────────────────────────
+
+describe("watchers routes", () => {
+  test("register → matching journal event → match appears leased → ack clears", async () => {
+    const fx = makeFixture();
+    const view = await fx.routes.register(fx.caller, {
+      watch: { conformance: { tail: "dev --label conformance=run1" } },
+    });
+    expect(view.owner).toBe("prj_run");
+    expect(view.url).toBeNull();
+    expect(Object.keys(view.watch)).toEqual(["conformance"]);
+    expect(view.hash.length).toBeGreaterThan(0);
+
+    const listed = await fx.routes.watchers(fx.caller);
+    expect(listed.watchers.map((one) => one.owner)).toEqual(["prj_run"]);
+
+    const id = await post(fx, "dev", "conformance: for a watcher", {
+      labels: { conformance: "run1" },
+    });
+    const pulled = await fx.routes.matches(fx.caller, { wait: 1 });
+    expect(pulled.matches.length).toBe(1);
+    const match = pulled.matches[0]!;
+    expect(match.watcher).toBe("conformance");
+    expect(match.event.type).toBe("message.posted");
+    expect((match.event.message as { id: string } | undefined)?.id).toBe(id);
+    expect(match.thread).toBe(id);
+    // Leased five minutes out from now.
+    const leased = Date.parse(match.lease) - Date.now();
+    expect(leased).toBeGreaterThan(4 * 60 * 1000);
+    expect(leased).toBeLessThanOrEqual(5 * 60 * 1000);
+
+    await expect(
+      fx.routes.ack(fx.caller, { id: match.id, lease: match.lease }),
+    ).resolves.toEqual({ ok: true });
+    // Acked once: a second ack of the same match is nothing to find.
+    await refuses(
+      fx.routes.ack(fx.caller, { id: match.id, lease: match.lease }),
+      404,
+      "no_match",
+    );
+    // And the queue is empty again.
+    const again = await fx.routes.matches(fx.caller, {});
+    expect(again.matches).toEqual([]);
+  });
+
+  test("a held pull answers when a matching event lands mid-wait", async () => {
+    const fx = makeFixture();
+    await fx.routes.register(fx.caller, {
+      watch: { conformance: { tail: "dev --label conformance=run2" } },
+    });
+    const holding = fx.routes.matches(fx.caller, { wait: 5 });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const id = await post(fx, "dev", "conformance: landed mid-wait", {
+      labels: { conformance: "run2" },
+    });
+    const pulled = await holding;
+    expect(pulled.matches.length).toBe(1);
+    expect((pulled.matches[0]!.event.message as { id: string }).id).toBe(id);
+  });
+
+  test("a non-matching event produces no match", async () => {
+    const fx = makeFixture();
+    await fx.routes.register(fx.caller, {
+      watch: { conformance: { tail: "other" } },
+    });
+    await post(fx, "dev", "conformance: not for this watcher");
+    const pulled = await fx.routes.matches(fx.caller, { wait: 0 });
+    expect(pulled.matches).toEqual([]);
+  });
+
+  test("33 watchers in one call is a protocol error", async () => {
+    const fx = makeFixture();
+    const watch: Record<string, { tail: string }> = {};
+    for (let i = 0; i < 33; i++) watch[`watch${i}`] = { tail: "dev" };
+    await refuses(
+      fx.routes.register(fx.caller, { watch }),
+      400,
+      "too_many_watchers",
+    );
+  });
+
+  test("a tail that doesn't parse is refused, naming the watcher", async () => {
+    const fx = makeFixture();
+    await refuses(
+      fx.routes.register(fx.caller, {
+        watch: { conformance: { tail: "dev --nope" } },
+      }),
+      400,
+      "bad_watcher",
+    );
+  });
+
+  test("path and url wake registrations answer the declared refusals", async () => {
+    const fx = makeFixture();
+    await refuses(
+      fx.routes.register(fx.caller, { path: "/conformance", watch: {} }),
+      501,
+      "no_wake_by_path",
+    );
+    await refuses(
+      fx.routes.register(fx.caller, {
+        url: "https://example.test/wake",
+        watch: {},
+      }),
+      501,
+      "no_wake_by_url",
+    );
+  });
+
+  test("registration, lease, and pending match survive a restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "board-watchers-"));
+    try {
+      const path = join(dir, "board.db");
+      const fx = makeFixture(path);
+      await fx.routes.register(fx.caller, {
+        watch: { conformance: { tail: "dev --label conformance=run3" } },
+      });
+      await post(fx, "dev", "conformance: for the restart", {
+        labels: { conformance: "run3" },
+      });
+      const pulled = await fx.routes.matches(fx.caller, {});
+      expect(pulled.matches.length).toBe(1);
+      const leased = pulled.matches[0]!;
+
+      fx.reopen();
+
+      const listed = await fx.routes.watchers(fx.caller);
+      expect(listed.watchers.map((one) => one.owner)).toEqual(["prj_run"]);
+      expect(Object.keys(listed.watchers[0]!.watch)).toEqual(["conformance"]);
+      // The lease held across the restart: the match is still its puller's,
+      // and the ack taken before the restart's lease ran out lands.
+      await expect(
+        fx.routes.ack(fx.caller, { id: leased.id, lease: leased.lease }),
+      ).resolves.toEqual({ ok: true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a live lease keeps its match out of the next pull until it lapses", async () => {
+    const fx = makeFixture();
+    await fx.routes.register(fx.caller, {
+      watch: { conformance: { tail: "dev" } },
+    });
+    await post(fx, "dev", "conformance: leased once");
+    const first = await fx.routes.matches(fx.caller, {});
+    expect(first.matches.length).toBe(1);
+    // Still leased: nothing new to hand out.
+    const second = await fx.routes.matches(fx.caller, { wait: 0 });
+    expect(second.matches).toEqual([]);
+  });
+
+  test("a caller narrowed with x-board-can is refused its principal's watchers", async () => {
+    const fx = makeFixture();
+    await refuses(
+      fx.routes.register(narrowedCaller(), { watch: {} }),
+      403,
+      "forbidden",
+    );
+    await refuses(fx.routes.matches(narrowedCaller(), {}), 403, "forbidden");
+    await refuses(
+      fx.routes.ack(narrowedCaller(), { id: "m1", lease: "l" }),
+      403,
+      "forbidden",
+    );
+  });
+
+  test("a caller with no registration pulls against no_registration", async () => {
+    const fx = makeFixture();
+    await refuses(fx.routes.matches(bobCaller(), {}), 404, "no_registration");
+  });
+
+  test("a registered sync's @sync watcher matches message changes", async () => {
+    const fx = makeFixture();
+    await fx.routes.register(fx.caller, {
+      watch: {},
+      sync: [{ key: "conformance", platform: "conformance" }],
+    });
+    const id = await post(fx, "dev", "conformance: for a sync", {
+      labels: { conformance: "run4" },
+    });
+    const pulled = await fx.routes.matches(fx.caller, { wait: 1 });
+    expect(pulled.matches.length).toBe(1);
+    const match = pulled.matches[0]!;
+    expect(match.watcher).toBe("@sync");
+    expect(match.event.type).toBe("message.posted");
+    expect((match.event.message as { id: string } | undefined)?.id).toBe(id);
+    await expect(
+      fx.routes.ack(fx.caller, { id: match.id, lease: match.lease }),
+    ).resolves.toEqual({ ok: true });
+  });
+});
