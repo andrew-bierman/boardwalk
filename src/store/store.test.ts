@@ -1,0 +1,1077 @@
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BoardStore } from "./store.ts";
+import { ShimStorage } from "../storage/shim.ts";
+import type { AuthorBlob } from "../model/types.ts";
+
+const AUTHOR: AuthorBlob = {
+  by: { actor: "ada", principal: "prj_1", profile: null },
+  view: { kind: "person", handle: "ada", name: "Ada", avatar: null },
+};
+
+const OTHER: AuthorBlob = {
+  by: { actor: "bob", principal: "prj_1", profile: null },
+  view: { kind: "agent", handle: "bob", name: "Bob", avatar: null },
+};
+
+interface Fixture {
+  store: BoardStore;
+  close(): void;
+}
+
+/**
+ * Builds one fixture per suite run. Every suite run gets an independent
+ * storage — the tests know the seam, not which SQLite instance sits behind it.
+ * The clock ticks one second per call, so activity orderings are deterministic.
+ */
+function makeFixture(kind: "memory" | "file"): Fixture {
+  if (kind === "memory") {
+    const store = new BoardStore(new ShimStorage(":memory:"), { now: clock });
+    return { store, close: () => undefined };
+  }
+  const dir = mkdtempSync(join(tmpdir(), "board-store-"));
+  const path = join(dir, "board.db");
+  const store = new BoardStore(new ShimStorage(path), { now: clock });
+  return {
+    store,
+    close: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+let tick = 0;
+const clock = (): string =>
+  new Date(Date.UTC(2026, 0, 1, 0, 0, 0) + tick++ * 1000).toISOString();
+
+for (const kind of ["memory", "file"] as const) {
+  describe(`the board store on ${kind}`, () => {
+    test("a post creates a readable message at version 1, revision 1", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const written = store.post({
+          channel: "dev",
+          text: "hello board",
+          labels: { triage: "" },
+          author: AUTHOR,
+        });
+        expect(written.ok).toBe(true);
+        if (!written.ok) return;
+        expect(written.value).toMatchObject({
+          id: "1",
+          channel: "dev",
+          text: "hello board",
+          re: null,
+          replyTo: null,
+          version: 1,
+          revision: 1,
+          deleted: false,
+          labels: { triage: "" },
+          author: AUTHOR.view,
+        });
+        const read = store.getMessage("1");
+        expect(read).toMatchObject({
+          ok: true,
+          value: { text: "hello board" },
+        });
+        expect(store.getMessage("999")).toEqual({
+          ok: false,
+          code: "not_found",
+        });
+      } finally {
+        close();
+      }
+    });
+
+    test("an edit bumps version and revision together; a stale revision loses", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const made = store.post({
+          channel: "dev",
+          text: "one",
+          author: AUTHOR,
+        });
+        if (!made.ok) throw new Error("fixture post failed");
+        const id = made.value.id;
+
+        const edited = store.edit(id, {
+          text: "two",
+          revision: 1,
+          actor: "ada",
+        });
+        expect(edited).toMatchObject({
+          ok: true,
+          value: { text: "two", version: 2, revision: 2 },
+        });
+        expect(store.getMessage(id)).toMatchObject({
+          ok: true,
+          value: { editedAt: expect.any(String), revision: 2 },
+        });
+
+        // A write fencing on the revision it saw comes after someone else: refused.
+        const stale = store.edit(id, {
+          text: "three",
+          revision: 1,
+          actor: "ada",
+        });
+        expect(stale).toEqual({
+          ok: false,
+          refusal: { code: "revision_conflict", revision: 2 },
+        });
+        expect(store.getMessage(id)).toMatchObject({
+          ok: true,
+          value: { text: "two", version: 2, revision: 2 },
+        });
+
+        // Without a revision the edit lands unconditionally.
+        const unconditional = store.edit(id, { text: "three", actor: "ada" });
+        expect(unconditional).toMatchObject({
+          ok: true,
+          value: { text: "three", version: 3, revision: 3 },
+        });
+      } finally {
+        close();
+      }
+    });
+
+    test("a react bumps version only, never revision", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const made = store.post({
+          channel: "dev",
+          text: "react to me",
+          author: AUTHOR,
+        });
+        if (!made.ok) throw new Error("fixture post failed");
+        const id = made.value.id;
+        const first = store.react(id, { emoji: "👍", actor: "bob" });
+        expect(first).toMatchObject({
+          ok: true,
+          value: { version: 2, revision: 1, reactions: { "👍": ["bob"] } },
+        });
+        // The same actor reacting again dedupes in the list, but the event still counts.
+        const again = store.react(id, { emoji: "👍", actor: "bob" });
+        expect(again).toMatchObject({
+          ok: true,
+          value: { version: 3, revision: 1, reactions: { "👍": ["bob"] } },
+        });
+        const removed = store.react(id, {
+          emoji: "👍",
+          actor: "bob",
+          remove: true,
+        });
+        expect(removed).toMatchObject({
+          ok: true,
+          value: { version: 4, revision: 1, reactions: {} },
+        });
+      } finally {
+        close();
+      }
+    });
+
+    test("a delete tombstones: the message stays readable with its flag, and refuses writes", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const made = store.post({
+          channel: "dev",
+          text: "gone soon",
+          author: AUTHOR,
+        });
+        if (!made.ok) throw new Error("fixture post failed");
+        const id = made.value.id;
+        const deleted = store.deleteMessage(id, { revision: 1, actor: "ada" });
+        expect(deleted).toMatchObject({
+          ok: true,
+          value: { deleted: true, text: "gone soon", version: 2, revision: 2 },
+        });
+        expect(store.getMessage(id)).toMatchObject({
+          ok: true,
+          value: { deleted: true, text: "gone soon" },
+        });
+        expect(store.edit(id, { text: "no", actor: "ada" })).toEqual({
+          ok: false,
+          refusal: { ok: false, code: "not_found" },
+        });
+        expect(store.deleteMessage(id, { actor: "ada" })).toEqual({
+          ok: false,
+          refusal: { ok: false, code: "not_found" },
+        });
+        expect(store.react(id, { emoji: "👍", actor: "ada" })).toEqual({
+          ok: false,
+          refusal: { ok: false, code: "not_found" },
+        });
+      } finally {
+        close();
+      }
+    });
+
+    test("a reply records its thread, and a second reply on the same after slot loses", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const root = store.post({
+          channel: "dev",
+          text: "root",
+          author: AUTHOR,
+        });
+        if (!root.ok) throw new Error("fixture post failed");
+        const thread = root.value.id;
+
+        const first = store.reply({
+          channel: "dev",
+          thread,
+          after: null,
+          text: "first reply",
+          author: OTHER,
+        });
+        if (!first.ok) throw new Error("fixture reply failed");
+        expect(first.value).toMatchObject({
+          re: thread,
+          replyTo: null,
+          thread,
+          version: 1,
+          revision: 1,
+        });
+
+        const second = store.reply({
+          channel: "dev",
+          thread,
+          after: first.value.id,
+          text: "second reply",
+          author: AUTHOR,
+        });
+        if (!second.ok) throw new Error("fixture reply failed");
+        expect(second.value).toMatchObject({
+          re: thread,
+          replyTo: first.value.id,
+        });
+
+        // Another writer fenced on the same slot: the transaction refused it.
+        const loser = store.reply({
+          channel: "dev",
+          thread,
+          after: first.value.id,
+          text: "too late",
+          author: AUTHOR,
+        });
+        expect(loser).toEqual({
+          ok: false,
+          refusal: { code: "newer_message", newer: second.value.id },
+        });
+
+        const replies = store.getReplies(thread);
+        expect(replies.map((reply) => reply.id)).toEqual([
+          first.value.id,
+          second.value.id,
+        ]);
+        expect(
+          store.reply({
+            channel: "dev",
+            thread: "999",
+            after: null,
+            text: "x",
+            author: AUTHOR,
+          }),
+        ).toEqual({
+          ok: false,
+          refusal: { ok: false, code: "not_found" },
+        });
+      } finally {
+        close();
+      }
+    });
+
+    test("label writes guard caller names, merge atomically, and fence on their conditions", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const made = store.post({
+          channel: "dev",
+          text: "label me",
+          labels: { n: "claimed" },
+          author: AUTHOR,
+        });
+        if (!made.ok) throw new Error("fixture post failed");
+        const id = made.value.id;
+
+        expect(
+          store.setLabels(id, { set: { "board.task": "ready" }, actor: "ada" }),
+        ).toEqual({
+          ok: false,
+          refusal: { code: "reserved_label", label: "board.task" },
+        });
+        expect(
+          store.setLabels(id, { set: { "bc.x": "1" }, actor: "ada" }),
+        ).toEqual({
+          ok: false,
+          refusal: { code: "reserved_label", label: "bc.x" },
+        });
+        expect(
+          store.setLabels(id, { set: { "a=b": "" }, actor: "ada" }),
+        ).toEqual({
+          ok: false,
+          refusal: { code: "invalid_label", label: "a=b" },
+        });
+
+        const set = store.setLabels(id, {
+          set: { triage: "", n: "ready" },
+          actor: "ada",
+        });
+        expect(set).toMatchObject({
+          ok: true,
+          value: { labels: { n: "ready", triage: "" } },
+        });
+
+        // A condition that no longer matches refuses the whole write.
+        const conflicted = store.setLabels(id, {
+          set: { n: "done" },
+          if: { n: "claimed" },
+          actor: "ada",
+        });
+        expect(conflicted).toEqual({
+          ok: false,
+          refusal: { code: "label_conflict", label: "n" },
+        });
+        expect(store.getMessage(id)).toMatchObject({
+          ok: true,
+          value: { labels: { n: "ready", triage: "" } },
+        });
+
+        // A condition on an absent label matches null.
+        const conditioned = store.setLabels(id, {
+          set: { picked: "" },
+          if: { picked: null, n: "ready" },
+          actor: "ada",
+        });
+        expect(conditioned).toMatchObject({
+          ok: true,
+          value: { labels: { n: "ready", picked: "", triage: "" } },
+        });
+
+        const unset = store.setLabels(id, { unset: ["triage"], actor: "ada" });
+        expect(unset).toMatchObject({
+          ok: true,
+          value: { labels: { n: "ready", picked: "" } },
+        });
+      } finally {
+        close();
+      }
+    });
+
+    test("an oversized post answers the typed refusal before anything is written", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const oversized = store.post({
+          channel: "dev",
+          text: "a".repeat(9 * 1024 * 1024),
+          author: AUTHOR,
+        });
+        expect(oversized).toMatchObject({
+          ok: false,
+          refusal: { code: "too_large" },
+        });
+        if (!oversized.ok && oversized.refusal.code === "too_large") {
+          expect(oversized.refusal.limit).toBeLessThan(8 * 1024 * 1024);
+        }
+        const justUnder = store.post({
+          channel: "dev",
+          text: "a".repeat(6 * 1024 * 1024),
+          author: AUTHOR,
+        });
+        expect(justUnder.ok).toBe(true);
+      } finally {
+        close();
+      }
+    });
+
+    test("a task's claim races end with exactly one winner and typed losers", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const made = store.createTask({
+          channel: "dev",
+          text: "ship it",
+          author: AUTHOR,
+          owner: "prj_1",
+        });
+        expect(made).toMatchObject({
+          ok: true,
+          value: {
+            message: { labels: { "board.task": "ready" } },
+            claim: null,
+          },
+        });
+        if (!made.ok) return;
+        const id = made.value.message.id;
+
+        // Three claims race for one task. The transaction arbitrates: one wins.
+        const claims = [
+          { token: "token-a", actor: "agent-a", leaseSeconds: 60 },
+          { token: "token-b", actor: "agent-b", leaseSeconds: 60 },
+          { token: "token-c", actor: "agent-c", leaseSeconds: 60 },
+        ].map((input) => ({ input, outcome: store.claimTask(id, input) }));
+        const winners = claims.filter((attempt) => attempt.outcome.ok);
+        expect(winners).toHaveLength(1);
+        expect(winners[0]?.input.token).toBe("token-a");
+        const losers = claims.filter((attempt) => !attempt.outcome.ok);
+        for (const loser of losers) {
+          expect(loser.outcome).toMatchObject({
+            ok: false,
+            refusal: { code: "task_claimed", holder: "agent-a" },
+          });
+        }
+
+        const winner = store.getMessage(id);
+        expect(winner).toMatchObject({
+          ok: true,
+          value: {
+            labels: { "board.task": "claimed" },
+            task: { state: "claimed", epoch: 1, claim: { actor: "agent-a" } },
+          },
+        });
+
+        // A claim write carrying the stale epoch and token is over: claim_lost.
+        const staleWrite = store.completeTask(id, {
+          epoch: 1,
+          token: "token-c",
+          result: "done",
+        });
+        expect(staleWrite).toEqual({
+          ok: false,
+          refusal: { code: "claim_lost" },
+        });
+        expect(store.getMessage(id)).toMatchObject({
+          ok: true,
+          value: { task: { state: "claimed" } },
+        });
+      } finally {
+        close();
+      }
+    });
+
+    test("an expired lease releases its holder lazily and the task claims again", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const made = store.createTask({
+          channel: "dev",
+          text: "expiring",
+          author: AUTHOR,
+          owner: "prj_1",
+        });
+        if (!made.ok) throw new Error("fixture task failed");
+        const id = made.value.message.id;
+        const first = store.claimTask(id, {
+          token: "t1",
+          actor: "agent-a",
+          leaseSeconds: 0,
+        });
+        expect(first.ok).toBe(true);
+        // The lease is already over: the view says ready with no claim held.
+        expect(store.getMessage(id)).toMatchObject({
+          ok: true,
+          value: {
+            labels: { "board.task": "ready" },
+            task: { state: "ready", claim: null },
+          },
+        });
+        const second = store.claimTask(id, {
+          token: "t2",
+          actor: "agent-b",
+          leaseSeconds: 60,
+        });
+        expect(second).toMatchObject({
+          ok: true,
+          value: { claim: { epoch: 2, token: "t2" } },
+        });
+      } finally {
+        close();
+      }
+    });
+
+    test("renew extends a live claim; the wrong token or a spent lease loses it", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const made = store.createTask({
+          channel: "dev",
+          text: "renew me",
+          author: AUTHOR,
+          owner: "prj_1",
+        });
+        if (!made.ok) throw new Error("fixture task failed");
+        const id = made.value.message.id;
+        store.claimTask(id, {
+          token: "t1",
+          actor: "agent-a",
+          leaseSeconds: 60,
+        });
+
+        const renewed = store.renewTask(id, {
+          epoch: 1,
+          token: "t1",
+          leaseSeconds: 120,
+        });
+        expect(renewed).toMatchObject({
+          ok: true,
+          value: { until: expect.any(String) },
+        });
+
+        const wrongToken = store.renewTask(id, {
+          epoch: 1,
+          token: "other",
+          leaseSeconds: 60,
+        });
+        expect(wrongToken).toEqual({
+          ok: false,
+          refusal: { code: "claim_lost" },
+        });
+        const wrongEpoch = store.renewTask(id, {
+          epoch: 0,
+          token: "t1",
+          leaseSeconds: 60,
+        });
+        expect(wrongEpoch).toEqual({
+          ok: false,
+          refusal: { code: "claim_lost" },
+        });
+      } finally {
+        close();
+      }
+    });
+
+    test("release hands the task back; complete finishes it and readies its waiters", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const prerequisite = store.createTask({
+          channel: "dev",
+          text: "prerequisite",
+          author: AUTHOR,
+          owner: "prj_1",
+        });
+        const dependent = store.createTask({
+          channel: "dev",
+          text: "dependent",
+          author: AUTHOR,
+          owner: "prj_1",
+          needs: prerequisite.ok ? [prerequisite.value.message.id] : [],
+        });
+        if (!prerequisite.ok || !dependent.ok)
+          throw new Error("fixture tasks failed");
+        expect(dependent.value.message).toMatchObject({
+          labels: { "board.task": "waiting" },
+          task: { state: "waiting", needs: [prerequisite.value.message.id] },
+        });
+
+        // The prerequisite claims, releases, and comes back ready.
+        const id = prerequisite.value.message.id;
+        store.claimTask(id, {
+          token: "t1",
+          actor: "agent-a",
+          leaseSeconds: 60,
+        });
+        const released = store.releaseTask(id, { epoch: 1, token: "t1" });
+        expect(released).toMatchObject({
+          ok: true,
+          value: {
+            labels: { "board.task": "ready" },
+            task: { state: "ready", claim: null },
+          },
+        });
+        const releasedAgain = store.releaseTask(id, { epoch: 1, token: "t1" });
+        expect(releasedAgain).toEqual({
+          ok: false,
+          refusal: { code: "claim_lost" },
+        });
+
+        // Completing the prerequisite readies the dependent.
+        store.claimTask(id, {
+          token: "t2",
+          actor: "agent-b",
+          leaseSeconds: 60,
+        });
+        const completed = store.completeTask(id, {
+          epoch: 2,
+          token: "t2",
+          result: "built",
+        });
+        expect(completed).toMatchObject({
+          ok: true,
+          value: { task: { state: "completed", result: "built", claim: null } },
+        });
+        expect(store.getMessage(dependent.value.message.id)).toMatchObject({
+          ok: true,
+          value: {
+            labels: { "board.task": "ready" },
+            task: { state: "ready" },
+          },
+        });
+
+        // The journal carries the whole story, gapless.
+        const events = store.eventsAfter(0);
+        expect(events.map((event) => event.type)).toEqual([
+          "task.created",
+          "task.created",
+          "task.claimed",
+          "task.released",
+          "task.claimed",
+          "task.completed",
+          "task.ready",
+        ]);
+        expect(events.map((event, index) => event.seq)).toEqual(
+          events.map((_, index) => index + 1),
+        );
+        // No claim token ever reaches the journal.
+        for (const event of events) {
+          expect(JSON.stringify(event.payload)).not.toContain("t1");
+          expect(JSON.stringify(event.payload)).not.toContain("t2");
+        }
+      } finally {
+        close();
+      }
+    });
+
+    test("fail, block, unblock, reopen, assign, needs, and cancel behave as their contracts say", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const made = store.createTask({
+          channel: "dev",
+          text: "troubled",
+          author: AUTHOR,
+          owner: "prj_1",
+        });
+        if (!made.ok) throw new Error("fixture task failed");
+        const id = made.value.message.id;
+
+        const assigned = store.assignTask(id, { for: "agent-a" });
+        expect(assigned).toMatchObject({
+          ok: true,
+          value: { task: { for: "agent-a" } },
+        });
+
+        store.claimTask(id, {
+          token: "t1",
+          actor: "agent-a",
+          leaseSeconds: 60,
+        });
+        const blocked = store.blockTask(id, {
+          epoch: 1,
+          token: "t1",
+          kind: "person",
+          reason: "waiting on ada",
+        });
+        expect(blocked).toMatchObject({
+          ok: true,
+          value: {
+            task: {
+              state: "blocked",
+              blocked: { kind: "person", reason: "waiting on ada" },
+            },
+          },
+        });
+        // The claim survives a block; unblocking gives it back.
+        const unblocked = store.unblockTask(id);
+        expect(unblocked).toMatchObject({
+          ok: true,
+          value: { task: { state: "claimed", blocked: null } },
+        });
+        const unblockAgain = store.unblockTask(id);
+        expect(unblockAgain).toMatchObject({
+          ok: true,
+          value: { task: { state: "claimed" } },
+        });
+
+        const failed = store.failTask(id, {
+          epoch: 1,
+          token: "t1",
+          reason: "boom",
+        });
+        expect(failed).toMatchObject({
+          ok: true,
+          value: { task: { state: "failed", reason: "boom", claim: null } },
+        });
+        const reopened = store.reopenTask(id);
+        expect(reopened).toMatchObject({
+          ok: true,
+          value: { task: { state: "ready", reason: null } },
+        });
+        // A task that isn't failed is left as it is.
+        const reopenAgain = store.reopenTask(id);
+        expect(reopenAgain).toMatchObject({
+          ok: true,
+          value: { task: { state: "ready" } },
+        });
+
+        const canceled = store.cancelTask(id, { reason: "obsolete" });
+        expect(canceled).toMatchObject({
+          ok: true,
+          value: { task: { state: "canceled", reason: "obsolete" } },
+        });
+        const cancelAgain = store.cancelTask(id, { reason: "again" });
+        expect(cancelAgain).toMatchObject({
+          ok: true,
+          value: { task: { state: "canceled", reason: "obsolete" } },
+        });
+      } finally {
+        close();
+      }
+    });
+
+    test("setTaskNeeds validates its prerequisites and refuses cycles", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const a = store.createTask({
+          channel: "dev",
+          text: "a",
+          author: AUTHOR,
+          owner: "p",
+        });
+        const b = store.createTask({
+          channel: "dev",
+          text: "b",
+          author: AUTHOR,
+          owner: "p",
+        });
+        if (!a.ok || !b.ok) throw new Error("fixture tasks failed");
+        const aId = a.value.message.id;
+        const bId = b.value.message.id;
+
+        expect(store.setTaskNeeds(aId, { needs: ["999"] })).toEqual({
+          ok: false,
+          refusal: { code: "invalid_needs" },
+        });
+        expect(store.setTaskNeeds(aId, { needs: [aId] })).toEqual({
+          ok: false,
+          refusal: { code: "invalid_needs" },
+        });
+        expect(store.setTaskNeeds(aId, { needs: [bId] })).toMatchObject({
+          ok: true,
+          value: { task: { state: "waiting", needs: [bId] } },
+        });
+        // b waiting on a while a waits on b would make each wait for itself.
+        expect(store.setTaskNeeds(bId, { needs: [aId] })).toEqual({
+          ok: false,
+          refusal: { code: "invalid_needs" },
+        });
+        expect(store.setTaskNeeds(aId, { needs: [] })).toMatchObject({
+          ok: true,
+          value: { task: { state: "ready", needs: [] } },
+        });
+      } finally {
+        close();
+      }
+    });
+
+    test("channels create once, count their messages, and page", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        expect(store.createChannel("dev")).toEqual({
+          path: "dev",
+          created: true,
+          channel: { path: "dev", messages: 0, threads: 0, lastIndex: 0 },
+        });
+        expect(store.createChannel("dev").created).toBe(false);
+        store.post({ channel: "dev", text: "one", author: AUTHOR });
+        const root = store.post({
+          channel: "dev",
+          text: "two",
+          author: AUTHOR,
+        });
+        if (!root.ok) throw new Error("fixture post failed");
+        store.reply({
+          channel: "dev",
+          thread: root.value.id,
+          after: null,
+          text: "r",
+          author: OTHER,
+        });
+        store.post({ channel: "dev/inner", text: "elsewhere", author: AUTHOR });
+
+        const view = store.channelView("dev");
+        expect(view).toMatchObject({ path: "dev", messages: 3, threads: 2 });
+        expect(store.channelView("absent")).toBeNull();
+
+        const page = store.channelsPage({ prefix: "dev/" });
+        if (!page.ok) throw new Error("channels page failed");
+        expect(page.value.channels.map((channel) => channel.path)).toEqual([
+          "dev/inner",
+        ]);
+        const all = store.channelsPage({});
+        if (!all.ok) throw new Error("channels page failed");
+        expect(all.value.channels.map((channel) => channel.path)).toEqual([
+          "dev",
+          "dev/inner",
+        ]);
+        expect(all.value.next).toBeNull();
+        const first = store.channelsPage({ limit: 1 });
+        if (!first.ok) throw new Error("channels page failed");
+        expect(first.value.channels.map((channel) => channel.path)).toEqual([
+          "dev",
+        ]);
+        expect(first.value.next).toBe("dev");
+        const rest = store.channelsPage({ after: "dev" });
+        if (!rest.ok) throw new Error("channels page failed");
+        expect(rest.value.channels.map((c) => c.path)).toEqual(["dev/inner"]);
+      } finally {
+        close();
+      }
+    });
+
+    test("channel messages page by the message-id cursor, oldest first", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        for (const text of ["one", "two", "three"]) {
+          const made = store.post({ channel: "dev", text, author: AUTHOR });
+          if (!made.ok) throw new Error("fixture post failed");
+        }
+        const channel = store.channelMessages("dev", { limit: 2 });
+        if (!channel.ok) throw new Error("channel page failed");
+        expect(channel.value.messages.map((message) => message.text)).toEqual([
+          "one",
+          "two",
+        ]);
+        expect(channel.value.cursor).toBe("2");
+        const next = store.channelMessages("dev", {
+          after: channel.value.cursor,
+        });
+        if (!next.ok) throw new Error("channel page failed");
+        expect(next.value.messages.map((message) => message.text)).toEqual([
+          "three",
+        ]);
+        expect(next.value.cursor).toBe("3");
+        expect(
+          store.channelMessages("dev", { after: next.value.cursor }),
+        ).toMatchObject({
+          ok: true,
+          value: { messages: [], cursor: "3" },
+        });
+        expect(store.channelMessages("dev", { after: "garbage!" })).toEqual({
+          ok: false,
+          refusal: { code: "invalid_cursor" },
+        });
+      } finally {
+        close();
+      }
+    });
+
+    test("threads page by the activity boundary cursor, newest thread first", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const roots: string[] = [];
+        for (const text of ["older", "middle", "newer"]) {
+          const made = store.post({ channel: "dev", text, author: AUTHOR });
+          if (!made.ok) throw new Error("fixture post failed");
+          roots.push(made.value.id);
+        }
+        // Activity, not creation, orders threads: a late reply bumps the oldest.
+        store.reply({
+          channel: "dev",
+          thread: roots[0]!,
+          after: null,
+          text: "late reply",
+          author: OTHER,
+        });
+
+        const first = store.threadsPage({ limit: 2 });
+        if (!first.ok) throw new Error("threads page failed");
+        expect(first.value.threads.map((thread) => thread.message.id)).toEqual([
+          roots[0]!,
+          roots[2]!,
+        ]);
+        expect(first.value.threads[0]).toMatchObject({ replies: 1 });
+        expect(first.value.older).toBeString();
+        if (typeof first.value.older !== "string")
+          throw new Error("no boundary cursor");
+
+        const second = store.threadsPage({ boundary: first.value.older });
+        if (!second.ok) throw new Error("threads page failed");
+        expect(second.value.threads.map((thread) => thread.message.id)).toEqual(
+          [roots[1]!],
+        );
+        expect(second.value.older).toBeNull();
+
+        // Deleted replies don't count in the summary.
+        const bumped = first.value.threads[0];
+        if (!bumped?.last) throw new Error("expected a live last reply");
+        store.deleteMessage(bumped.last.id, { actor: "ada" });
+        const recount = store.threadsPage({ limit: 2 });
+        if (!recount.ok) throw new Error("threads page failed");
+        expect(recount.value.threads[0]).toMatchObject({
+          replies: 0,
+          last: null,
+        });
+      } finally {
+        close();
+      }
+    });
+
+    test("journal reads answer the events after a sequence, and the head", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        store.post({ channel: "dev", text: "one", author: AUTHOR });
+        store.post({ channel: "dev", text: "two", author: AUTHOR });
+        expect(store.journalHead()).toBe(2);
+        const rest = store.eventsAfter(1);
+        expect(rest.map((event) => event.seq)).toEqual([2]);
+        expect(rest[0]?.type).toBe("message.posted");
+        expect(rest[0]?.actor).toBe("ada");
+        expect(store.eventsAfter(2)).toEqual([]);
+        const everything = store.eventsAfter(0, 1);
+        expect(everything.map((event) => event.seq)).toEqual([1]);
+      } finally {
+        close();
+      }
+    });
+
+    test("a failed write leaves no journal sequence gap and no spent message id", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const first = store.post({
+          channel: "dev",
+          text: "one",
+          author: AUTHOR,
+        });
+        expect(first).toMatchObject({ ok: true, value: { id: "1" } });
+        // This write loses its race and must leave nothing behind.
+        store.post({
+          channel: "dev",
+          text: "x",
+          labels: { "board.task": "" },
+          author: AUTHOR,
+        });
+        const second = store.post({
+          channel: "dev",
+          text: "two",
+          author: AUTHOR,
+        });
+        expect(second).toMatchObject({ ok: true, value: { id: "2" } });
+        expect(store.journalHead()).toBe(2);
+        const seqs = store.eventsAfter(0).map((event) => event.seq);
+        expect(seqs).toEqual([1, 2]);
+      } finally {
+        close();
+      }
+    });
+
+    test("a post's client id is findable again", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        store.post({
+          channel: "dev",
+          text: "once",
+          author: AUTHOR,
+          clientId: "client-1",
+        });
+        const found = store.findByClient("client-1");
+        expect(found).toMatchObject({ ok: true, value: { text: "once" } });
+        expect(store.findByClient("absent")).toEqual({
+          ok: false,
+          code: "not_found",
+        });
+      } finally {
+        close();
+      }
+    });
+  });
+}
+
+describe("the board store's durability", () => {
+  test("a closed and reopened database keeps every row it committed", () => {
+    const dir = mkdtempSync(join(tmpdir(), "board-store-durability-"));
+    try {
+      const path = join(dir, "board.db");
+      const root = (() => {
+        const store = new BoardStore(new ShimStorage(path));
+        const made = store.post({
+          channel: "dev",
+          text: "durable",
+          labels: { kept: "" },
+          author: AUTHOR,
+          clientId: "c-1",
+        });
+        if (!made.ok) throw new Error("fixture post failed");
+        const reply = store.reply({
+          channel: "dev",
+          thread: made.value.id,
+          after: null,
+          text: "kept too",
+          author: OTHER,
+        });
+        if (!reply.ok) throw new Error("fixture reply failed");
+        store.createTask({
+          channel: "dev",
+          text: "task",
+          author: AUTHOR,
+          owner: "prj_1",
+          claim: true,
+          token: "keep-token",
+          leaseSeconds: 600,
+        });
+        store.close();
+        return made.value.id;
+      })();
+      const reopened = new BoardStore(new ShimStorage(path));
+      expect(reopened.getMessage(root)).toMatchObject({
+        ok: true,
+        value: {
+          text: "durable",
+          labels: { kept: "" },
+          version: 1,
+          revision: 1,
+        },
+      });
+      expect(reopened.getReplies(root)).toHaveLength(1);
+      expect(reopened.findByClient("c-1")).toMatchObject({ ok: true });
+      expect(reopened.journalHead()).toBe(3);
+      const tasks = reopened.tasksByState();
+      expect(tasks).toHaveLength(1);
+      expect(tasks[0]).toMatchObject({
+        labels: { "board.task": "claimed" },
+        task: {
+          state: "claimed",
+          epoch: 1,
+          claim: { actor: "ada", until: expect.any(String) },
+        },
+      });
+      reopened.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("re-initializing the schema on an existing database changes nothing", () => {
+    const dir = mkdtempSync(join(tmpdir(), "board-store-schema-"));
+    try {
+      const path = join(dir, "board.db");
+      const first = new BoardStore(new ShimStorage(path));
+      first.post({ channel: "dev", text: "kept", author: AUTHOR });
+      first.close();
+      const second = new BoardStore(new ShimStorage(path));
+      expect(second.getMessage("1")).toMatchObject({
+        ok: true,
+        value: { text: "kept" },
+      });
+      expect(second.journalHead()).toBe(1);
+      second.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("the storage seam swap", () => {
+  test("the same operations run over a fresh in-memory instance built through the seam", () => {
+    mkdirSync("/tmp/opencode", { recursive: true });
+    // The store only ever sees the Storage interface, so a second independent
+    // SQLite instance behaves identically — the seam, not the engine.
+    const a = new BoardStore(new ShimStorage(":memory:"));
+    const b = new BoardStore(new ShimStorage(":memory:"));
+    const madeA = a.post({ channel: "dev", text: "in a", author: AUTHOR });
+    const madeB = b.post({ channel: "dev", text: "in b", author: AUTHOR });
+    expect(madeA).toMatchObject({ ok: true, value: { id: "1", text: "in a" } });
+    expect(madeB).toMatchObject({ ok: true, value: { id: "1", text: "in b" } });
+    expect(b.getMessage("1")).toMatchObject({
+      ok: true,
+      value: { text: "in b" },
+    });
+    expect(a.getMessage("1")).toMatchObject({
+      ok: true,
+      value: { text: "in a" },
+    });
+  });
+});

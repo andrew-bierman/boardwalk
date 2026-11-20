@@ -1,0 +1,179 @@
+import type { Storage } from "../storage/interface.ts";
+
+/**
+ * The schema version this build reads and writes. A database stamped with a
+ * higher version was made by a newer build: refuse it rather than misread it.
+ */
+export const SCHEMA_VERSION = 1;
+
+const TABLES: readonly string[] = [
+  // Board-level metadata: the schema version lives here.
+  `CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  )`,
+
+  // One row per channel path, with the counts a channel view carries.
+  `CREATE TABLE IF NOT EXISTS channels (
+    path TEXT PRIMARY KEY,
+    messages INTEGER NOT NULL DEFAULT 0,
+    threads INTEGER NOT NULL DEFAULT 0,
+    last_index INTEGER NOT NULL DEFAULT 0
+  )`,
+
+  // Every message, tombstones included: a deleted message keeps its row readable.
+  // A root carries thread = its own id; a reply carries the root's id.
+  `CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY,
+    channel TEXT NOT NULL,
+    thread INTEGER NOT NULL,
+    parent INTEGER,
+    after INTEGER,
+    client TEXT,
+    author TEXT NOT NULL,
+    text TEXT NOT NULL,
+    labels TEXT NOT NULL,
+    reactions TEXT NOT NULL,
+    origin TEXT,
+    from_key TEXT,
+    no_sync INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    edited_at TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS messages_channel_thread ON messages (channel, thread)`,
+  `CREATE INDEX IF NOT EXISTS messages_client ON messages (client)`,
+  // The reply-order fence: which reply already holds a thread's after slot.
+  `CREATE INDEX IF NOT EXISTS messages_thread_after ON messages (thread, after)`,
+
+  // One row per task, keyed by its root message. Scalars that queries filter on
+  // are columns; the rest of the task record travels as JSON beside them.
+  `CREATE TABLE IF NOT EXISTS task_state (
+    message_id INTEGER PRIMARY KEY,
+    state TEXT NOT NULL,
+    epoch INTEGER NOT NULL DEFAULT 0,
+    claim_token TEXT,
+    claim_until TEXT,
+    claim_holder TEXT,
+    assignee TEXT,
+    needs_human INTEGER NOT NULL DEFAULT 0,
+    data TEXT NOT NULL DEFAULT '{}'
+  )`,
+  `CREATE INDEX IF NOT EXISTS task_state_state ON task_state (state)`,
+
+  // Which tasks wait for which: an edge from the waiter to its prerequisite.
+  `CREATE TABLE IF NOT EXISTS task_needs (
+    message_id INTEGER NOT NULL,
+    needs_id INTEGER NOT NULL,
+    PRIMARY KEY (message_id, needs_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS task_needs_reverse ON task_needs (needs_id)`,
+
+  // The event log: the only event truth. Sequences are allocated inside the
+  // commit transaction, so a failed write leaves no gap. Never truncated.
+  `CREATE TABLE IF NOT EXISTS journal (
+    seq INTEGER PRIMARY KEY,
+    type TEXT NOT NULL,
+    actor TEXT,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+
+  // All id sequences: message ids, journal sequences, inbox arrival order.
+  // Each allocation is an UPDATE inside the transaction that spends it.
+  `CREATE TABLE IF NOT EXISTS counters (
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+  )`,
+
+  // Registered watchers: the tail expression as JSON, the actor they act as.
+  `CREATE TABLE IF NOT EXISTS watchers (
+    id TEXT PRIMARY KEY,
+    tail TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+
+  // Journal sequences a watcher's tail matched, with the delivery lease and ack.
+  `CREATE TABLE IF NOT EXISTS watcher_matches (
+    watcher TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    lease_until TEXT,
+    acked INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (watcher, seq)
+  )`,
+  `CREATE INDEX IF NOT EXISTS watcher_matches_lease ON watcher_matches (watcher, lease_until)`,
+
+  // A thread's sync: its channel, its targets, each platform thread it is on.
+  `CREATE TABLE IF NOT EXISTS sync_threads (
+    thread INTEGER PRIMARY KEY,
+    data TEXT NOT NULL
+  )`,
+  // Platform thread key → the board thread it belongs to.
+  `CREATE TABLE IF NOT EXISTS sync_external_threads (
+    external TEXT PRIMARY KEY,
+    thread INTEGER NOT NULL
+  )`,
+  // Where each message's copy lives, per target: the delivery receipt.
+  `CREATE TABLE IF NOT EXISTS sync_receipts (
+    message_id INTEGER NOT NULL,
+    target TEXT NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY (message_id, target)
+  )`,
+  // Platform message key → the board message it is a copy of, or came in as.
+  `CREATE TABLE IF NOT EXISTS sync_find (
+    key TEXT PRIMARY KEY,
+    thread INTEGER NOT NULL,
+    message_id INTEGER
+  )`,
+
+  // Platform events waiting for their sync to deliver them: deduplicated per
+  // sync key, leased to the deliverer until it acks.
+  `CREATE TABLE IF NOT EXISTS inbox_events (
+    id TEXT PRIMARY KEY,
+    key TEXT NOT NULL,
+    dedupe TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    arrival INTEGER NOT NULL,
+    event TEXT NOT NULL,
+    raw TEXT,
+    lease_until TEXT,
+    acked INTEGER NOT NULL DEFAULT 0,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS inbox_events_dedupe ON inbox_events (key, dedupe)`,
+  `CREATE INDEX IF NOT EXISTS inbox_events_delivery ON inbox_events (key, arrival)`,
+];
+
+/**
+ * Creates every table and index that isn't there yet, and stamps the schema
+ * version. Idempotent: safe to run at every bind. A database from a newer build
+ * is refused rather than misread.
+ */
+export function initSchema(storage: Storage): void {
+  storage.transactionSync(() => {
+    storage.sql.exec(TABLES[0]!);
+    const stamped = storage.sql
+      .exec("SELECT value FROM meta WHERE key = 'schema_version'")
+      .toArray()[0];
+    if (stamped !== undefined) {
+      const version = Number(stamped.value);
+      if (version > SCHEMA_VERSION)
+        throw new Error(
+          `Board schema version ${version} is newer than this build reads (${SCHEMA_VERSION})`,
+        );
+    }
+    for (const ddl of TABLES.slice(1)) storage.sql.exec(ddl);
+    if (stamped === undefined)
+      storage.sql.exec(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
+        String(SCHEMA_VERSION),
+      );
+  });
+}

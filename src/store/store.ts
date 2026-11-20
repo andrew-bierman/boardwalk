@@ -1,0 +1,1636 @@
+import type {
+  ChannelView,
+  MessageView,
+  TaskClaim,
+  TaskView,
+} from "@vercel/board";
+import {
+  decodeMessageCursor,
+  decodeThreadBoundary,
+  encodeMessageCursor,
+  encodeThreadBoundary,
+  type ThreadBoundary,
+} from "../model/cursors.ts";
+import { createLabels } from "../model/labels.ts";
+import {
+  guardJsonBytes,
+  messageRef,
+  orderReplies,
+  parseMessageRef,
+  rowToMessage,
+} from "../model/messages.ts";
+import type {
+  AuthorBlob,
+  BoardLabels,
+  JournalEntry,
+  JsonValue,
+  NotFound,
+  ReadResult,
+  StoreRefusal,
+  StoreResult,
+  TaskRecord,
+  TaskStateName,
+} from "../model/types.ts";
+import {
+  commit,
+  fenceless,
+  type CommitInput,
+  type CommitOutcome,
+  type Tx,
+} from "./commit.ts";
+import { initSchema } from "./schema.ts";
+import type { SqlRow, SqlValue, Storage } from "../storage/interface.ts";
+
+const TASK_LABEL = "board.task";
+
+const NOT_FOUND: StoreRefusal = { ok: false, code: "not_found" };
+
+const labelApi = createLabels();
+
+/** One read's SQL: rows out of the storage, nothing more. */
+type ReadSql = (query: string, ...bindings: SqlValue[]) => SqlRow[];
+
+export interface BoardStoreOptions {
+  /** The clock every stored timestamp wears. Defaults to the real one. */
+  now?: () => string;
+}
+
+export interface PostInput {
+  channel: string;
+  text: string;
+  labels?: BoardLabels;
+  author: AuthorBlob;
+  clientId?: string | null;
+  fromKey?: string | null;
+  origin?: JsonValue;
+  noSync?: boolean;
+}
+
+export interface ReplyInput extends Omit<PostInput, "labels"> {
+  /** The thread's root. */
+  thread: string;
+  /** The message this reply follows in the thread's order; null opens the thread. */
+  after: string | null;
+  labels?: BoardLabels;
+}
+
+export interface CreateTaskInput extends PostInput {
+  /** The principal the task belongs to. */
+  owner: string;
+  /** The task roots this one waits for. */
+  needs?: readonly string[];
+  /** The one actor that may claim it, or null for anyone who may. */
+  for?: string | null;
+  /** Claims it as it's made; takes `token` and `leaseSeconds` with it. */
+  claim?: boolean;
+  token?: string;
+  leaseSeconds?: number;
+}
+
+export interface ClaimTaskInput {
+  token: string;
+  actor: string;
+  leaseSeconds: number;
+}
+
+export interface FencedTaskInput {
+  epoch: number;
+  token: string;
+}
+
+export interface RenewTaskInput extends FencedTaskInput {
+  leaseSeconds: number;
+  /** The claim holder, as journal rows carry who did it. */
+  actor?: string;
+}
+
+export interface CompleteTaskInput extends FencedTaskInput {
+  result?: string;
+}
+
+export interface BlockTaskInput {
+  epoch?: number;
+  token?: string;
+  kind?: string | null;
+  reason: string;
+  /** The holder, when a claim's write blocks it. */
+  actor?: string;
+}
+
+export interface ThreadSummary {
+  message: MessageView;
+  replies: number;
+  last: MessageView | null;
+}
+
+export interface ThreadsPage {
+  threads: ThreadSummary[];
+  /** Where the next page reads on from, as `boundary`. */
+  cursor: string | null;
+  /** The boundary for the threads last active before this page's, null when none follow. */
+  older: string | null;
+}
+
+export interface ChannelsPageResult {
+  channels: ChannelView[];
+  /** The path the next page reads on from, as `after`; null when none follow. */
+  next: string | null;
+}
+
+function refused<T>(refusal: StoreRefusal): StoreResult<T> {
+  return { ok: false, refusal };
+}
+
+function clampLimit(limit: number | undefined): number {
+  if (limit === undefined || !Number.isSafeInteger(limit) || limit <= 0)
+    return 50;
+  return Math.min(limit, 500);
+}
+
+function decodeStoredJson(value: SqlValue): unknown | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The board's storage core. Every byte of board state lives in the SQLite
+ * storage it was built over — messages and their threads, tasks and their
+ * waits, the journal that is the only event truth, channels, watchers, sync
+ * records, and the inbox. All writes go through the claim-then-write commit,
+ * so the transaction is the only arbiter anything needs. A lease whose end has
+ * passed reads as no claim at all: expiry is derived, never written on a read.
+ */
+export class BoardStore {
+  private readonly now: () => string;
+
+  constructor(
+    private readonly storage: Storage,
+    options: BoardStoreOptions = {},
+  ) {
+    this.now = options.now ?? (() => new Date().toISOString());
+    initSchema(storage);
+  }
+
+  /** Closes the underlying database when it can be closed (the shim can). */
+  close(): void {
+    const closable = this.storage as Partial<{ close(): void }>;
+    closable.close?.();
+  }
+
+  // ── messages ────────────────────────────────────────────────────────────
+
+  post(input: PostInput): StoreResult<MessageView> {
+    const guarded = labelApi.guardCallerLabels(input.labels ?? {});
+    if (!guarded.ok) return refused(guarded.error);
+    const tooLarge = this.guardPayload(input.text, input.labels, input.origin);
+    if (tooLarge) return refused(tooLarge);
+    return this.map(
+      this.run({
+        claim: fenceless,
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          const id = tx.nextId("message");
+          this.insertMessage(tx, id, id, null, null, input, 1, 1);
+          tx.run(
+            "INSERT INTO channels (path) VALUES (?) ON CONFLICT(path) DO NOTHING",
+            input.channel,
+          );
+          tx.run(
+            "UPDATE channels SET messages = messages + 1, threads = threads + 1, last_index = ? WHERE path = ?",
+            id,
+            input.channel,
+          );
+          tx.journal("message.posted", input.author.by.actor, {
+            id,
+            channel: input.channel,
+            text: input.text,
+            re: null,
+            replyTo: null,
+            thread: id,
+            labels: labelApi.toStoredLabels(input.labels ?? {}),
+            noSync: input.noSync ?? false,
+            by: input.author.by,
+            origin: input.origin ?? null,
+            from: input.fromKey ?? null,
+          });
+          return this.readIn(tx, id);
+        },
+      }),
+    );
+  }
+
+  reply(input: ReplyInput): StoreResult<MessageView> {
+    const guarded = labelApi.guardCallerLabels(input.labels ?? {});
+    if (!guarded.ok) return refused(guarded.error);
+    const threadId = parseMessageRef(input.thread);
+    if (threadId === null) return refused(NOT_FOUND);
+    const afterId = input.after === null ? null : parseMessageRef(input.after);
+    if (input.after !== null && afterId === null) return refused(NOT_FOUND);
+    const tooLarge = this.guardPayload(input.text, input.labels, input.origin);
+    if (tooLarge) return refused(tooLarge);
+    return this.map(
+      this.run({
+        claim: {
+          query: "SELECT id, deleted FROM messages WHERE id = ?",
+          args: [threadId],
+        },
+        conflict: () => NOT_FOUND,
+        apply: (tx, claimed) => {
+          if (claimed[0]?.deleted === 1)
+            return { ok: false, conflict: NOT_FOUND };
+          const holder = tx
+            .rows(
+              "SELECT id FROM messages WHERE thread = ? AND after IS ? AND id != thread LIMIT 1",
+              threadId,
+              afterId,
+            )
+            .map((row) => Number(row.id))[0];
+          if (holder !== undefined)
+            return {
+              ok: false,
+              conflict: { code: "newer_message", newer: messageRef(holder) },
+            };
+          const id = tx.nextId("message");
+          this.insertMessage(
+            tx,
+            id,
+            threadId,
+            afterId ?? threadId,
+            afterId,
+            input,
+            1,
+            1,
+          );
+          tx.run(
+            "UPDATE channels SET messages = messages + 1, last_index = ? WHERE path = ?",
+            id,
+            input.channel,
+          );
+          tx.journal("message.posted", input.author.by.actor, {
+            id,
+            channel: input.channel,
+            text: input.text,
+            re: threadId,
+            replyTo: afterId === null || afterId === threadId ? null : afterId,
+            thread: threadId,
+            labels: labelApi.toStoredLabels(input.labels ?? {}),
+            noSync: input.noSync ?? false,
+            by: input.author.by,
+            origin: input.origin ?? null,
+            from: input.fromKey ?? null,
+          });
+          return this.readIn(tx, id);
+        },
+      }),
+    );
+  }
+
+  edit(
+    id: string,
+    input: { text: string; revision?: number; actor: string },
+  ): StoreResult<MessageView> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    const tooLarge = guardJsonBytes({ text: input.text });
+    if (tooLarge) return refused(tooLarge);
+    return this.map(
+      this.run({
+        claim:
+          input.revision === undefined
+            ? { query: "SELECT id FROM messages WHERE id = ?", args: [numeric] }
+            : {
+                query: "SELECT id FROM messages WHERE id = ? AND revision = ?",
+                args: [numeric, input.revision],
+              },
+        conflict: (tx) => this.revisionConflict(tx.rows, numeric),
+        apply: (tx) => {
+          if (this.isDeleted(tx.rows, numeric))
+            return { ok: false, conflict: NOT_FOUND };
+          tx.run(
+            "UPDATE messages SET text = ?, version = version + 1, revision = revision + 1, edited_at = ? WHERE id = ?",
+            input.text,
+            this.now(),
+            numeric,
+          );
+          tx.journal("message.edited", input.actor, {
+            id: numeric,
+            text: input.text,
+          });
+          return this.readIn(tx, numeric);
+        },
+      }),
+    );
+  }
+
+  deleteMessage(
+    id: string,
+    input: { revision?: number; actor: string },
+  ): StoreResult<MessageView> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    return this.map(
+      this.run({
+        claim:
+          input.revision === undefined
+            ? { query: "SELECT id FROM messages WHERE id = ?", args: [numeric] }
+            : {
+                query: "SELECT id FROM messages WHERE id = ? AND revision = ?",
+                args: [numeric, input.revision],
+              },
+        conflict: (tx) => this.revisionConflict(tx.rows, numeric),
+        apply: (tx) => {
+          const row = tx.rows(
+            "SELECT deleted, thread FROM messages WHERE id = ?",
+            numeric,
+          )[0];
+          if (!row || row.deleted === 1)
+            return { ok: false, conflict: NOT_FOUND };
+          tx.run(
+            "UPDATE messages SET deleted = 1, version = version + 1, revision = revision + 1 WHERE id = ?",
+            numeric,
+          );
+          tx.journal("message.deleted", input.actor, {
+            id: numeric,
+            thread: Number(row.thread),
+          });
+          return this.readIn(tx, numeric);
+        },
+      }),
+    );
+  }
+
+  react(
+    id: string,
+    input: { emoji: string; remove?: boolean; actor: string },
+  ): StoreResult<MessageView> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    return this.map(
+      this.run({
+        claim: {
+          query: "SELECT id FROM messages WHERE id = ?",
+          args: [numeric],
+        },
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          if (this.isDeleted(tx.rows, numeric))
+            return { ok: false, conflict: NOT_FOUND };
+          const thread = this.threadOf(tx.rows, numeric);
+          const reactions = this.storedReactions(tx.rows, numeric);
+          const actors = reactions[input.emoji] ?? [];
+          const next = input.remove
+            ? actors.filter((actor) => actor !== input.actor)
+            : actors.includes(input.actor)
+              ? actors
+              : [...actors, input.actor];
+          const updated = { ...reactions, [input.emoji]: next };
+          if (next.length === 0) delete updated[input.emoji];
+          tx.run(
+            "UPDATE messages SET reactions = ?, version = version + 1 WHERE id = ?",
+            JSON.stringify(updated),
+            numeric,
+          );
+          tx.journal(
+            input.remove ? "reaction.removed" : "reaction.added",
+            input.actor,
+            {
+              id: numeric,
+              emoji: input.emoji,
+              actor: input.actor,
+              thread,
+            },
+          );
+          return this.readIn(tx, numeric);
+        },
+      }),
+    );
+  }
+
+  setLabels(
+    id: string,
+    input: {
+      set?: BoardLabels;
+      unset?: readonly string[];
+      if?: Record<string, string | null>;
+      actor: string;
+    },
+  ): StoreResult<MessageView> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    const guarded = labelApi.guardCallerLabels(input.set ?? {});
+    if (!guarded.ok) return refused(guarded.error);
+    for (const name of input.unset ?? []) {
+      const labelRefusal = labelApi.guardCallerLabel(name);
+      if (labelRefusal) return refused(labelRefusal);
+    }
+    return this.map(
+      this.run({
+        claim: {
+          query: "SELECT id FROM messages WHERE id = ?",
+          args: [numeric],
+        },
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          if (this.isDeleted(tx.rows, numeric))
+            return { ok: false, conflict: NOT_FOUND };
+          const stored = this.storedLabelsMap(tx.rows, numeric);
+          for (const [name, expected] of Object.entries(input.if ?? {})) {
+            const actual = Object.hasOwn(stored, name)
+              ? (stored[name] ?? "")
+              : null;
+            if (actual !== expected)
+              return {
+                ok: false,
+                conflict: { code: "label_conflict", label: name },
+              };
+          }
+          const merged = this.mergeTaskLabel(
+            stored,
+            input.set ?? {},
+            input.unset ?? [],
+            this.taskStateName(tx.rows, numeric),
+          );
+          tx.run(
+            "UPDATE messages SET labels = ?, version = version + 1 WHERE id = ?",
+            JSON.stringify(merged),
+            numeric,
+          );
+          tx.journal("labels.changed", input.actor, {
+            id: numeric,
+            labels: labelApi.fromStoredLabels(merged),
+          });
+          return this.readIn(tx, numeric);
+        },
+      }),
+    );
+  }
+
+  // ── tasks ───────────────────────────────────────────────────────────────
+
+  createTask(
+    input: CreateTaskInput,
+  ): StoreResult<{ message: MessageView; claim: TaskClaim | null }> {
+    const guarded = labelApi.guardCallerLabels(input.labels ?? {});
+    if (!guarded.ok) return refused(guarded.error);
+    const tooLarge = this.guardPayload(input.text, input.labels, input.origin);
+    if (tooLarge) return refused(tooLarge);
+    const needs: number[] = [];
+    for (const need of input.needs ?? []) {
+      const numeric = parseMessageRef(need);
+      if (numeric === null) return refused({ code: "invalid_needs" });
+      needs.push(numeric);
+    }
+    const claim = input.claim === true && typeof input.token === "string";
+    const token = claim ? (input.token as string) : null;
+    const until = claim ? this.leaseUntil(input.leaseSeconds ?? 0) : null;
+
+    return this.map(
+      this.run({
+        claim: fenceless,
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          // The whole task is one write: its root, its state, its waits, and
+          // its event land together or not at all.
+          for (const need of needs) {
+            if (!this.isTask(tx.rows, need))
+              return { ok: false, conflict: { code: "invalid_needs" } };
+          }
+          const id = tx.nextId("message");
+          const epoch = claim ? 1 : 0;
+          const state: TaskStateName =
+            needs.length > 0 ? "waiting" : claim ? "claimed" : "ready";
+          this.insertMessage(
+            tx,
+            id,
+            id,
+            null,
+            null,
+            {
+              ...input,
+              labels: this.mergeTaskLabel(
+                labelApi.toStoredLabels(input.labels ?? {}),
+                {},
+                [],
+                state,
+              ),
+            },
+            1,
+            1,
+          );
+          tx.run(
+            "INSERT INTO channels (path) VALUES (?) ON CONFLICT(path) DO NOTHING",
+            input.channel,
+          );
+          tx.run(
+            "UPDATE channels SET messages = messages + 1, threads = threads + 1, last_index = ? WHERE path = ?",
+            id,
+            input.channel,
+          );
+          tx.run(
+            "INSERT INTO task_state (message_id, state, epoch, claim_token, claim_until, claim_holder, assignee, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            id,
+            state,
+            epoch,
+            token,
+            until,
+            claim ? input.author.by.actor : null,
+            input.for ?? null,
+            JSON.stringify(this.taskRecord(input.owner, input.author.by.actor)),
+          );
+          for (const need of needs) {
+            tx.run(
+              "INSERT INTO task_needs (message_id, needs_id) VALUES (?, ?)",
+              id,
+              need,
+            );
+          }
+          tx.journal("task.created", input.author.by.actor, {
+            id,
+            channel: input.channel,
+            thread: id,
+            state,
+            needs,
+            for: input.for ?? null,
+            ...(claim ? { epoch, until } : {}),
+          });
+          const message = this.readIn(tx, id);
+          if (!message.ok) return message;
+          return {
+            ok: true,
+            value: {
+              message: message.value,
+              claim:
+                claim && token !== null && until !== null
+                  ? { epoch, token, until }
+                  : null,
+            },
+          };
+        },
+      }),
+    );
+  }
+
+  claimTask(
+    id: string,
+    input: ClaimTaskInput,
+  ): StoreResult<{ message: MessageView; claim: TaskClaim }> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    return this.map(
+      this.run({
+        claim: {
+          query: "SELECT message_id FROM task_state WHERE message_id = ?",
+          args: [numeric],
+        },
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          const row = this.taskRow(tx.rows, numeric);
+          if (!row) return { ok: false, conflict: NOT_FOUND };
+          if (!this.claimable(row))
+            return {
+              ok: false,
+              conflict: {
+                code: "task_claimed",
+                holder:
+                  row.claim_holder === null ? null : String(row.claim_holder),
+                until:
+                  row.claim_until === null ? null : String(row.claim_until),
+              },
+            };
+          const epoch = Number(row.epoch) + 1;
+          const until = this.leaseUntil(input.leaseSeconds);
+          tx.run(
+            "UPDATE task_state SET state = 'claimed', epoch = ?, claim_token = ?, claim_until = ?, claim_holder = ? WHERE message_id = ?",
+            epoch,
+            input.token,
+            until,
+            input.actor,
+            numeric,
+          );
+          this.bumpTaskLabel(tx, numeric, "claimed");
+          tx.journal("task.claimed", input.actor, {
+            id: numeric,
+            epoch,
+            until,
+          });
+          const message = this.readIn(tx, numeric);
+          if (!message.ok) return message;
+          return {
+            ok: true,
+            value: {
+              message: message.value,
+              claim: { epoch, token: input.token, until },
+            },
+          };
+        },
+      }),
+    );
+  }
+
+  renewTask(
+    id: string,
+    input: RenewTaskInput,
+  ): StoreResult<{ message: MessageView; until: string }> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    return this.map(
+      this.run({
+        claim: {
+          query: "SELECT message_id FROM task_state WHERE message_id = ?",
+          args: [numeric],
+        },
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          const row = this.taskRow(tx.rows, numeric);
+          if (!row || !this.holdsClaim(row, input.epoch, input.token))
+            return { ok: false, conflict: { code: "claim_lost" } };
+          const until = this.leaseUntil(input.leaseSeconds);
+          tx.run(
+            "UPDATE task_state SET claim_until = ? WHERE message_id = ?",
+            until,
+            numeric,
+          );
+          tx.journal("task.renewed", input.actor ?? null, {
+            id: numeric,
+            epoch: input.epoch,
+            until,
+          });
+          const message = this.readIn(tx, numeric);
+          if (!message.ok) return message;
+          return { ok: true, value: { message: message.value, until } };
+        },
+      }),
+    );
+  }
+
+  releaseTask(id: string, input: FencedTaskInput): StoreResult<MessageView> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    return this.map(
+      this.run({
+        claim: {
+          query: "SELECT message_id FROM task_state WHERE message_id = ?",
+          args: [numeric],
+        },
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          const row = this.taskRow(tx.rows, numeric);
+          if (!row || !this.holdsClaim(row, input.epoch, input.token))
+            return { ok: false, conflict: { code: "claim_lost" } };
+          const state: TaskStateName = this.needsMet(tx.rows, numeric)
+            ? "ready"
+            : "waiting";
+          tx.run(
+            "UPDATE task_state SET state = ?, claim_token = NULL, claim_until = NULL, claim_holder = NULL WHERE message_id = ?",
+            state,
+            numeric,
+          );
+          this.bumpTaskLabel(tx, numeric, state);
+          tx.journal("task.released", this.holderOf(row), { id: numeric });
+          return this.readIn(tx, numeric);
+        },
+      }),
+    );
+  }
+
+  completeTask(id: string, input: CompleteTaskInput): StoreResult<MessageView> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    return this.map(
+      this.run({
+        claim: {
+          query: "SELECT message_id FROM task_state WHERE message_id = ?",
+          args: [numeric],
+        },
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          const row = this.taskRow(tx.rows, numeric);
+          if (!row || !this.holdsClaim(row, input.epoch, input.token))
+            return { ok: false, conflict: { code: "claim_lost" } };
+          tx.run(
+            "UPDATE task_state SET state = 'completed', claim_token = NULL, claim_until = NULL, claim_holder = NULL, data = ? WHERE message_id = ?",
+            JSON.stringify({
+              ...this.taskRecordOf(row),
+              result: input.result ?? null,
+            }),
+            numeric,
+          );
+          this.bumpTaskLabel(tx, numeric, "completed");
+          tx.journal("task.completed", this.holderOf(row), {
+            id: numeric,
+            result: input.result ?? null,
+          });
+          this.readyWaiters(tx, numeric);
+          return this.readIn(tx, numeric);
+        },
+      }),
+    );
+  }
+
+  failTask(
+    id: string,
+    input: FencedTaskInput & { reason: string },
+  ): StoreResult<MessageView> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    return this.map(
+      this.run({
+        claim: {
+          query: "SELECT message_id FROM task_state WHERE message_id = ?",
+          args: [numeric],
+        },
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          const row = this.taskRow(tx.rows, numeric);
+          if (!row || !this.holdsClaim(row, input.epoch, input.token))
+            return { ok: false, conflict: { code: "claim_lost" } };
+          tx.run(
+            "UPDATE task_state SET state = 'failed', claim_token = NULL, claim_until = NULL, claim_holder = NULL, data = ? WHERE message_id = ?",
+            JSON.stringify({ ...this.taskRecordOf(row), reason: input.reason }),
+            numeric,
+          );
+          this.bumpTaskLabel(tx, numeric, "failed");
+          tx.journal("task.failed", this.holderOf(row), {
+            id: numeric,
+            reason: input.reason,
+          });
+          return this.readIn(tx, numeric);
+        },
+      }),
+    );
+  }
+
+  blockTask(id: string, input: BlockTaskInput): StoreResult<MessageView> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    const fenced = input.epoch !== undefined && input.token !== undefined;
+    return this.map(
+      this.run({
+        claim: {
+          query: "SELECT message_id FROM task_state WHERE message_id = ?",
+          args: [numeric],
+        },
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          const row = this.taskRow(tx.rows, numeric);
+          if (!row) return { ok: false, conflict: NOT_FOUND };
+          if (fenced && !this.holdsClaim(row, input.epoch!, input.token!))
+            return { ok: false, conflict: { code: "claim_lost" } };
+          tx.run(
+            "UPDATE task_state SET state = 'blocked', data = ? WHERE message_id = ?",
+            JSON.stringify({
+              ...this.taskRecordOf(row),
+              blocked: { kind: input.kind ?? null, reason: input.reason },
+            }),
+            numeric,
+          );
+          this.bumpTaskLabel(tx, numeric, "blocked");
+          tx.journal("task.blocked", input.actor ?? this.holderOf(row), {
+            id: numeric,
+            kind: input.kind ?? null,
+            reason: input.reason,
+          });
+          return this.readIn(tx, numeric);
+        },
+      }),
+    );
+  }
+
+  unblockTask(id: string): StoreResult<MessageView> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    return this.map(
+      this.run({
+        claim: {
+          query: "SELECT message_id FROM task_state WHERE message_id = ?",
+          args: [numeric],
+        },
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          const row = this.taskRow(tx.rows, numeric);
+          if (!row) return { ok: false, conflict: NOT_FOUND };
+          if (String(row.state) !== "blocked") return this.readIn(tx, numeric);
+          const state: TaskStateName = this.claimLive(row)
+            ? "claimed"
+            : this.needsMet(tx.rows, numeric)
+              ? "ready"
+              : "waiting";
+          tx.run(
+            "UPDATE task_state SET state = ?, data = ? WHERE message_id = ?",
+            state,
+            JSON.stringify({ ...this.taskRecordOf(row), blocked: null }),
+            numeric,
+          );
+          this.bumpTaskLabel(tx, numeric, state);
+          tx.journal("task.unblocked", null, { id: numeric, state });
+          return this.readIn(tx, numeric);
+        },
+      }),
+    );
+  }
+
+  reopenTask(id: string): StoreResult<MessageView> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    return this.map(
+      this.run({
+        claim: {
+          query: "SELECT message_id FROM task_state WHERE message_id = ?",
+          args: [numeric],
+        },
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          const row = this.taskRow(tx.rows, numeric);
+          if (!row) return { ok: false, conflict: NOT_FOUND };
+          if (String(row.state) !== "failed") return this.readIn(tx, numeric);
+          const state: TaskStateName = this.needsMet(tx.rows, numeric)
+            ? "ready"
+            : "waiting";
+          tx.run(
+            "UPDATE task_state SET state = ?, data = ? WHERE message_id = ?",
+            state,
+            JSON.stringify({ ...this.taskRecordOf(row), reason: null }),
+            numeric,
+          );
+          this.bumpTaskLabel(tx, numeric, state);
+          tx.journal("task.reopened", null, { id: numeric, state });
+          return this.readIn(tx, numeric);
+        },
+      }),
+    );
+  }
+
+  assignTask(
+    id: string,
+    input: { for: string | null },
+  ): StoreResult<MessageView> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    return this.map(
+      this.run({
+        claim: {
+          query: "SELECT message_id FROM task_state WHERE message_id = ?",
+          args: [numeric],
+        },
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          if (!this.isTask(tx.rows, numeric))
+            return { ok: false, conflict: NOT_FOUND };
+          tx.run(
+            "UPDATE task_state SET assignee = ? WHERE message_id = ?",
+            input.for,
+            numeric,
+          );
+          tx.journal("task.assigned", null, { id: numeric, for: input.for });
+          return this.readIn(tx, numeric);
+        },
+      }),
+    );
+  }
+
+  setTaskNeeds(
+    id: string,
+    input: { needs: readonly string[] },
+  ): StoreResult<MessageView> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    const needs: number[] = [];
+    for (const need of input.needs) {
+      const parsed = parseMessageRef(need);
+      if (parsed === null || parsed === numeric)
+        return refused({ code: "invalid_needs" });
+      needs.push(parsed);
+    }
+    return this.map(
+      this.run({
+        claim: {
+          query: "SELECT message_id FROM task_state WHERE message_id = ?",
+          args: [numeric],
+        },
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          if (!this.isTask(tx.rows, numeric))
+            return { ok: false, conflict: NOT_FOUND };
+          for (const need of needs) {
+            if (!this.isTask(tx.rows, need))
+              return { ok: false, conflict: { code: "invalid_needs" } };
+          }
+          if (this.wouldCycle(tx.rows, numeric, needs))
+            return { ok: false, conflict: { code: "invalid_needs" } };
+          tx.run("DELETE FROM task_needs WHERE message_id = ?", numeric);
+          for (const need of needs) {
+            tx.run(
+              "INSERT INTO task_needs (message_id, needs_id) VALUES (?, ?)",
+              numeric,
+              need,
+            );
+          }
+          const current = this.taskStateName(tx.rows, numeric);
+          if (current === "waiting" || current === "ready") {
+            const state: TaskStateName = this.needsMet(tx.rows, numeric)
+              ? "ready"
+              : "waiting";
+            if (state !== current) {
+              tx.run(
+                "UPDATE task_state SET state = ? WHERE message_id = ?",
+                state,
+                numeric,
+              );
+              this.bumpTaskLabel(tx, numeric, state);
+            }
+          }
+          tx.journal("task.needs_changed", null, { id: numeric, needs });
+          return this.readIn(tx, numeric);
+        },
+      }),
+    );
+  }
+
+  cancelTask(id: string, input: { reason: string }): StoreResult<MessageView> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    return this.map(
+      this.run({
+        claim: {
+          query: "SELECT message_id FROM task_state WHERE message_id = ?",
+          args: [numeric],
+        },
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          const row = this.taskRow(tx.rows, numeric);
+          if (!row) return { ok: false, conflict: NOT_FOUND };
+          const state = String(row.state);
+          const open =
+            state === "waiting" ||
+            state === "ready" ||
+            state === "claimed" ||
+            state === "blocked";
+          if (!open) return this.readIn(tx, numeric);
+          tx.run(
+            "UPDATE task_state SET state = 'canceled', claim_token = NULL, claim_until = NULL, claim_holder = NULL, data = ? WHERE message_id = ?",
+            JSON.stringify({ ...this.taskRecordOf(row), reason: input.reason }),
+            numeric,
+          );
+          this.bumpTaskLabel(tx, numeric, "canceled");
+          tx.journal("task.canceled", null, {
+            id: numeric,
+            reason: input.reason,
+          });
+          return this.readIn(tx, numeric);
+        },
+      }),
+    );
+  }
+
+  // ── channels ────────────────────────────────────────────────────────────
+
+  createChannel(path: string): {
+    path: string;
+    created: boolean;
+    channel: ChannelView;
+  } {
+    const outcome = this.run<StoreRefusal, { path: string; created: boolean }>({
+      claim: fenceless,
+      conflict: () => NOT_FOUND,
+      apply: (tx) => {
+        const existing = tx.rows(
+          "SELECT path FROM channels WHERE path = ?",
+          path,
+        )[0];
+        if (existing) return { ok: true, value: { path, created: false } };
+        tx.run("INSERT INTO channels (path) VALUES (?)", path);
+        tx.journal("channel.created", null, { channel: path });
+        return { ok: true, value: { path, created: true } };
+      },
+    });
+    const view = this.channelView(path);
+    return {
+      path,
+      created: outcome.ok && outcome.value.created,
+      channel: view ?? { path, messages: 0, threads: 0, lastIndex: 0 },
+    };
+  }
+
+  channelView(path: string): ChannelView | null {
+    const row = this.storage.sql
+      .exec(
+        "SELECT path, messages, threads, last_index FROM channels WHERE path = ?",
+        path,
+      )
+      .toArray()[0];
+    if (!row) return null;
+    return {
+      path: String(row.path),
+      messages: Number(row.messages),
+      threads: Number(row.threads),
+      lastIndex: Number(row.last_index),
+    };
+  }
+
+  channelsPage(
+    options: { prefix?: string; after?: string; limit?: number } = {},
+  ): StoreResult<ChannelsPageResult> {
+    const limit = clampLimit(options.limit);
+    const where: string[] = [];
+    const args: SqlValue[] = [];
+    if (options.prefix !== undefined) {
+      where.push("substr(path, 1, ?) = ?");
+      args.push(options.prefix.length, options.prefix);
+    }
+    if (options.after !== undefined) {
+      where.push("path > ?");
+      args.push(options.after);
+    }
+    const clause = where.length > 0 ? ` WHERE ${where.join(" AND ")}` : "";
+    const rows = this.storage.sql
+      .exec(
+        `SELECT path, messages, threads, last_index FROM channels${clause} ORDER BY path LIMIT ?`,
+        ...args,
+        limit + 1,
+      )
+      .toArray();
+    const page = rows.slice(0, limit).map((row) => ({
+      path: String(row.path),
+      messages: Number(row.messages),
+      threads: Number(row.threads),
+      lastIndex: Number(row.last_index),
+    }));
+    const last = page[page.length - 1];
+    return {
+      ok: true,
+      value: {
+        channels: page,
+        next: rows.length > limit && last ? last.path : null,
+      },
+    };
+  }
+
+  // ── reads ───────────────────────────────────────────────────────────────
+
+  getMessage(id: string): ReadResult<MessageView> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return { ok: false, code: "not_found" };
+    return this.readMessage(this.reader(), numeric);
+  }
+
+  findByClient(clientId: string): ReadResult<MessageView> {
+    const row = this.storage.sql
+      .exec(
+        "SELECT id FROM messages WHERE client = ? ORDER BY id LIMIT 1",
+        clientId,
+      )
+      .toArray()[0];
+    if (!row) return { ok: false, code: "not_found" };
+    return this.readMessage(this.reader(), Number(row.id));
+  }
+
+  getReplies(
+    threadId: string,
+    options: { after?: string; limit?: number } = {},
+  ): MessageView[] {
+    const thread = parseMessageRef(threadId);
+    if (thread === null) return [];
+    const rows = this.storage.sql
+      .exec(
+        "SELECT id, after FROM messages WHERE thread = ? AND id != thread ORDER BY id",
+        thread,
+      )
+      .toArray();
+    const ordered = orderReplies(
+      rows.map((row) => ({
+        id: Number(row.id),
+        after: row.after === null ? null : Number(row.after),
+      })),
+    );
+    let start = 0;
+    if (options.after !== undefined) {
+      const index = ordered.findIndex(
+        (reply) => String(reply.id) === options.after,
+      );
+      start = index === -1 ? 0 : index + 1;
+    }
+    const limit = clampLimit(options.limit);
+    const read = this.reader();
+    const page = ordered.slice(start, start + limit);
+    return page
+      .map((reply) => this.readMessage(read, reply.id))
+      .filter((entry): entry is { ok: true; value: MessageView } => entry.ok)
+      .map((entry) => entry.value);
+  }
+
+  channelMessages(
+    channel: string,
+    options: { after?: string; limit?: number } = {},
+  ): StoreResult<{ messages: MessageView[]; cursor: string }> {
+    let after: number | null = null;
+    if (options.after !== undefined) {
+      const decoded = decodeMessageCursor(options.after);
+      if (!decoded.ok) return refused({ code: "invalid_cursor" });
+      after = Number(decoded.value);
+    }
+    const limit = clampLimit(options.limit);
+    const rows =
+      after === null
+        ? this.storage.sql
+            .exec(
+              "SELECT id FROM messages WHERE channel = ? ORDER BY id LIMIT ?",
+              channel,
+              limit + 1,
+            )
+            .toArray()
+        : this.storage.sql
+            .exec(
+              "SELECT id FROM messages WHERE channel = ? AND id > ? ORDER BY id LIMIT ?",
+              channel,
+              after,
+              limit + 1,
+            )
+            .toArray();
+    const ids = rows.slice(0, limit).map((row) => Number(row.id));
+    const read = this.reader();
+    const messages = ids
+      .map((id) => this.readMessage(read, id))
+      .filter((entry): entry is { ok: true; value: MessageView } => entry.ok)
+      .map((entry) => entry.value);
+    const last = ids[ids.length - 1];
+    return {
+      ok: true,
+      value: {
+        messages,
+        cursor:
+          last === undefined
+            ? (options.after ?? "")
+            : encodeMessageCursor(messageRef(last)),
+      },
+    };
+  }
+
+  threadsPage(
+    options: { channel?: string; boundary?: string; limit?: number } = {},
+  ): StoreResult<ThreadsPage> {
+    let boundary: ThreadBoundary | null = null;
+    if (options.boundary !== undefined) {
+      const decoded = decodeThreadBoundary(options.boundary);
+      if (!decoded.ok) return refused({ code: "invalid_cursor" });
+      boundary = decoded.value;
+    }
+    const limit = clampLimit(options.limit);
+    const where: string[] = ["m.id = m.thread"];
+    const args: SqlValue[] = [];
+    if (options.channel !== undefined) {
+      where.push("m.channel = ?");
+      args.push(options.channel);
+    }
+    if (boundary) {
+      where.push("(a.activity < ? OR (a.activity = ? AND m.id < ?))");
+      args.push(boundary.updated_at, boundary.updated_at, Number(boundary.id));
+    }
+    const rows = this.storage.sql
+      .exec(
+        `SELECT m.id, a.activity FROM messages m
+         JOIN (SELECT thread, MAX(COALESCE(edited_at, created_at)) AS activity FROM messages GROUP BY thread) a
+           ON a.thread = m.thread
+         WHERE ${where.join(" AND ")}
+         ORDER BY a.activity DESC, m.id DESC
+         LIMIT ?`,
+        ...args,
+        limit + 1,
+      )
+      .toArray();
+    const more = rows.length > limit;
+    const read = this.reader();
+    const threads: ThreadSummary[] = [];
+    for (const row of rows.slice(0, limit)) {
+      const id = Number(row.id);
+      const root = this.readMessage(read, id);
+      if (!root.ok) continue;
+      const counts = this.storage.sql
+        .exec(
+          "SELECT COUNT(CASE WHEN deleted = 0 THEN 1 END) AS replies, MAX(CASE WHEN deleted = 0 THEN id END) AS last_id FROM messages WHERE thread = ? AND id != thread",
+          id,
+        )
+        .toArray()[0];
+      const lastId =
+        counts?.last_id === null || counts?.last_id === undefined
+          ? null
+          : Number(counts.last_id);
+      const last = lastId === null ? null : this.readMessage(read, lastId);
+      threads.push({
+        message: root.value,
+        replies: Number(counts?.replies ?? 0),
+        last: last !== null && last.ok ? last.value : null,
+      });
+    }
+    const lastBoundary: ThreadBoundary | null =
+      threads.length > 0
+        ? {
+            updated_at: String(rows[threads.length - 1]!.activity),
+            id: String(rows[threads.length - 1]!.id),
+          }
+        : null;
+    return {
+      ok: true,
+      value: {
+        threads,
+        cursor: lastBoundary ? encodeThreadBoundary(lastBoundary) : null,
+        older: more && lastBoundary ? encodeThreadBoundary(lastBoundary) : null,
+      },
+    };
+  }
+
+  /** Task roots, optionally by (lease-adjusted) state, oldest first. */
+  tasksByState(state?: TaskStateName): MessageView[] {
+    const now = this.now();
+    const rows =
+      state === undefined || state === "ready"
+        ? this.storage.sql
+            .exec(
+              `SELECT t.message_id FROM task_state t JOIN messages m ON m.id = t.message_id
+               WHERE m.deleted = 0 AND (? IS NULL OR t.state = ? OR (t.state = 'claimed' AND t.claim_until IS NOT NULL AND t.claim_until <= ?))
+               ORDER BY t.message_id`,
+              state ?? null,
+              state ?? "",
+              now,
+            )
+            .toArray()
+        : this.storage.sql
+            .exec(
+              `SELECT t.message_id FROM task_state t JOIN messages m ON m.id = t.message_id
+               WHERE m.deleted = 0 AND t.state = ?
+               ORDER BY t.message_id`,
+              state,
+            )
+            .toArray();
+    const read = this.reader();
+    return rows
+      .map((row) => this.readMessage(read, Number(row.message_id)))
+      .filter((entry): entry is { ok: true; value: MessageView } => entry.ok)
+      .map((entry) => entry.value);
+  }
+
+  // ── journal ─────────────────────────────────────────────────────────────
+
+  eventsAfter(after: number, limit?: number): JournalEntry[] {
+    const rows = this.storage.sql
+      .exec(
+        "SELECT seq, type, actor, payload, created_at FROM journal WHERE seq > ? ORDER BY seq LIMIT ?",
+        after,
+        clampLimit(limit),
+      )
+      .toArray();
+    return rows.map((row) => {
+      const payload = decodeStoredJson(row.payload ?? null);
+      return {
+        seq: Number(row.seq),
+        type: String(row.type),
+        actor:
+          row.actor === null || row.actor === undefined
+            ? null
+            : String(row.actor),
+        payload: (payload ?? null) as JsonValue,
+        createdAt: String(row.created_at),
+      };
+    });
+  }
+
+  journalHead(): number {
+    const row = this.storage.sql
+      .exec("SELECT MAX(seq) AS head FROM journal")
+      .toArray()[0];
+    return row?.head === null || row?.head === undefined ? 0 : Number(row.head);
+  }
+
+  // ── internals ───────────────────────────────────────────────────────────
+
+  private reader(): ReadSql {
+    return (query, ...bindings) =>
+      this.storage.sql.exec(query, ...bindings).toArray();
+  }
+
+  private run<C, T>(input: CommitInput<C, T>): CommitOutcome<C, T> {
+    return commit(this.storage, input, { now: this.now });
+  }
+
+  private guardPayload(
+    text: string,
+    labels?: BoardLabels,
+    origin?: JsonValue,
+  ): ReturnType<typeof guardJsonBytes> {
+    return guardJsonBytes({
+      text,
+      labels: labels ?? {},
+      origin: origin ?? null,
+    });
+  }
+
+  private leaseUntil(leaseSeconds: number): string {
+    return new Date(Date.parse(this.now()) + leaseSeconds * 1000).toISOString();
+  }
+
+  private map<T>(outcome: CommitOutcome<StoreRefusal, T>): StoreResult<T> {
+    if (outcome.ok) return { ok: true, value: outcome.value };
+    return refused(outcome.conflict);
+  }
+
+  private revisionConflict(read: ReadSql, id: number): StoreRefusal {
+    const row = read("SELECT revision FROM messages WHERE id = ?", id)[0];
+    if (!row) return { ok: false, code: "not_found" };
+    return { code: "revision_conflict", revision: Number(row.revision) };
+  }
+
+  private isDeleted(read: ReadSql, id: number): boolean {
+    return (
+      read("SELECT deleted FROM messages WHERE id = ?", id)[0]?.deleted === 1
+    );
+  }
+
+  private threadOf(read: ReadSql, id: number): number {
+    return Number(
+      read("SELECT thread FROM messages WHERE id = ?", id)[0]?.thread ?? 0,
+    );
+  }
+
+  private storedLabelsMap(read: ReadSql, id: number): BoardLabels {
+    const raw = read("SELECT labels FROM messages WHERE id = ?", id)[0]?.labels;
+    const parsed = decodeStoredJson(raw ?? null);
+    return isRecord(parsed) ? (parsed as BoardLabels) : {};
+  }
+
+  private storedReactions(read: ReadSql, id: number): Record<string, string[]> {
+    const raw = read("SELECT reactions FROM messages WHERE id = ?", id)[0]
+      ?.reactions;
+    const parsed = decodeStoredJson(raw ?? null);
+    return isRecord(parsed) ? (parsed as Record<string, string[]>) : {};
+  }
+
+  private taskStateName(read: ReadSql, id: number): TaskStateName | null {
+    const row = read(
+      "SELECT state FROM task_state WHERE message_id = ?",
+      id,
+    )[0];
+    return row ? (String(row.state) as TaskStateName) : null;
+  }
+
+  /** A stored label map with the task's state label folded in, keys sorted. */
+  private mergeTaskLabel(
+    stored: BoardLabels,
+    set: BoardLabels,
+    unset: readonly string[],
+    taskState: TaskStateName | null,
+  ): BoardLabels {
+    const merged: BoardLabels = { ...stored };
+    for (const name of unset) delete merged[name];
+    for (const [name, value] of Object.entries(labelApi.toStoredLabels(set))) {
+      merged[name] = value;
+    }
+    if (taskState !== null) merged[TASK_LABEL] = taskState;
+    const sorted: BoardLabels = {};
+    for (const name of Object.keys(merged).sort()) sorted[name] = merged[name]!;
+    return sorted;
+  }
+
+  private insertMessage(
+    tx: Tx,
+    id: number,
+    thread: number,
+    parent: number | null,
+    after: number | null,
+    input: PostInput,
+    version: number,
+    revision: number,
+  ): void {
+    tx.run(
+      `INSERT INTO messages
+        (id, channel, thread, parent, after, client, author, text, labels, reactions, origin, from_key, no_sync, version, revision, deleted, edited_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)`,
+      id,
+      input.channel,
+      thread,
+      parent,
+      after,
+      input.clientId ?? null,
+      JSON.stringify(input.author),
+      input.text,
+      JSON.stringify(labelApi.toStoredLabels(input.labels ?? {})),
+      "{}",
+      input.origin === undefined ? null : JSON.stringify(input.origin),
+      input.fromKey ?? null,
+      input.noSync ? 1 : 0,
+      version,
+      revision,
+      this.now(),
+    );
+  }
+
+  private readMessage(
+    read: ReadSql,
+    id: number,
+  ): { ok: true; value: MessageView } | NotFound {
+    const row = read("SELECT * FROM messages WHERE id = ?", id)[0];
+    if (!row) return { ok: false, code: "not_found" };
+    const view = rowToMessage(row);
+    if (!view.ok) return { ok: false, code: "not_found" };
+    let message = view.value;
+    if (!message.deleted) {
+      const task = this.readTask(read, id);
+      if (task) {
+        message = { ...message, task };
+        // The task's state is its root's `board.task` label too: views keep
+        // the two in agreement even while a claim's expiry is only derived.
+        message.labels = { ...message.labels, [TASK_LABEL]: task.state };
+      }
+    }
+    return { ok: true, value: message };
+  }
+
+  /** A message read for use inside a commit: a miss is the typed refusal. */
+  private readIn(
+    tx: Tx,
+    id: number,
+  ): { ok: true; value: MessageView } | { ok: false; conflict: StoreRefusal } {
+    const message = this.readMessage(tx.rows, id);
+    return message.ok ? message : { ok: false, conflict: message };
+  }
+
+  private readTask(read: ReadSql, id: number): TaskView | null {
+    const row = read("SELECT * FROM task_state WHERE message_id = ?", id)[0];
+    if (!row) return null;
+    const record = this.taskRecordOf(row);
+    const needs = read(
+      "SELECT needs_id FROM task_needs WHERE message_id = ? ORDER BY needs_id",
+      id,
+    ).map((edge) => messageRef(Number(edge.needs_id)));
+    const live = this.claimLive(row);
+    const state = String(row.state);
+    return {
+      state: !live && state === "claimed" ? "ready" : (state as TaskStateName),
+      owner: record.owner,
+      by: record.by,
+      for:
+        row.assignee === null || row.assignee === undefined
+          ? null
+          : String(row.assignee),
+      needs,
+      epoch: Number(row.epoch),
+      claim:
+        live && row.claim_holder !== null && row.claim_until !== null
+          ? { actor: String(row.claim_holder), until: String(row.claim_until) }
+          : null,
+      blocked: record.blocked,
+      result: record.result,
+      reason: record.reason,
+    };
+  }
+
+  private taskRow(read: ReadSql, id: number): SqlRow | null {
+    return (
+      read(
+        "SELECT t.*, m.deleted FROM task_state t JOIN messages m ON m.id = t.message_id WHERE t.message_id = ?",
+        id,
+      )[0] ?? null
+    );
+  }
+
+  private holderOf(row: SqlRow): string | null {
+    return row.claim_holder === null || row.claim_holder === undefined
+      ? null
+      : String(row.claim_holder);
+  }
+
+  private claimLive(row: SqlRow): boolean {
+    return (
+      row.claim_until !== null &&
+      row.claim_until !== undefined &&
+      Date.parse(String(row.claim_until)) > Date.parse(this.now())
+    );
+  }
+
+  private claimable(row: SqlRow): boolean {
+    const state = String(row.state);
+    if (state === "ready") return true;
+    return state === "claimed" && !this.claimLive(row);
+  }
+
+  private holdsClaim(row: SqlRow, epoch: number, token: string): boolean {
+    return (
+      String(row.state) === "claimed" &&
+      Number(row.epoch) === epoch &&
+      row.claim_token === token &&
+      this.claimLive(row)
+    );
+  }
+
+  private isTask(read: ReadSql, id: number): boolean {
+    return (
+      read("SELECT message_id FROM task_state WHERE message_id = ?", id)
+        .length > 0
+    );
+  }
+
+  private needsMet(read: ReadSql, id: number): boolean {
+    const edges = read(
+      "SELECT needs_id FROM task_needs WHERE message_id = ?",
+      id,
+    );
+    for (const edge of edges) {
+      const row = read(
+        "SELECT state FROM task_state WHERE message_id = ?",
+        Number(edge.needs_id),
+      )[0];
+      if (!row || String(row.state) !== "completed") return false;
+    }
+    return true;
+  }
+
+  private wouldCycle(
+    read: ReadSql,
+    self: number,
+    needs: readonly number[],
+  ): boolean {
+    const stack = [...needs];
+    const seen = new Set<number>();
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      if (current === self) return true;
+      if (seen.has(current)) continue;
+      seen.add(current);
+      for (const edge of read(
+        "SELECT needs_id FROM task_needs WHERE message_id = ?",
+        current,
+      )) {
+        stack.push(Number(edge.needs_id));
+      }
+    }
+    return false;
+  }
+
+  /** Completing a prerequisite readies every waiter whose needs are now met. */
+  private readyWaiters(tx: Tx, completed: number): void {
+    const waiters = tx.rows(
+      "SELECT message_id FROM task_needs WHERE needs_id = ?",
+      completed,
+    );
+    for (const waiter of waiters) {
+      const id = Number(waiter.message_id);
+      const row = this.taskRow(tx.rows, id);
+      if (!row || String(row.state) !== "waiting") continue;
+      if (!this.needsMet(tx.rows, id)) continue;
+      tx.run("UPDATE task_state SET state = 'ready' WHERE message_id = ?", id);
+      this.bumpTaskLabel(tx, id, "ready");
+      tx.journal("task.ready", null, { id });
+    }
+  }
+
+  /** Bumps the root's version and keeps its `board.task` label in agreement. */
+  private bumpTaskLabel(tx: Tx, id: number, state: TaskStateName): void {
+    tx.run(
+      "UPDATE messages SET labels = ?, version = version + 1 WHERE id = ?",
+      JSON.stringify(
+        this.mergeTaskLabel(this.storedLabelsMap(tx.rows, id), {}, [], state),
+      ),
+      id,
+    );
+  }
+
+  private taskRecord(owner: string, by: string): TaskRecord {
+    return { owner, by, for: null, blocked: null, result: null, reason: null };
+  }
+
+  private taskRecordOf(row: SqlRow): TaskRecord {
+    const fallback: TaskRecord = {
+      owner: "",
+      by: "",
+      for: null,
+      blocked: null,
+      result: null,
+      reason: null,
+    };
+    const parsed = decodeStoredJson(row.data ?? null);
+    if (!isRecord(parsed)) return fallback;
+    const record = parsed as Partial<TaskRecord>;
+    return {
+      owner: typeof record.owner === "string" ? record.owner : "",
+      by: typeof record.by === "string" ? record.by : "",
+      for: null,
+      blocked:
+        record.blocked !== null &&
+        record.blocked !== undefined &&
+        isRecord(record.blocked)
+          ? ({
+              kind: record.blocked.kind ?? null,
+              reason: record.blocked.reason ?? "",
+            } as TaskRecord["blocked"])
+          : null,
+      result: typeof record.result === "string" ? record.result : null,
+      reason: typeof record.reason === "string" ? record.reason : null,
+    };
+  }
+}

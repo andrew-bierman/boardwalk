@@ -1,0 +1,208 @@
+import type { MessageView } from "@vercel/board";
+import type {
+  BoardLabels,
+  AuthorBlob,
+  MessageOrigin,
+  ReadResult,
+  TooLarge,
+} from "./types.ts";
+import { createLabels } from "./labels.ts";
+import type { SqlRow, SqlValue } from "../storage/interface.ts";
+
+/**
+ * The per-value ceiling SQLite (and the Durable Object's storage) enforces on
+ * one value: 8 MB. The guard keeps stored JSON comfortably under it, so an
+ * oversized payload is refused as a typed result long before the engine could
+ * fail the write underneath us.
+ */
+export const PAYLOAD_LIMIT_BYTES = 8 * 1024 * 1024 - 128 * 1024;
+
+const encoder = new TextEncoder();
+const labelApi = createLabels();
+
+/** The serialized size of one JSON payload, in UTF-8 bytes. */
+export function jsonBytes(value: unknown): number {
+  return encoder.encode(JSON.stringify(value)).length;
+}
+
+/**
+ * The size guard: bounds message and sync-raw JSON payloads under the engine's
+ * per-value cap with headroom. Oversized answers the typed refusal — it never
+ * throws, and never reaches a write.
+ */
+export function guardJsonBytes(
+  value: unknown,
+  limit: number = PAYLOAD_LIMIT_BYTES,
+): TooLarge | null {
+  const bytes = jsonBytes(value);
+  return bytes > limit ? { code: "too_large", bytes, limit } : null;
+}
+
+/** A message id as callers see it: the decimal string of the stored number. */
+export function messageRef(id: number): string {
+  return String(id);
+}
+
+/** Parses a caller-supplied message ref; null when it names no stored id shape. */
+export function parseMessageRef(raw: string): number | null {
+  return /^[0-9]+$/.test(raw) ? Number(raw) : null;
+}
+
+function parseJson(
+  value: SqlValue | undefined,
+): { ok: true; value: unknown } | null {
+  if (typeof value !== "string") return null;
+  try {
+    return { ok: true, value: JSON.parse(value) as unknown };
+  } catch {
+    return null;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Decodes the stored author blob; null when it isn't one (the row reads as not-found). */
+function decodeAuthor(raw: SqlValue | undefined): AuthorBlob | null {
+  const parsed = parseJson(raw);
+  if (!parsed || !isRecord(parsed.value)) return null;
+  const byRecord = parsed.value.by;
+  const viewRecord = parsed.value.view;
+  if (!isRecord(byRecord)) return null;
+  const actor = byRecord.actor;
+  const principal = byRecord.principal;
+  const profile = byRecord.profile;
+  if (typeof actor !== "string" || typeof principal !== "string") return null;
+  if (profile !== null && typeof profile !== "string") return null;
+  if (viewRecord !== null && !isRecord(viewRecord)) return null;
+  return {
+    by: { actor, principal, profile },
+    view: (viewRecord ?? null) as AuthorBlob["view"],
+  };
+}
+
+function decodeLabels(raw: SqlValue | undefined): BoardLabels | null {
+  const parsed = parseJson(raw);
+  if (!parsed || !isRecord(parsed.value)) return null;
+  for (const value of Object.values(parsed.value))
+    if (typeof value !== "string") return null;
+  return parsed.value as BoardLabels;
+}
+
+function decodeReactions(
+  raw: SqlValue | undefined,
+): Record<string, string[]> | null {
+  const parsed = parseJson(raw);
+  if (!parsed || !isRecord(parsed.value)) return null;
+  for (const actors of Object.values(parsed.value)) {
+    if (!Array.isArray(actors)) return null;
+    for (const actor of actors) if (typeof actor !== "string") return null;
+  }
+  return parsed.value as Record<string, string[]>;
+}
+
+function decodeOrigin(raw: SqlValue | undefined): MessageOrigin | null {
+  if (raw === null || raw === undefined) return null;
+  const parsed = parseJson(raw);
+  return parsed ? (parsed.value as MessageOrigin) : null;
+}
+
+/**
+ * One message row → one Board message view. A row whose JSON columns don't
+ * decode answers not-found: it is not a readable message, and none of that
+ * throws, so one bad row never poisons its neighbors.
+ */
+export function rowToMessage(row: SqlRow): ReadResult<MessageView> {
+  const author = decodeAuthor(row.author);
+  const decodedLabels = decodeLabels(row.labels);
+  const reactions = decodeReactions(row.reactions);
+  if (author === null || decodedLabels === null || reactions === null) {
+    return { ok: false, code: "not_found" };
+  }
+  const id = Number(row.id);
+  const thread = Number(row.thread);
+  const parent =
+    row.parent === null || row.parent === undefined ? null : Number(row.parent);
+  const visible = labelApi.fromStoredLabels(decodedLabels);
+  return {
+    ok: true,
+    value: {
+      id: messageRef(id),
+      channel: String(row.channel),
+      text: String(row.text),
+      re: id === thread ? null : messageRef(thread),
+      replyTo: parent === null || parent === thread ? null : messageRef(parent),
+      thread: messageRef(thread),
+      labels: visible,
+      reactions,
+      by: author.by,
+      noSync: row.no_sync === 1,
+      origin: decodeOrigin(row.origin),
+      from:
+        row.from_key === null || row.from_key === undefined
+          ? null
+          : String(row.from_key),
+      createdAt: String(row.created_at),
+      editedAt:
+        row.edited_at === null || row.edited_at === undefined
+          ? null
+          : String(row.edited_at),
+      deleted: row.deleted === 1,
+      undelivered: {},
+      attachments: [],
+      links: [],
+      blocks: [],
+      version: Number(row.version),
+      revision: Number(row.revision),
+      author: author.view,
+    },
+  };
+}
+
+/**
+ * A thread's reply order: replies record the message each follows (`after`),
+ * so the order is a walk from the null slot. Replies whose predecessor is
+ * missing from the set (a race the fence prevented) answer in id order at the
+ * end, so nothing silently disappears.
+ */
+export function orderReplies(
+  replies: readonly { id: number; after: number | null }[],
+): { id: number; after: number | null }[] {
+  const byAfter = new Map<string, { id: number; after: number | null }>();
+  for (const reply of replies)
+    byAfter.set(reply.after === null ? "" : String(reply.after), reply);
+  const ordered: { id: number; after: number | null }[] = [];
+  const seen = new Set<number>();
+  let cursor: string | null = null;
+  for (;;) {
+    const key = cursor === null ? "" : cursor;
+    const next = byAfter.get(key);
+    if (!next || seen.has(next.id)) break;
+    seen.add(next.id);
+    ordered.push(next);
+    cursor = String(next.id);
+  }
+  const rest = replies
+    .filter((reply) => !seen.has(reply.id))
+    .sort((a, b) => a.id - b.id);
+  return [...ordered, ...rest];
+}
+
+/**
+ * Merges a label write into a message's labels: `set` names take their values,
+ * `unset` names leave, and the result keeps keys sorted so stored maps stay
+ * comparable across writers.
+ */
+export function mergeLabels(
+  current: BoardLabels,
+  change: { set?: BoardLabels | null; unset?: readonly string[] | null },
+): BoardLabels {
+  const merged: BoardLabels = { ...current };
+  for (const name of change.unset ?? []) delete merged[name];
+  for (const [name, value] of Object.entries(change.set ?? {}))
+    merged[name] = value;
+  const sorted: BoardLabels = {};
+  for (const name of Object.keys(merged).sort()) sorted[name] = merged[name]!;
+  return sorted;
+}
