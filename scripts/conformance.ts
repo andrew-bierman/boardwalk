@@ -17,10 +17,10 @@
 import { board } from "@vercel/board";
 import { conformance, type ConformanceReport } from "@vercel/board/conformance";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { createStubBackend } from "../test/helpers/stub-backend.ts";
+import { createBackend } from "../src/backend.ts";
 
 // --- INJECTION POINT: replace with the real DO backend's factory ----------------------------
-const createBackend = createStubBackend;
+// The real backend factory; the stub remains in test/helpers for the mount tests.
 // --------------------------------------------------------------------------------------------
 
 const evidenceDir = new URL("../evidence/", import.meta.url);
