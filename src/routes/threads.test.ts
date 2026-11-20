@@ -1,0 +1,1056 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { SelfCaller, VerifiedCaller } from "@vercel/board";
+import { FULL_ACCESS, compileAccess } from "@vercel/board/access";
+import { BoardStore } from "../store/store.ts";
+import { ShimStorage } from "../storage/shim.ts";
+import { createThreadsRoutes, type ThreadsRoutes } from "./threads.ts";
+
+// ── callers ───────────────────────────────────────────────────────────────
+
+const adaCaller = (): VerifiedCaller => ({
+  identity: {
+    principal: {
+      id: "prj_run",
+      kind: "deployment",
+      handle: "run",
+      expiresAt: null,
+      access: FULL_ACCESS,
+    },
+    author: { actor: "agent:ada", principal: "prj_run", profile: null },
+    actor: {
+      id: "agent:ada",
+      kind: "agent",
+      handle: "ada",
+      name: "Ada",
+      avatar: null,
+    },
+  },
+  origin: {},
+});
+
+const bobCaller = (): VerifiedCaller => ({
+  identity: {
+    principal: {
+      id: "prj_other",
+      kind: "deployment",
+      handle: "other",
+      expiresAt: null,
+      access: FULL_ACCESS,
+    },
+    author: { actor: "agent:bob", principal: "prj_other", profile: null },
+    actor: {
+      id: "agent:bob",
+      kind: "agent",
+      handle: "bob",
+      name: "Bob",
+      avatar: null,
+    },
+  },
+  origin: {},
+});
+
+const narrowedReader = (): VerifiedCaller => ({
+  identity: {
+    principal: {
+      id: "prj_run",
+      kind: "deployment",
+      handle: "run",
+      expiresAt: null,
+      access: FULL_ACCESS.narrow(compileAccess({ dev: ["read"] })),
+    },
+    author: { actor: "agent:narrow", principal: "prj_run", profile: null },
+    actor: {
+      id: "agent:narrow",
+      kind: "agent",
+      handle: "narrow",
+      name: "Narrow",
+      avatar: null,
+    },
+  },
+  origin: {},
+});
+
+const selfCaller = (): SelfCaller => ({ self: null, origin: {} });
+
+const signal = (): AbortSignal => new AbortController().signal;
+
+/** The failure a refused promise settled with, as its HttpError carries it. */
+function failureOf(result: PromiseSettledResult<unknown>): {
+  status: number;
+  code: string;
+} {
+  if (result.status === "fulfilled")
+    throw new Error("expected a refusal, got a value");
+  const error = result.reason as { status?: number; code?: string };
+  return { status: error.status ?? 0, code: error.code ?? "" };
+}
+
+/** Expects the call to refuse with the protocol's exact status and code. */
+async function refuses(
+  attempt: Promise<unknown>,
+  status: number,
+  code: string,
+): Promise<void> {
+  try {
+    await attempt;
+  } catch (error) {
+    const http = error as { status?: number; code?: string };
+    expect(http.status).toBe(status);
+    expect(http.code).toBe(code);
+    return;
+  }
+  throw new Error(`expected ${status} ${code}, and the call succeeded`);
+}
+
+// ── fixture ───────────────────────────────────────────────────────────────
+
+interface Fixture {
+  routes: ThreadsRoutes;
+  caller: VerifiedCaller;
+  close(): void;
+}
+
+let tick = 0;
+const clock = (): string =>
+  new Date(Date.UTC(2026, 0, 1, 0, 0, 0) + tick++ * 1000).toISOString();
+
+function makeFixture(kind: "memory" | "file"): Fixture {
+  if (kind === "file") {
+    const dir = mkdtempSync(join(tmpdir(), "board-routes-"));
+    const store = new BoardStore(new ShimStorage(join(dir, "board.db")), {
+      now: clock,
+    });
+    return {
+      routes: createThreadsRoutes(store),
+      caller: adaCaller(),
+      close: () => rmSync(dir, { recursive: true, force: true }),
+    };
+  }
+  const store = new BoardStore(new ShimStorage(":memory:"), { now: clock });
+  return {
+    routes: createThreadsRoutes(store),
+    caller: adaCaller(),
+    close: () => undefined,
+  };
+}
+
+async function post(
+  fixture: Fixture,
+  text: string,
+  extra: {
+    channel?: string;
+    re?: string;
+    after?: string;
+    id?: string;
+    labels?: Record<string, string>;
+    caller?: VerifiedCaller;
+  } = {},
+): Promise<string> {
+  const answer = await fixture.routes.post(
+    extra.caller ?? fixture.caller,
+    {
+      channel: extra.channel,
+      re: extra.re,
+      after: extra.after,
+      id: extra.id,
+      labels: extra.labels,
+      text,
+    },
+    signal(),
+  );
+  return answer.message.id;
+}
+
+// ── the tests ─────────────────────────────────────────────────────────────
+
+for (const kind of ["memory", "file"] as const) {
+  describe(`the threads routes on ${kind}`, () => {
+    test("discovery answers where the board is, and no wake path", async () => {
+      const { routes, close } = makeFixture(kind);
+      try {
+        const answer = await routes.discovery(adaCaller(), {}, signal());
+        expect(answer.version).toBe("0.1.0");
+        expect(answer.url).toBe("http://in-process.board");
+        expect(answer.audience).toBe("http://in-process.board");
+        expect(answer.team_id).toBeNull();
+        expect(answer.project_id).toBeNull();
+        expect(answer.sync).toEqual([]);
+        expect("wake_by_path" in answer).toBe(false);
+      } finally {
+        close();
+      }
+    });
+
+    test("me answers who the caller writes as and what it may do", async () => {
+      const { routes, close } = makeFixture(kind);
+      try {
+        const ada = await routes.me(adaCaller(), {}, signal());
+        expect(ada).toMatchObject({
+          actor: "agent:ada",
+          principal: "prj_run",
+          kind: "agent",
+          handle: "ada",
+          name: "Ada",
+          profile: null,
+          expiresAt: null,
+        });
+        expect(ada.can["*"]).toContain("read");
+        expect(ada.can["*"]).toContain("post");
+
+        const self = await routes.me(selfCaller(), {}, signal());
+        expect(self).toMatchObject({
+          actor: "board:client",
+          principal: "board:client",
+          kind: "deployment",
+          handle: "client",
+        });
+
+        const narrowed = await routes.me(narrowedReader(), {}, signal());
+        expect(narrowed.can["dev"]).toContain("read");
+        expect(narrowed.can["dev"]).not.toContain("post");
+      } finally {
+        close();
+      }
+    });
+
+    test("a post and its reply read back as a thread", async () => {
+      const { routes, caller, close } = makeFixture(kind);
+      try {
+        const fixture = { routes, caller, close };
+        const root = await post(fixture, "a root", { channel: "dev" });
+        expect(root).toBe("1");
+        const thread0 = await routes.message(caller, { id: root }, signal());
+        expect(thread0.message).toMatchObject({
+          channel: "dev",
+          text: "a root",
+          re: null,
+          replyTo: null,
+          version: 1,
+          revision: 1,
+          deleted: false,
+          by: { actor: "agent:ada", principal: "prj_run", profile: null },
+        });
+        expect(thread0.message.author).toMatchObject({
+          kind: "agent",
+          handle: "ada",
+          name: "Ada",
+        });
+
+        const reply = await post(fixture, "a reply", { re: root });
+        // A thread reads the same by one of its replies: its root as the message.
+        const byReply = await routes.message(caller, { id: reply }, signal());
+        expect(byReply.message.id).toBe(root);
+        const replyView = byReply.replies.find(
+          (message) => message.id === reply,
+        );
+        expect(replyView).toMatchObject({
+          re: root,
+          thread: root,
+          replyTo: null,
+        });
+
+        const deeper = await post(fixture, "a deeper reply", { re: reply });
+        const deeperView = (
+          await routes.message(caller, { id: deeper }, signal())
+        ).replies.find((message) => message.id === deeper);
+        expect(deeperView).toMatchObject({ re: root, replyTo: reply });
+
+        const thread = await routes.message(caller, { id: root }, signal());
+        expect(thread.message.id).toBe(root);
+        expect(thread.replies.map((message) => message.id)).toEqual([
+          reply,
+          deeper,
+        ]);
+        expect(thread.cursor).toBe(deeper);
+      } finally {
+        close();
+      }
+    });
+
+    test("replies race for one after slot, and exactly one wins", async () => {
+      const { routes, caller, close } = makeFixture(kind);
+      try {
+        const fixture = { routes, caller, close };
+        const root = await post(fixture, "racy root", { channel: "dev" });
+        const first = await post(fixture, "first", { re: root, after: root });
+
+        // The slot is taken: a second reply after the same message loses.
+        await refuses(
+          routes.post(
+            caller,
+            { re: root, after: root, text: "late" },
+            signal(),
+          ),
+          409,
+          "newer_message",
+        );
+
+        // Three writers race for the next slot: one lands, the rest refuse.
+        const racing = await Promise.allSettled([
+          routes.post(
+            caller,
+            { re: root, after: first, text: "racing 1" },
+            signal(),
+          ),
+          routes.post(
+            caller,
+            { re: root, after: first, text: "racing 2" },
+            signal(),
+          ),
+          routes.post(
+            caller,
+            { re: root, after: first, text: "racing 3" },
+            signal(),
+          ),
+        ]);
+        expect(racing.filter((one) => one.status === "fulfilled")).toHaveLength(
+          1,
+        );
+        for (const one of racing) {
+          if (one.status === "fulfilled") continue;
+          expect(failureOf(one)).toEqual({
+            status: 409,
+            code: "newer_message",
+          });
+        }
+
+        // `after` names a message of the thread, or the request is a 400.
+        await refuses(
+          routes.post(
+            caller,
+            { re: root, after: "999", text: "stray" },
+            signal(),
+          ),
+          400,
+          "invalid_request",
+        );
+        const other = await post(fixture, "another root", { channel: "dev" });
+        await refuses(
+          routes.post(
+            caller,
+            { re: root, after: other, text: "crossed" },
+            signal(),
+          ),
+          400,
+          "invalid_request",
+        );
+
+        const thread = await routes.message(caller, { id: root }, signal());
+        expect(thread.replies).toHaveLength(2);
+      } finally {
+        close();
+      }
+    });
+
+    test("posted finds the caller's own write back by its client id", async () => {
+      const { routes, caller, close } = makeFixture(kind);
+      try {
+        const fixture = { routes, caller, close };
+        const first = await post(fixture, "once", {
+          channel: "dev",
+          id: "op-1",
+        });
+        const again = await post(fixture, "once", {
+          channel: "dev",
+          id: "op-1",
+        });
+        expect(again).toBe(first);
+
+        const found = await routes.posted(caller, { id: "op-1" }, signal());
+        expect(found.message.id).toBe(first);
+
+        await refuses(
+          routes.posted(caller, { id: "op-absent" }, signal()),
+          404,
+          "post_not_found",
+        );
+
+        // Another caller's client id is not this caller's to find.
+        await post(fixture, "bob's", {
+          channel: "dev",
+          id: "op-2",
+          caller: bobCaller(),
+        });
+        await refuses(
+          routes.posted(caller, { id: "op-2" }, signal()),
+          404,
+          "post_not_found",
+        );
+
+        // The same id used for a different write is refused, not replayed.
+        await refuses(
+          routes.post(
+            caller,
+            { channel: "elsewhere", id: "op-1", text: "moved" },
+            signal(),
+          ),
+          409,
+          "duplicate_id",
+        );
+      } finally {
+        close();
+      }
+    });
+
+    test("an edit bumps version and revision; stale revisions lose", async () => {
+      const { routes, caller, close } = makeFixture(kind);
+      try {
+        const fixture = { routes, caller, close };
+        const root = await post(fixture, "to edit", { channel: "dev" });
+        const read = async () =>
+          (await routes.message(caller, { id: root }, signal())).message;
+
+        await routes.edit(
+          caller,
+          { id: root, text: "edited", revision: 1 },
+          signal(),
+        );
+        expect(await read()).toMatchObject({
+          text: "edited",
+          version: 2,
+          revision: 2,
+          editedAt: expect.any(String),
+        });
+
+        // A reaction and a label raise the version, never the revision.
+        await routes.react(caller, { id: root, emoji: "eyes" }, signal());
+        expect(await read()).toMatchObject({ version: 3, revision: 2 });
+        expect((await read()).reactions).toMatchObject({ eyes: ["agent:ada"] });
+        await routes.label(
+          caller,
+          { id: root, set: { state: "open" } },
+          signal(),
+        );
+        expect(await read()).toMatchObject({ version: 4, revision: 2 });
+
+        await refuses(
+          routes.edit(
+            caller,
+            { id: root, text: "stale", revision: 1 },
+            signal(),
+          ),
+          409,
+          "revision_conflict",
+        );
+
+        // Three edits race at the same revision: exactly one lands.
+        const racing = await Promise.allSettled([
+          routes.edit(
+            caller,
+            { id: root, text: "racing 1", revision: 2 },
+            signal(),
+          ),
+          routes.edit(
+            caller,
+            { id: root, text: "racing 2", revision: 2 },
+            signal(),
+          ),
+          routes.edit(
+            caller,
+            { id: root, text: "racing 3", revision: 2 },
+            signal(),
+          ),
+        ]);
+        expect(racing.filter((one) => one.status === "fulfilled")).toHaveLength(
+          1,
+        );
+        for (const one of racing) {
+          if (one.status === "fulfilled") continue;
+          expect(failureOf(one)).toEqual({
+            status: 409,
+            code: "revision_conflict",
+          });
+        }
+        expect((await read()).revision).toBe(3);
+      } finally {
+        close();
+      }
+    });
+
+    test("a delete leaves a readable tombstone; deleting again is a nothing", async () => {
+      const { routes, caller, close } = makeFixture(kind);
+      try {
+        const fixture = { routes, caller, close };
+        const root = await post(fixture, "to delete", {
+          channel: "dev",
+          labels: { gone: "soon" },
+        });
+        const current = (await routes.message(caller, { id: root }, signal()))
+          .message;
+
+        await refuses(
+          routes.delete(
+            caller,
+            { id: root, revision: current.revision - 1 },
+            signal(),
+          ),
+          409,
+          "revision_conflict",
+        );
+        await routes.delete(
+          caller,
+          { id: root, revision: current.revision },
+          signal(),
+        );
+
+        const tombstone = (await routes.message(caller, { id: root }, signal()))
+          .message;
+        expect(tombstone).toMatchObject({
+          deleted: true,
+          text: "",
+          labels: {},
+        });
+
+        // Deleting again answers ok, at the tombstone's own revision.
+        await routes.delete(caller, { id: root }, signal());
+        await routes.delete(
+          caller,
+          { id: root, revision: tombstone.revision },
+          signal(),
+        );
+        await refuses(
+          routes.delete(caller, { id: root, revision: 1 }, signal()),
+          409,
+          "revision_conflict",
+        );
+
+        // An edit of a tombstone at its own revision says so; a stale one fences.
+        await refuses(
+          routes.edit(
+            caller,
+            { id: root, text: "too late", revision: tombstone.revision },
+            signal(),
+          ),
+          400,
+          "message_deleted",
+        );
+        await refuses(
+          routes.edit(
+            caller,
+            { id: root, text: "stale", revision: 1 },
+            signal(),
+          ),
+          409,
+          "revision_conflict",
+        );
+      } finally {
+        close();
+      }
+    });
+
+    test("labels round-trip, refuse reserved names, and fence on their conditions", async () => {
+      const { routes, caller, close } = makeFixture(kind);
+      try {
+        const fixture = { routes, caller, close };
+        const root = await post(fixture, "labeled", {
+          channel: "dev",
+          labels: { triage: "" },
+        });
+        const read = async () =>
+          (await routes.message(caller, { id: root }, signal())).message;
+        expect((await read()).labels).toEqual({ triage: "" });
+
+        await routes.label(
+          caller,
+          { id: root, set: { owner: "ada" } },
+          signal(),
+        );
+        expect((await read()).labels).toEqual({ triage: "", owner: "ada" });
+
+        await refuses(
+          routes.label(
+            caller,
+            { id: root, set: { owner: "bob" }, if: { owner: "no-one" } },
+            signal(),
+          ),
+          409,
+          "label_conflict",
+        );
+        await routes.label(
+          caller,
+          { id: root, unset: ["owner"], if: { owner: "ada" } },
+          signal(),
+        );
+        expect((await read()).labels).toEqual({ triage: "" });
+
+        // Three claims race where no one had one: exactly one lands.
+        const racing = await Promise.allSettled([
+          routes.label(
+            caller,
+            { id: root, set: { owner: "a" }, if: { owner: null } },
+            signal(),
+          ),
+          routes.label(
+            caller,
+            { id: root, set: { owner: "b" }, if: { owner: null } },
+            signal(),
+          ),
+          routes.label(
+            caller,
+            { id: root, set: { owner: "c" }, if: { owner: null } },
+            signal(),
+          ),
+        ]);
+        expect(racing.filter((one) => one.status === "fulfilled")).toHaveLength(
+          1,
+        );
+        for (const one of racing) {
+          if (one.status === "fulfilled") continue;
+          expect(failureOf(one)).toEqual({
+            status: 409,
+            code: "label_conflict",
+          });
+        }
+
+        await refuses(
+          routes.label(
+            caller,
+            { id: root, set: { "board.task": "ready" } },
+            signal(),
+          ),
+          400,
+          "reserved_label",
+        );
+        await refuses(
+          routes.label(caller, { id: root, unset: ["bc.thing"] }, signal()),
+          400,
+          "reserved_label",
+        );
+        await refuses(
+          routes.label(caller, { id: root, set: { "a=b": "" } }, signal()),
+          400,
+          "invalid_label",
+        );
+      } finally {
+        close();
+      }
+    });
+
+    test("narrowed callers read not-found where they cannot read, and write nowhere", async () => {
+      const { routes, caller, close } = makeFixture(kind);
+      try {
+        const fixture = { routes, caller, close };
+        const root = await post(fixture, "theirs", { channel: "dev" });
+        await post(fixture, "secret", { channel: "secret" });
+
+        const narrow = narrowedReader();
+        const seen = await routes.message(narrow, { id: root }, signal());
+        expect(seen.message.id).toBe(root);
+
+        await refuses(
+          routes.message(narrow, { id: "2" }, signal()),
+          404,
+          "message_not_found",
+        );
+        const feed = await routes.channelMessages(
+          narrow,
+          { channel: "secret" },
+          signal(),
+        );
+        expect(feed.messages).toEqual([]);
+
+        await refuses(
+          routes.post(narrow, { channel: "dev", text: "nope" }, signal()),
+          403,
+          "forbidden",
+        );
+        await refuses(
+          routes.edit(narrow, { id: root, text: "hijacked" }, signal()),
+          403,
+          "forbidden",
+        );
+        await refuses(
+          routes.delete(narrow, { id: root }, signal()),
+          403,
+          "forbidden",
+        );
+      } finally {
+        close();
+      }
+    });
+
+    test("unknown ids answer message_not_found from the backend", async () => {
+      const { routes, caller, close } = makeFixture(kind);
+      try {
+        await refuses(
+          routes.message(caller, { id: "no-such-message" }, signal()),
+          404,
+          "message_not_found",
+        );
+        await refuses(
+          routes.message(caller, { id: "999" }, signal()),
+          404,
+          "message_not_found",
+        );
+        await refuses(
+          routes.edit(caller, { id: "999", text: "x" }, signal()),
+          404,
+          "message_not_found",
+        );
+        await refuses(
+          routes.react(caller, { id: "999", emoji: "eyes" }, signal()),
+          404,
+          "message_not_found",
+        );
+        await refuses(
+          routes.label(caller, { id: "999", set: { a: "" } }, signal()),
+          404,
+          "message_not_found",
+        );
+        await refuses(
+          routes.delete(caller, { id: "999" }, signal()),
+          404,
+          "message_not_found",
+        );
+      } finally {
+        close();
+      }
+    });
+
+    test("cursors round-trip, and garbage refuses as invalid_cursor", async () => {
+      const { routes, caller, close } = makeFixture(kind);
+      try {
+        const fixture = { routes, caller, close };
+        const roots: string[] = [];
+        for (const text of ["one", "two", "three"]) {
+          roots.push(await post(fixture, text, { channel: "dev" }));
+        }
+
+        // The channel feed answers its newest messages oldest first, and reads
+        // on from a cursor of its own.
+        const newest = await routes.channelMessages(
+          caller,
+          { channel: "dev", limit: 2 },
+          signal(),
+        );
+        expect(newest.messages.map((message) => message.text)).toEqual([
+          "two",
+          "three",
+        ]);
+        expect(newest.cursor).toBe(roots[2]!);
+        const afterNewest = await routes.channelMessages(
+          caller,
+          { channel: "dev", after: newest.cursor },
+          signal(),
+        );
+        expect(afterNewest.messages).toEqual([]);
+        const onward = await routes.channelMessages(
+          caller,
+          { channel: "dev", after: "0", limit: 2 },
+          signal(),
+        );
+        expect(onward.messages.map((message) => message.text)).toEqual([
+          "one",
+          "two",
+        ]);
+        expect(onward.cursor).toBe(roots[1]!);
+        const rest = await routes.channelMessages(
+          caller,
+          { channel: "dev", after: onward.cursor },
+          signal(),
+        );
+        expect(rest.messages.map((message) => message.text)).toEqual(["three"]);
+
+        await refuses(
+          routes.channelMessages(
+            caller,
+            { channel: "dev", after: "garbage!" },
+            signal(),
+          ),
+          400,
+          "invalid_cursor",
+        );
+        await refuses(
+          routes.threads(
+            caller,
+            { channel: "dev", after: "garbage!" },
+            signal(),
+          ),
+          400,
+          "invalid_cursor",
+        );
+        await refuses(
+          routes.threads(
+            caller,
+            { channel: "dev", before: "garbage!" },
+            signal(),
+          ),
+          400,
+          "invalid_cursor",
+        );
+        await refuses(
+          routes.threads(
+            caller,
+            { channel: "dev", after: "1", before: "1" },
+            signal(),
+          ),
+          400,
+          "invalid_request",
+        );
+
+        // Threads page back through `older`, each thread once.
+        const first = await routes.threads(
+          caller,
+          { channel: "dev", limit: 2 },
+          signal(),
+        );
+        expect(first.threads.map((thread) => thread.message.id)).toEqual([
+          roots[2]!,
+          roots[1]!,
+        ]);
+        expect(first.older).toBeString();
+        const older = await routes.threads(
+          caller,
+          { channel: "dev", before: first.older ?? "" },
+          signal(),
+        );
+        expect(older.threads.map((thread) => thread.message.id)).toEqual([
+          roots[0]!,
+        ]);
+        expect(older.older).toBeNull();
+
+        // A thread read without `after` answers its newest replies.
+        const root = roots[0]!;
+        const firstReply = await post(fixture, "r1", { re: root });
+        const secondReply = await post(fixture, "r2", { re: root });
+        const latest = await routes.message(
+          caller,
+          { id: root, limit: 1 },
+          signal(),
+        );
+        expect(latest.replies.map((message) => message.id)).toEqual([
+          secondReply,
+        ]);
+        const onwardReplies = await routes.message(
+          caller,
+          { id: root, after: firstReply },
+          signal(),
+        );
+        expect(onwardReplies.replies.map((message) => message.id)).toEqual([
+          secondReply,
+        ]);
+      } finally {
+        close();
+      }
+    });
+
+    test("channels page under a prefix, and createChannel makes one once", async () => {
+      const { routes, caller, close } = makeFixture(kind);
+      try {
+        const fixture = { routes, caller, close };
+        await post(fixture, "seeds dev", { channel: "dev" });
+        await post(fixture, "seeds the child", { channel: "dev/inner" });
+
+        const made = await routes.createChannel(
+          caller,
+          { path: "ops" },
+          signal(),
+        );
+        expect(made.created).toBe(true);
+        expect(made.channel).toMatchObject({
+          path: "ops",
+          messages: 0,
+          threads: 0,
+        });
+        const again = await routes.createChannel(
+          caller,
+          { path: "ops" },
+          signal(),
+        );
+        expect(again.created).toBe(false);
+        const dev = await routes.createChannel(
+          caller,
+          { path: "dev" },
+          signal(),
+        );
+        expect(dev.created).toBe(false);
+        expect(dev.channel).toMatchObject({
+          path: "dev",
+          messages: 1,
+          threads: 1,
+        });
+
+        await refuses(
+          routes.createChannel(caller, { path: "Not A Channel" }, signal()),
+          400,
+          "invalid_request",
+        );
+
+        const seen: string[] = [];
+        let after: string | undefined;
+        for (;;) {
+          const page = await routes.channels(
+            caller,
+            {
+              prefix: "dev",
+              limit: 1,
+              ...(after === undefined ? {} : { after }),
+            },
+            signal(),
+          );
+          seen.push(...page.channels.map((channel) => channel.path));
+          if (page.next === null) break;
+          after = page.next;
+        }
+        expect(seen).toEqual(["dev", "dev/inner"]);
+      } finally {
+        close();
+      }
+    });
+
+    test("actors list who the board has seen, by handle", async () => {
+      const { routes, caller, close } = makeFixture(kind);
+      try {
+        const fixture = { routes, caller, close };
+        await post(fixture, "by ada", { channel: "dev" });
+        await post(fixture, "by bob", { channel: "dev", caller: bobCaller() });
+        const answer = await routes.actors(caller, {}, signal());
+        const ids = answer.actors.map((actor) => actor.id);
+        expect(ids).toContain("agent:ada");
+        expect(ids).toContain("agent:bob");
+        const handles = answer.actors.map((actor) => actor.handle);
+        expect([...handles].sort()).toEqual(handles);
+      } finally {
+        close();
+      }
+    });
+
+    test("threads carry each thread's reply count and latest reply, under a label", async () => {
+      const { routes, caller, close } = makeFixture(kind);
+      try {
+        const fixture = { routes, caller, close };
+        const root = await post(fixture, "a thread", {
+          channel: "dev",
+          labels: { conformance: "abc" },
+        });
+        const reply = await post(fixture, "a reply", { re: root });
+        await post(fixture, "an unlabeled thread", { channel: "dev" });
+
+        const found = await routes.threads(
+          caller,
+          { channel: "dev", label: [["conformance", ["abc"]]] },
+          signal(),
+        );
+        expect(found.threads).toHaveLength(1);
+        expect(found.threads[0]).toMatchObject({ replies: 1 });
+        expect(found.threads[0]?.last?.id).toBe(reply);
+        expect(found.threads[0]?.message.id).toBe(root);
+
+        // Threads list newest-first, each with its count and latest reply.
+        const all = await routes.threads(caller, { channel: "dev" }, signal());
+        expect(all.threads.map((thread) => thread.message.id)).toEqual([
+          "3",
+          root,
+        ]);
+        expect(all.older).toBeNull();
+      } finally {
+        close();
+      }
+    });
+
+    test("the board's bounds answer typed 4xx", async () => {
+      const { routes, caller, close } = makeFixture(kind);
+      try {
+        const fixture = { routes, caller, close };
+        await post(fixture, "seeds dev", { channel: "dev" });
+        await refuses(
+          routes.post(caller, { channel: "dev", text: "" }, signal()),
+          400,
+          "invalid_request",
+        );
+        await refuses(
+          routes.post(
+            caller,
+            { channel: "dev", text: "x".repeat(10_001) },
+            signal(),
+          ),
+          400,
+          "text_too_long",
+        );
+        const fits = await routes.post(
+          caller,
+          { channel: "dev", text: "x".repeat(10_000) },
+          signal(),
+        );
+        expect(fits.message.id).toBeString();
+        await refuses(
+          routes.post(
+            caller,
+            {
+              channel: "dev",
+              text: "heavy",
+              labels: { big: "y".repeat(8 * 1024 * 1024) },
+            },
+            signal(),
+          ),
+          400,
+          "too_large",
+        );
+        await refuses(
+          routes.post(caller, { text: "no channel" }, signal()),
+          400,
+          "invalid_request",
+        );
+        await refuses(
+          routes.post(
+            caller,
+            { channel: "dev", re: "1", text: "both" },
+            signal(),
+          ),
+          400,
+          "invalid_request",
+        );
+        await refuses(
+          routes.post(
+            caller,
+            { channel: "dev", after: "1", text: "root with after" },
+            signal(),
+          ),
+          400,
+          "invalid_request",
+        );
+      } finally {
+        close();
+      }
+    });
+  });
+}
+
+describe("the threads routes across a restart", () => {
+  test("a reopened store reads everything it committed", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "board-routes-restart-"));
+    const path = join(dir, "board.db");
+    try {
+      const first = new BoardStore(new ShimStorage(path), { now: clock });
+      const opened = createThreadsRoutes(first);
+      const caller = adaCaller();
+      const root = (
+        await opened.post(
+          caller,
+          { channel: "dev", text: "durable", id: "op-keep" },
+          signal(),
+        )
+      ).message.id;
+      await opened.post(caller, { re: root, text: "kept too" }, signal());
+      first.close();
+
+      const reopenedStore = new BoardStore(new ShimStorage(path), {
+        now: clock,
+      });
+      const routes = createThreadsRoutes(reopenedStore);
+      const thread = await routes.message(caller, { id: root }, signal());
+      expect(thread.message.text).toBe("durable");
+      expect(thread.replies.map((message) => message.text)).toEqual([
+        "kept too",
+      ]);
+      const found = await routes.posted(caller, { id: "op-keep" }, signal());
+      expect(found.message.id).toBe(root);
+      reopenedStore.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
