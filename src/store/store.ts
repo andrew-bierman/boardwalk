@@ -533,8 +533,21 @@ export class BoardStore {
           }
           const id = tx.nextId("message");
           const epoch = claim ? 1 : 0;
+          const needsMet = needs.every((need) => {
+            const row = tx.rows(
+              "SELECT state FROM task_state WHERE message_id = ?",
+              need,
+            )[0];
+            return row !== undefined && String(row.state) === "completed";
+          });
           const state: TaskStateName =
-            needs.length > 0 ? "waiting" : claim ? "claimed" : "ready";
+            needs.length > 0
+              ? needsMet
+                ? "ready"
+                : "waiting"
+              : claim
+                ? "claimed"
+                : "ready";
           this.insertMessage(
             tx,
             id,
@@ -589,6 +602,8 @@ export class BoardStore {
             for: input.for ?? null,
             ...(claim ? { epoch, until } : {}),
           });
+          if (needs.length > 0 && needsMet)
+            tx.journal("task.ready", null, { id });
           const message = this.readIn(tx, id);
           if (!message.ok) return message;
           return {
@@ -601,6 +616,42 @@ export class BoardStore {
                   : null,
             },
           };
+        },
+      }),
+    );
+  }
+
+  /** Makes a task of a message that is already there (its thread adopts the task surface). */
+  adoptTask(
+    id: string,
+    input: { owner: string; actor: string },
+  ): StoreResult<MessageView> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    return this.map(
+      this.run({
+        claim: fenceless,
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          const message = this.readIn(tx, numeric);
+          if (!message.ok) return message;
+          if (message.value.task !== undefined) {
+            return { ok: false, conflict: { code: "already_a_task" } };
+          }
+          tx.run(
+            "INSERT INTO task_state (message_id, state, epoch, claim_token, claim_until, claim_holder, assignee, data) VALUES (?, 'ready', 0, NULL, NULL, NULL, NULL, ?)",
+            numeric,
+            JSON.stringify(this.taskRecord(input.owner, input.actor)),
+          );
+          this.bumpTaskLabel(tx, numeric, "ready");
+          tx.journal("task.created", input.actor, {
+            id: numeric,
+            thread: numeric,
+            state: "ready",
+            needs: [],
+            for: null,
+          });
+          return this.readIn(tx, numeric);
         },
       }),
     );
@@ -813,7 +864,7 @@ export class BoardStore {
           if (fenced && !this.holdsClaim(row, input.epoch!, input.token!))
             return { ok: false, conflict: { code: "claim_lost" } };
           tx.run(
-            "UPDATE task_state SET state = 'blocked', data = ? WHERE message_id = ?",
+            "UPDATE task_state SET state = 'blocked', epoch = epoch + 1, claim_token = NULL, claim_until = NULL, claim_holder = NULL, data = ? WHERE message_id = ?",
             JSON.stringify({
               ...this.taskRecordOf(row),
               blocked: { kind: input.kind ?? null, reason: input.reason },
@@ -859,6 +910,8 @@ export class BoardStore {
           );
           this.bumpTaskLabel(tx, numeric, state);
           tx.journal("task.unblocked", null, { id: numeric, state });
+          if (state === "ready")
+            tx.journal("task.ready", null, { id: numeric });
           return this.readIn(tx, numeric);
         },
       }),
@@ -973,6 +1026,8 @@ export class BoardStore {
                 numeric,
               );
               this.bumpTaskLabel(tx, numeric, state);
+              if (state === "ready")
+                tx.journal("task.ready", null, { id: numeric });
             }
           }
           tx.journal("task.needs_changed", null, { id: numeric, needs });

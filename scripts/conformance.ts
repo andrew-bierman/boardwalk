@@ -17,28 +17,35 @@
 import { board } from "@vercel/board";
 import { conformance, type ConformanceReport } from "@vercel/board/conformance";
 import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createBackend } from "../src/backend.ts";
 
 // --- INJECTION POINT: replace with the real DO backend's factory ----------------------------
 // The real backend factory; the stub remains in test/helpers for the mount tests.
 // --------------------------------------------------------------------------------------------
 
-const evidenceDir = new URL("../evidence/", import.meta.url);
-const defaultReceiptPath = new URL("conformance-0.1.0.json", evidenceDir);
+/** Paths under this script's directory, as plain strings (Bun's URL type vs Node's fs types). */
+const here = (rel: string): string =>
+  fileURLToPath(new URL(rel, import.meta.url) as unknown as string);
+
+const evidenceDir = here("../evidence/");
+const defaultReceiptPath = join(evidenceDir, "conformance-0.1.0.json");
 
 const usage = (arg: string): never => {
   console.error(
     `board-cloudflare conformance: unknown argument ${JSON.stringify(arg)}; use --json or --json out=<path>`,
   );
   process.exit(2);
+  throw new Error("unreachable");
 };
 
 /** `--json` (print the receipt to stdout too) and `--json out=<path>` (write it there instead). */
 const parseArgs = (
   argv: readonly string[],
-): { printJson: boolean; receiptPath: URL } => {
+): { printJson: boolean; receiptPath: string } => {
   let printJson = false;
-  let receiptPath = defaultReceiptPath;
+  let receiptPath: string = defaultReceiptPath;
   /** The `--json` that an `out=<path>` that follows belongs to. */
   let jsonPending = false;
   for (const arg of argv) {
@@ -66,16 +73,14 @@ const parseArgs = (
 };
 
 /** Where `out=<path>` writes: relative paths land in evidence/, beside the default receipt. */
-const receiptOf = (out: string): URL => {
+const receiptOf = (out: string): string => {
   if (out === "") {
     console.error(
       "board-cloudflare conformance: --json needs a path: --json out=<path>",
     );
     process.exit(2);
   }
-  return out.startsWith("/")
-    ? new URL(`file://${out}`)
-    : new URL(out, evidenceDir);
+  return out.startsWith("/") ? out : join(evidenceDir, out);
 };
 
 const summaryOf = (report: ConformanceReport) => {
@@ -115,8 +120,7 @@ const run = async (): Promise<void> => {
     checks: report.checks,
   };
 
-  const directory = new URL(".", receiptPath);
-  mkdirSync(directory, { recursive: true });
+  mkdirSync(dirname(receiptPath), { recursive: true });
   writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`);
 
   console.log(`board-cloudflare conformance run`);
@@ -132,7 +136,7 @@ const run = async (): Promise<void> => {
     for (const check of failed)
       console.log(`    [${check.group}] ${check.name}\n      ${check.detail}`);
   }
-  console.log(`  receipt: ${receiptPath.pathname}`);
+  console.log(`  receipt: ${receiptPath}`);
   if (printJson) console.log(JSON.stringify(receipt, null, 2));
   console.log(`  ok: ${report.ok}`);
 

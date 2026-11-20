@@ -664,21 +664,31 @@ for (const kind of ["memory", "file"] as const) {
             },
           },
         });
-        // The claim survives a block; unblocking gives it back.
+        // A hold ends the claim: its fencing dies, and unblocking restores the
+        // needs-driven state.
         const unblocked = store.unblockTask(id);
         expect(unblocked).toMatchObject({
           ok: true,
-          value: { task: { state: "claimed", blocked: null } },
+          value: { task: { state: "ready", blocked: null, claim: null } },
         });
         const unblockAgain = store.unblockTask(id);
         expect(unblockAgain).toMatchObject({
           ok: true,
-          value: { task: { state: "claimed" } },
+          value: { task: { state: "ready" } },
         });
 
+        const reclaimed = store.claimTask(id, {
+          token: "t2",
+          actor: "agent-a",
+          leaseSeconds: 60,
+        });
+        expect(reclaimed).toMatchObject({
+          ok: true,
+          value: { claim: { epoch: 3 } },
+        });
         const failed = store.failTask(id, {
-          epoch: 1,
-          token: "t1",
+          epoch: 3,
+          token: "t2",
           reason: "boom",
         });
         expect(failed).toMatchObject({

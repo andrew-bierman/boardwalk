@@ -8,9 +8,13 @@ import {
   HttpError,
 } from "@vercel/board";
 import { BoardStore } from "./store/store.ts";
-import { ShimStorage } from "./storage/shim.ts";
+import { SyncStore } from "./store/sync-store.ts";
+import type { Storage } from "./storage/interface.ts";
 import { createThreadsRoutes } from "./routes/threads.ts";
 import { createEventsRoutes } from "./routes/events.ts";
+import { createTasksRoutes } from "./routes/tasks.ts";
+import { createWatchersRoutes } from "./routes/watchers.ts";
+import { createSyncRoutes } from "./routes/sync.ts";
 import { createWaiters, type Waiters } from "./events/waiters.ts";
 
 /** What a board that keeps none of a family says, per family, as the protocol's docs assign. */
@@ -66,12 +70,7 @@ const FAMILIES: readonly {
   {
     code: "no_files",
     message: "this board keeps no files",
-    methods: ["upload", "attachment"],
-  },
-  {
-    code: "no_direct_uploads",
-    message: "this board can't sign a direct upload",
-    methods: ["uploadStart", "uploadFinish"],
+    methods: ["upload", "attachment", "uploadStart", "uploadFinish"],
   },
 ];
 
@@ -92,6 +91,40 @@ const IMPLEMENTED: ReadonlySet<Method> = new Set<Method>([
   "react",
   "label",
   "events",
+  "tasks",
+  "createTask",
+  "createTasks",
+  "createdTasks",
+  "claimReadyTask",
+  "claimTask",
+  "renewTask",
+  "releaseTask",
+  "completeTask",
+  "failTask",
+  "blockTask",
+  "unblockTask",
+  "reopenTask",
+  "assignTask",
+  "setTaskNeeds",
+  "cancelTask",
+  "watchers",
+  "register",
+  "matches",
+  "ack",
+  "syncImport",
+  "syncReceipt",
+  "syncThread",
+  "syncFind",
+  "syncCopies",
+  "inboxPush",
+  "inboxNext",
+  "inboxAck",
+  "inbox",
+  "typing",
+  "readSource",
+  "joinSource",
+  "synced",
+  "linked",
 ]);
 
 const refusalOf = (method: Method): HttpError => {
@@ -168,7 +201,26 @@ const schemaProblem = (definition: unknown): string | null => {
 export interface BackendOptions {
   /** Where the SQLite database lives; omitted builds an in-memory store (tests). */
   file?: string;
+  /**
+   * The storage seam handed in whole: the Durable Object runs the same backend
+   * over `ctx.storage` through it. Omitted builds the bun:sqlite shim (tests).
+   */
+  storage?: Storage;
 }
+
+/**
+ * The bun:sqlite shim, Bun-local: it loads on the first file-backed construction
+ * through Bun's synchronous require, so the module the Worker template bundles
+ * never carries a `bun:sqlite` specifier to resolve — the Durable Object side
+ * always injects its storage instead. Typed structurally, so no module graph —
+ * esbuild's or a checker's — ever reaches the shim from here.
+ */
+const shimStorage = (file: string): Storage => {
+  const { ShimStorage } = import.meta.require("./storage/shim.ts") as {
+    ShimStorage: new (source: string) => Storage;
+  };
+  return new ShimStorage(file);
+};
 
 /**
  * The board backend over one SQLite store: discovery/me and the conversation surface,
@@ -176,13 +228,26 @@ export interface BackendOptions {
  * the factory; `bind()` stays I/O-free.
  */
 export function createBackend(options: BackendOptions = {}): Backend {
-  const storage = new ShimStorage(options.file ?? ":memory:");
+  const storage = options.storage ?? shimStorage(options.file ?? ":memory:");
   const store = new BoardStore(storage);
   const waiters: Waiters = createWaiters();
   store.onCommit((seqs) => waiters.wake(seqs));
+  const sync = new SyncStore(storage, {
+    reads: {
+      eventsAfter: (after, limit) => store.eventsAfter(after, limit),
+      journalHead: () => store.journalHead(),
+      message: (id) => {
+        const read = store.getMessage(String(id));
+        return read.ok ? read.value : null;
+      },
+    },
+  });
 
   const threads = createThreadsRoutes(store, {});
   const events = createEventsRoutes(store, waiters, {});
+  const tasks = createTasksRoutes(store, {});
+  const watchers = createWatchersRoutes(store, sync, waiters, {});
+  const syncRoutes = createSyncRoutes(store, sync, {});
 
   const refused = Object.fromEntries(
     FAMILIES.flatMap((family) => family.methods)
@@ -225,6 +290,9 @@ export function createBackend(options: BackendOptions = {}): Backend {
     },
     ...threads,
     events: events.events,
+    ...tasks,
+    ...watchers,
+    ...syncRoutes,
     ...refused,
     // One schemas check cannot skip on 501: a version of a built-in's name answers
     // 409 reserved_schema, and an unusable definition answers 400 invalid_schema —

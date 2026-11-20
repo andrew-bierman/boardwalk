@@ -97,7 +97,8 @@ export type StoreRefusal =
   | LabelRefusal
   | Conflict
   | { code: "invalid_needs" }
-  | { code: "invalid_cursor" };
+  | { code: "invalid_cursor" }
+  | { code: "already_a_task" };
 
 export type StoreResult<T> =
   { ok: true; value: T } | { ok: false; refusal: StoreRefusal };

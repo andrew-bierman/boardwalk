@@ -15,26 +15,25 @@
  * Flags: `--json out=<path>` writes the receipt JSON to `path` (default evidence/).
  */
 import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const evidenceDir = new URL("../evidence/", import.meta.url);
-const defaultReceiptPath = new URL("workerd-0.1.0.json", evidenceDir);
-const templateDir = fileURLToPath(
-  new URL("../templates/worker/", import.meta.url),
-);
-const wranglerBin = fileURLToPath(
-  new URL("../node_modules/wrangler/bin/wrangler.js", import.meta.url),
-);
+/** Paths under this script's directory, as plain strings (Bun's URL type vs Node's fs types). */
+const here = (rel: string): string =>
+  fileURLToPath(new URL(rel, import.meta.url) as unknown as string);
+
+const evidenceDir = here("../evidence/");
+const defaultReceiptPath = join(evidenceDir, "workerd-0.1.0.json");
+const templateDir = here("../templates/worker/");
+const wranglerBin = here("../node_modules/wrangler/bin/wrangler.js");
 const DEV_VARS = "BOARD_TOKEN=receipt-test-token\n";
 
-const parseOut = (argv: readonly string[]): URL => {
+const parseOut = (argv: readonly string[]): string => {
   for (const arg of argv) {
     if (arg.startsWith("--json out=")) {
       const out = arg.slice("--json out=".length).trim();
       if (out === "") break;
-      return out.startsWith("/")
-        ? new URL(`file://${out}`)
-        : new URL(out, evidenceDir);
+      return out.startsWith("/") ? out : join(evidenceDir, out);
     }
   }
   return defaultReceiptPath;
@@ -170,11 +169,10 @@ const run = async (): Promise<void> => {
     checks,
   };
 
-  const directory = new URL(".", receiptPath);
-  mkdirSync(directory, { recursive: true });
+  mkdirSync(dirname(receiptPath), { recursive: true });
   writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`);
 
-  console.log(`  receipt: ${receiptPath.pathname}`);
+  console.log(`  receipt: ${receiptPath}`);
   console.log(`  ok: ${receipt.ok}`);
   process.exitCode = receipt.ok ? 0 : 1;
 };

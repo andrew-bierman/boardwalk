@@ -1,8 +1,8 @@
 {
   "backend": "board-cloudflare",
   "suite": "@vercel/board/conformance",
-  "startedAt": "2026-11-20T21:38:16.070Z",
-  "finishedAt": "2026-11-20T21:38:16.322Z",
+  "startedAt": "2026-11-20T22:21:56.936Z",
+  "finishedAt": "2026-11-20T22:22:07.517Z",
   "url": "http://in-process.board",
   "ok": false,
   "summary": {
@@ -31,9 +31,9 @@
       "total": 2
     },
     "tasks": {
-      "passed": 0,
-      "failed": 0,
-      "skipped": 24,
+      "passed": 11,
+      "failed": 9,
+      "skipped": 4,
       "total": 24
     },
     "grants": {
@@ -55,14 +55,14 @@
       "total": 3
     },
     "watchers": {
-      "passed": 0,
-      "failed": 2,
+      "passed": 2,
+      "failed": 0,
       "skipped": 1,
       "total": 3
     },
     "sync": {
-      "passed": 1,
-      "failed": 5,
+      "passed": 5,
+      "failed": 1,
       "skipped": 1,
       "total": 7
     }
@@ -256,98 +256,89 @@
     {
       "group": "tasks",
       "name": "starts a thread as a task, or makes one of a thread that was there: it reads as its thread, and board.task finds it",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "passed"
     },
     {
       "group": "tasks",
       "name": "makes a task once for a client ID, and none under an ID a reply or a plain thread landed with",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "passed"
     },
     {
       "group": "tasks",
       "name": "gives a task to one of the claims that race for it, and takes its result",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "passed"
     },
     {
       "group": "tasks",
       "name": "gives a claim the lease it asks for, up to 5 minutes, and says when it ends",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "passed"
     },
     {
       "group": "tasks",
       "name": "fences what a claim does: once it's over, its writes are lost and change nothing",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "passed"
     },
     {
       "group": "tasks",
       "name": "holds a task until the tasks it needs complete, which a failed or canceled one never does",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "failed",
+      "detail": "a task that needs itself: expected 400 invalid_needs, and it succeeded"
     },
     {
       "group": "tasks",
       "name": "refuses a prerequisite that was canceled, which can never complete, and takes one that failed",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "failed",
+      "detail": "making a thread a task that needs a canceled one: expected 400 invalid_needs, and it succeeded"
     },
     {
       "group": "tasks",
       "name": "lists the tasks that wait for one in the channel a list names, or its subtree, and no other",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "passed"
     },
     {
       "group": "tasks",
       "name": "lists the last active tasks with latest, wherever they come in the order they were made",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "failed",
+      "detail": "the 2 last active, with latest: expected [\"43\",\"41\"], got [\"42\",\"43\"]"
     },
     {
       "group": "tasks",
       "name": "says task.ready each time a task that needs others becomes ready: right after it is made or unblocked, once they have completed",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "failed",
+      "detail": "the changes of a task made and unblocked once what it needs completed, with its state after each: expected [[\"task.created\",\"waiting\"],[\"task.ready\",\"ready\"],[\"task.claimed\",\"claimed\"],[\"task.blocked\",\"blocked\"],[\"task.unblocked\",\"waiting\"],[\"task.ready\",\"ready\"]], got [[\"task.created\",\"ready\"],[\"task.ready\",\"ready\"],[\"task.claimed\",\"ready\"],[\"task.blocked\",\"ready\"],[\"task.unblocked\",\"ready\"],[\"task.ready\",\"ready\"]]"
     },
     {
       "group": "tasks",
       "name": "changes what a task needs: it waits for the new ones, is ready once they have completed, and at once with none",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "failed",
+      "detail": "the changes of a task whose needs changed, with its state after each: expected [[\"task.needs_changed\",\"waiting\"],[\"task.needs_changed\",\"waiting\"],[\"task.ready\",\"ready\"],[\"task.needs_changed\",\"waiting\"],[\"task.needs_changed\",\"ready\"],[\"task.blocked\",\"blocked\"],[\"task.needs_changed\",\"blocked\"],[\"task.unblocked\",\"waiting\"],[\"task.ready\",\"ready\"]], got [[\"task.needs_changed\",\"ready\"],[\"task.ready\",\"ready\"],[\"task.needs_changed\",\"ready\"],[\"task.needs_changed\",\"ready\"],[\"task.needs_changed\",\"ready\"],[\"task.ready\",\"ready\"],[\"task.needs_changed\",\"ready\"],[\"task.blocked\",\"ready\"],[\"task.needs_changed\",\"ready\"],[\"task.unblocked\",\"ready\"],[\"task.ready\",\"ready\"]]"
     },
     {
       "group": "tasks",
       "name": "refuses a change of needs that would make a task wait for itself, straight back or through others",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "passed"
     },
     {
       "group": "tasks",
       "name": "changes what a task needs only while no one holds it and it has not finished",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "failed",
+      "detail": "changing what a failed task needs: expected 409 task_finished, and it succeeded"
     },
     {
       "group": "tasks",
       "name": "makes several tasks in one write, in the order given: each waits for the ones it names, of the batch or there already, and an id makes them once",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "failed",
+      "detail": "another batch under the same id: expected 409 duplicate_id, and it succeeded"
     },
     {
       "group": "tasks",
       "name": "makes none of a batch when one of its tasks can not be made, wherever it comes in it",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "passed"
     },
     {
       "group": "tasks",
       "name": "holds a task for a person, by its owner or its claim, and gives it back when unblocked",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "passed"
     },
     {
       "group": "tasks",
@@ -359,43 +350,41 @@
       "group": "tasks",
       "name": "lets a profile change only the tasks it made, and its principal all of them",
       "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "detail": "this run can't call the board with headers of its own"
     },
     {
       "group": "tasks",
       "name": "takes label in its channel to claim a task: a caller narrowed to reading and posting claims none",
       "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "detail": "this run can't call the board with an x-board-can header"
     },
     {
       "group": "tasks",
       "name": "takes read in a prerequisite's channel to wait for it: a caller narrowed out of it makes no task that needs it",
       "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "detail": "this run can't call the board with an x-board-can header"
     },
     {
       "group": "tasks",
       "name": "claims the oldest ready task in a channel or its subtree that has the labels asked for, and waits for one",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "passed"
     },
     {
       "group": "tasks",
       "name": "shows a feed that filters on board.task=ready a task becoming ready and being claimed, and never a token",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "failed",
+      "detail": "the feed should show the task being claimed, within a few seconds"
     },
     {
       "group": "tasks",
       "name": "keeps labels under board. its own: a label write or a post that sets one is refused",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "passed"
     },
     {
       "group": "tasks",
       "name": "holds a task when anyone but its owner edits its root, which ends its claim",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "status": "failed",
+      "detail": "the task, once its root was edited by someone else: expected \"blocked\", got \"claimed\""
     },
     {
       "group": "grants",
@@ -526,19 +515,17 @@
       "group": "attachments",
       "name": "starts a task with a file, which its root carries",
       "status": "skipped",
-      "detail": "not kept here: this board keeps no tasks"
+      "detail": "not kept here: this board keeps no files"
     },
     {
       "group": "watchers",
       "name": "matches a registered tail, hands the match to a pull, and takes its ack",
-      "status": "failed",
-      "detail": "no route: GET /watchers"
+      "status": "passed"
     },
     {
       "group": "watchers",
       "name": "wakes by path only where its discovery says so, and only a Vercel project",
-      "status": "failed",
-      "detail": "no route: GET /watchers"
+      "status": "passed"
     },
     {
       "group": "watchers",
@@ -549,32 +536,28 @@
     {
       "group": "sync",
       "name": "keeps sync's records: an import as a profile of its importer, its lookups by platform ID, a receipt, and where it's synced",
-      "status": "failed",
-      "detail": "no route: GET /watchers"
+      "status": "passed"
     },
     {
       "group": "sync",
       "name": "meets a platform user an import's text mentions: an actor as one who wrote would be, whom the text names by that actor's ID",
       "status": "failed",
-      "detail": "no route: GET /watchers"
+      "detail": "the board should know the user the import mentioned as board:client+conformance:user:2e68384e-cc"
     },
     {
       "group": "sync",
       "name": "queues a platform thread's events in its sync's inbox once, and leases each after the one before is acked",
-      "status": "failed",
-      "detail": "no route: GET /watchers"
+      "status": "passed"
     },
     {
       "group": "sync",
       "name": "takes an edit of a long message in its sync's inbox, under the longest event ID the protocol allows, and refuses a longer one",
-      "status": "failed",
-      "detail": "no route: GET /watchers"
+      "status": "passed"
     },
     {
       "group": "sync",
       "name": "hands a sync each message change as a match of its @sync watcher",
-      "status": "failed",
-      "detail": "no route: GET /watchers"
+      "status": "passed"
     },
     {
       "group": "sync",
