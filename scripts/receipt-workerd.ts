@@ -101,9 +101,14 @@ const run = async (): Promise<void> => {
         env: { ...process.env, WRANGLER_SEND: "false" },
       },
     );
-    const ready = await waitUntilReady(proc.stdout as ReadableStream<Uint8Array>, 60_000);
+    const ready = await waitUntilReady(
+      proc.stdout as ReadableStream<Uint8Array>,
+      60_000,
+    );
     if (!ready) {
-      const stderr = await new Response(proc.stderr as ReadableStream<Uint8Array>).text();
+      const stderr = await new Response(
+        proc.stderr as ReadableStream<Uint8Array>,
+      ).text();
       record("wrangler dev started", false, stderr.slice(-600));
     } else {
       // wrangler's outer server answers 503 until the user worker is actually serving.
