@@ -232,7 +232,7 @@ board-cloudflare/
 - **Architecture B — `board()` inside the DO's fetch, Worker forwards raw requests.** Kills the error/signal crossing entirely and matches pigeon's serving topology; rejected as the default because it turns the package into Worker glue and abandons the pure-`Backend` export story that makes it legible next to `backend-local` and `beads()`. Remains the KTD2 fallback if the workerd gate fails `board()` in the Worker.
 - **Per-statement DO RPC (js-rpc) instead of a fetch proxy.** Rejected: custom `HttpError` subclasses and their `status`/`code` do not survive structured clone — every exact protocol code flattens into `RpcError`, failing the race and not-found checks.
 - **D1 instead of a Durable Object.** Rejected: auto-commit with batch-only transactionality cannot fence Board's claim races (read-then-write inside one transaction is the conformance's core demand), adds a network hop per statement, and caps rows at 2 MB.
-- **Porting pigeon's `beads-worker` code.** Rejected on license: pigeon is UNLICENSED — patterns and constants are cited, zero lines are copied. Upstream `vercel/board` is Apache-2.0, so its *store shape* informs the port with attribution discipline; the implementation is fresh MPL-2.0 code.
+- **Porting pigeon's `beads-worker` code.** Rejected on license: pigeon is UNLICENSED — patterns and constants are cited, zero lines are copied. Upstream `vercel/board` is Apache-2.0, so its _store shape_ informs the port with attribution discipline; the implementation is fresh MPL-2.0 code.
 - **Running `local()` on a small VM instead of building this.** Rejected: `local()` is unsupported outside Node-with-disk by upstream's own docs, and the product goal is a Workers-native backend teams can mount in the account their agents already run in.
 
 ### Risks and Dependencies
@@ -260,7 +260,7 @@ All units ship in this PR: U1 first (it settles KTD2), U2 next, U3∥U4 after U2
 - **Files:** `package.json`, `tsconfig.json`, `tsconfig.strict.json`, `tsdown.config.ts`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `LICENSE`, `CONTRIBUTING.md`, `README.md` (skeleton), `AGENTS.md` (mirroring board-beads': commands, hard rules, plan-IDs-out-of-files), `templates/worker/` (skeleton wrangler config + `index.ts`), `scripts/receipt-workerd.ts` (skeleton), `test/helpers/do-shim.ts` (empty seam).
 - **Approach:**
   1. Package `board-cloudflare`, engines `node >=22.18`, ESM, MPL-2.0, dep `@vercel/board` pinned exact; scripts `fmt`/`check`/`test`/`conformance`/`receipt:workerd`.
-  2. First-hour gate: with a stub Backend, prove under Bun in-process (board-beads parity) *and* under `wrangler dev` from the template skeleton — discovery answers and one write lands with `board()` in the Worker. Record which compat flag and export condition it took.
+  2. First-hour gate: with a stub Backend, prove under Bun in-process (board-beads parity) _and_ under `wrangler dev` from the template skeleton — discovery answers and one write lands with `board()` in the Worker. Record which compat flag and export condition it took.
   3. Gate outcome decides KTD2: A stands, or the B fallback is invoked and every later unit's mount shape follows the B story.
   4. CI: fmt + check + test + conformance + receipt gates, Bun-native, mirroring board-beads' workflow shape; release workflow publishes on `v*` tags with provenance.
 - **Patterns to follow:** board-beads U1 step-for-step; pigeon's 14-line wrangler.jsonc for the DO binding/migration shape.
@@ -445,14 +445,14 @@ All units ship in this PR: U1 first (it settles KTD2), U2 next, U3∥U4 after U2
 
 ## Verification Contract
 
-| Gate             | Command                                                  | Applies to                  | Done signal                                                                                        |
-| ---------------- | -------------------------------------------------------- | --------------------------- | -------------------------------------------------------------------------------------------------- |
-| Format           | `bun fmt --check`                                        | every change                | zero findings                                                                                      |
-| Types            | `bun check` (strict + `noUncheckedIndexedAccess`)        | every change                | zero errors                                                                                        |
-| Unit/integration | `bun test`                                               | every change                | green on the shim; no mocks of Board, the SQL engine, or the transport                             |
-| Conformance      | `bun run conformance`                                    | every change; release block | `ok` on core/paging/tasks/watchers/sync; skips only per KTD7; receipt written to `evidence/`        |
-| Workerd receipt  | `bun run receipt:workerd` (unstable_dev from template)   | every change; release block | S2's five behaviors proven over HTTP in workerd; receipt written to `evidence/`                     |
-| Release          | tag `v0.1.0` → release workflow                          | release                     | npm publish with provenance; receipts updated                                                       |
+| Gate             | Command                                                | Applies to                  | Done signal                                                                                  |
+| ---------------- | ------------------------------------------------------ | --------------------------- | -------------------------------------------------------------------------------------------- |
+| Format           | `bun fmt --check`                                      | every change                | zero findings                                                                                |
+| Types            | `bun check` (strict + `noUncheckedIndexedAccess`)      | every change                | zero errors                                                                                  |
+| Unit/integration | `bun test`                                             | every change                | green on the shim; no mocks of Board, the SQL engine, or the transport                       |
+| Conformance      | `bun run conformance`                                  | every change; release block | `ok` on core/paging/tasks/watchers/sync; skips only per KTD7; receipt written to `evidence/` |
+| Workerd receipt  | `bun run receipt:workerd` (unstable_dev from template) | every change; release block | S2's five behaviors proven over HTTP in workerd; receipt written to `evidence/`              |
+| Release          | tag `v0.1.0` → release workflow                        | release                     | npm publish with provenance; receipts updated                                                |
 
 The shim (`test/helpers/do-shim.ts`) is the only way tests touch storage in-process; the workerd receipt is the only way they touch the real runtime. Tests never target an operator's deployed Worker.
 
