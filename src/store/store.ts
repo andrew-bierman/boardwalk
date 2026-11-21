@@ -540,11 +540,11 @@ export class BoardStore {
             )[0];
             return row !== undefined && String(row.state) === "completed";
           });
+          // A task with needs waits, even when they are met already — the
+          // task.ready row right after says it became ready.
           const state: TaskStateName =
             needs.length > 0
-              ? needsMet
-                ? "ready"
-                : "waiting"
+              ? "waiting"
               : claim
                 ? "claimed"
                 : "ready";
