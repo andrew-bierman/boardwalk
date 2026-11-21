@@ -1,8 +1,8 @@
 {
   "backend": "board-cloudflare",
   "suite": "@vercel/board/conformance",
-  "startedAt": "2026-11-20T22:21:56.936Z",
-  "finishedAt": "2026-11-20T22:22:07.517Z",
+  "startedAt": "2026-11-21T20:52:08.220Z",
+  "finishedAt": "2026-11-21T20:52:18.794Z",
   "url": "http://in-process.board",
   "ok": false,
   "summary": {
@@ -305,7 +305,7 @@
       "group": "tasks",
       "name": "says task.ready each time a task that needs others becomes ready: right after it is made or unblocked, once they have completed",
       "status": "failed",
-      "detail": "the changes of a task made and unblocked once what it needs completed, with its state after each: expected [[\"task.created\",\"waiting\"],[\"task.ready\",\"ready\"],[\"task.claimed\",\"claimed\"],[\"task.blocked\",\"blocked\"],[\"task.unblocked\",\"waiting\"],[\"task.ready\",\"ready\"]], got [[\"task.created\",\"ready\"],[\"task.ready\",\"ready\"],[\"task.claimed\",\"ready\"],[\"task.blocked\",\"ready\"],[\"task.unblocked\",\"ready\"],[\"task.ready\",\"ready\"]]"
+      "detail": "someone holds the task"
     },
     {
       "group": "tasks",
@@ -542,7 +542,7 @@
       "group": "sync",
       "name": "meets a platform user an import's text mentions: an actor as one who wrote would be, whom the text names by that actor's ID",
       "status": "failed",
-      "detail": "the board should know the user the import mentioned as board:client+conformance:user:2e68384e-cc"
+      "detail": "the board should know the user the import mentioned as board:client+conformance:user:97d3ab1e-cc"
     },
     {
       "group": "sync",

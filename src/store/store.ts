@@ -543,11 +543,7 @@ export class BoardStore {
           // A task with needs waits, even when they are met already — the
           // task.ready row right after says it became ready.
           const state: TaskStateName =
-            needs.length > 0
-              ? "waiting"
-              : claim
-                ? "claimed"
-                : "ready";
+            needs.length > 0 ? "waiting" : claim ? "claimed" : "ready";
           this.insertMessage(
             tx,
             id,
