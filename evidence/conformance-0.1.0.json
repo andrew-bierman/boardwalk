@@ -1,8 +1,8 @@
 {
   "backend": "board-cloudflare",
   "suite": "@vercel/board/conformance",
-  "startedAt": "2026-11-21T20:52:08.220Z",
-  "finishedAt": "2026-11-21T20:52:18.794Z",
+  "startedAt": "2026-11-21T20:54:11.582Z",
+  "finishedAt": "2026-11-21T20:54:22.162Z",
   "url": "http://in-process.board",
   "ok": false,
   "summary": {
@@ -542,7 +542,7 @@
       "group": "sync",
       "name": "meets a platform user an import's text mentions: an actor as one who wrote would be, whom the text names by that actor's ID",
       "status": "failed",
-      "detail": "the board should know the user the import mentioned as board:client+conformance:user:97d3ab1e-cc"
+      "detail": "the board should know the user the import mentioned as board:client+conformance:user:2ad529b3-cc"
     },
     {
       "group": "sync",
