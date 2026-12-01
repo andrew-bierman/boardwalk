@@ -846,6 +846,66 @@ for (const kind of ["memory", "file"] as const) {
           409,
           "task_finished",
         );
+
+        // Changing needs on a failed task returns 409 task_finished.
+        const toFail = await makeTask(fixture, "to fail");
+        const toFailClaim = await claimTask(fixture, toFail, { lease: 60 });
+        await routes.failTask(
+          caller,
+          {
+            id: toFail,
+            epoch: toFailClaim.epoch,
+            token: toFailClaim.token,
+            reason: "broken",
+          },
+          signal(),
+        );
+        await refuses(
+          routes.setTaskNeeds(caller, { id: toFail, needs: [] }, signal()),
+          409,
+          "task_finished",
+        );
+
+        // Promoting a thread validates self-ref and canceled needs, while accepting failed needs.
+        const post = fixture.store.post({
+          channel: "dev",
+          text: "thread to promote",
+          author: {
+            by: { actor: "alice", principal: "alice", profile: null },
+            view: {
+              kind: "agent",
+              handle: "alice",
+              name: "Alice",
+              avatar: null,
+            },
+          },
+        });
+        if (!post.ok) throw new Error("fixture post failed");
+        const postId = post.value.id;
+        await refuses(
+          routes.createTask(caller, { re: postId, needs: [postId] }, signal()),
+          400,
+          "invalid_needs",
+        );
+        await refuses(
+          routes.createTask(
+            caller,
+            { re: postId, needs: [canceled] },
+            signal(),
+          ),
+          400,
+          "invalid_needs",
+        );
+        const promoted = await routes.createTask(
+          caller,
+          { re: postId, needs: [toFail], for: "alice" },
+          signal(),
+        );
+        expect(promoted.task.task).toMatchObject({
+          state: "waiting",
+          needs: [toFail],
+          for: "alice",
+        });
       } finally {
         fixture.close();
       }

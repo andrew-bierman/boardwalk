@@ -762,6 +762,91 @@ for (const kind of ["memory", "file"] as const) {
           ok: true,
           value: { task: { state: "ready", needs: [] } },
         });
+
+        // Canceled prerequisites are refused; failed ones are accepted as waiting.
+        expect(store.cancelTask(bId, { reason: "dropped" }).ok).toBe(true);
+        expect(store.setTaskNeeds(aId, { needs: [bId] })).toEqual({
+          ok: false,
+          refusal: { code: "invalid_needs" },
+        });
+        expect(
+          store.createTask({
+            channel: "dev",
+            text: "waits on canceled",
+            author: AUTHOR,
+            owner: "p",
+            needs: [bId],
+          }),
+        ).toEqual({
+          ok: false,
+          refusal: { code: "invalid_needs" },
+        });
+
+        const failedTask = store.createTask({
+          channel: "dev",
+          text: "fails",
+          author: AUTHOR,
+          owner: "p",
+          claim: true,
+          token: "tok-fail",
+          leaseSeconds: 60,
+        });
+        if (!failedTask.ok || !failedTask.value.claim) {
+          throw new Error("fixture failedTask failed");
+        }
+        const failId = failedTask.value.message.id;
+        expect(
+          store.failTask(failId, {
+            epoch: failedTask.value.claim.epoch,
+            token: failedTask.value.claim.token,
+            reason: "boom",
+          }).ok,
+        ).toBe(true);
+        expect(store.setTaskNeeds(failId, { needs: [] })).toEqual({
+          ok: false,
+          refusal: { code: "task_finished" },
+        });
+
+        const thread = store.post({
+          channel: "dev",
+          text: "promote me",
+          author: AUTHOR,
+        });
+        if (!thread.ok) throw new Error("fixture thread failed");
+        const threadId = thread.value.id;
+        expect(
+          store.adoptTask(threadId, {
+            owner: "p",
+            actor: "a",
+            needs: [threadId],
+          }),
+        ).toEqual({
+          ok: false,
+          refusal: { code: "invalid_needs" },
+        });
+        expect(
+          store.adoptTask(threadId, {
+            owner: "p",
+            actor: "a",
+            needs: [bId],
+          }),
+        ).toEqual({
+          ok: false,
+          refusal: { code: "invalid_needs" },
+        });
+        expect(
+          store.adoptTask(threadId, {
+            owner: "p",
+            actor: "a",
+            needs: [failId],
+            for: "alice",
+          }),
+        ).toMatchObject({
+          ok: true,
+          value: {
+            task: { state: "waiting", needs: [failId], for: "alice" },
+          },
+        });
       } finally {
         close();
       }

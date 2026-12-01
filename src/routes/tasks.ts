@@ -197,6 +197,8 @@ function refusalToError(refusal: StoreRefusal): HttpError {
     }
     case "claim_lost":
       return conflictError("claim_lost", "the claim is over");
+    case "task_finished":
+      return conflictError("task_finished", "the task is finished");
     case "newer_message":
       return conflictError("newer_message", `${refusal.newer} came after it`);
     case "label_conflict":

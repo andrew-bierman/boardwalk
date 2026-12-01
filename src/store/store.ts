@@ -538,12 +538,8 @@ export class BoardStore {
     if (!guarded.ok) return refused(guarded.error);
     const tooLarge = this.guardPayload(input.text, input.labels, input.origin);
     if (tooLarge) return refused(tooLarge);
-    const needs: number[] = [];
-    for (const need of input.needs ?? []) {
-      const numeric = parseMessageRef(need);
-      if (numeric === null) return refused({ code: "invalid_needs" });
-      needs.push(numeric);
-    }
+    const needs = this.parseNeeds(input.needs, null);
+    if (needs === null) return refused({ code: "invalid_needs" });
     const claim = input.claim === true && typeof input.token === "string";
     const token = claim ? (input.token as string) : null;
     const until = claim ? this.leaseUntil(input.leaseSeconds ?? 0) : null;
@@ -555,9 +551,8 @@ export class BoardStore {
         apply: (tx) => {
           // The whole task is one write: its root, its state, its waits, and
           // its event land together or not at all.
-          for (const need of needs) {
-            if (!this.isTask(tx.rows, need))
-              return { ok: false, conflict: { code: "invalid_needs" } };
+          if (!this.validNeeds(tx.rows, needs)) {
+            return { ok: false, conflict: { code: "invalid_needs" } };
           }
           const id = tx.nextId("message");
           const epoch = claim ? 1 : 0;
@@ -663,17 +658,8 @@ export class BoardStore {
   ): StoreResult<MessageView> {
     const numeric = parseMessageRef(id);
     if (numeric === null) return refused(NOT_FOUND);
-    const needs: number[] = [];
-    const seenNeeds = new Set<number>();
-    for (const need of input.needs ?? []) {
-      const parsed = parseMessageRef(need);
-      if (parsed === null || parsed === numeric)
-        return refused({ code: "invalid_needs" });
-      if (!seenNeeds.has(parsed)) {
-        seenNeeds.add(parsed);
-        needs.push(parsed);
-      }
-    }
+    const needs = this.parseNeeds(input.needs, numeric);
+    if (needs === null) return refused({ code: "invalid_needs" });
     return this.map(
       this.run({
         claim: fenceless,
@@ -684,24 +670,26 @@ export class BoardStore {
           if (message.value.task !== undefined) {
             return { ok: false, conflict: { code: "already_a_task" } };
           }
-          for (const need of needs) {
-            if (!this.isTask(tx.rows, need))
-              return { ok: false, conflict: { code: "invalid_needs" } };
+          if (
+            !this.validNeeds(tx.rows, needs) ||
+            this.wouldCycle(tx.rows, numeric, needs)
+          ) {
+            return { ok: false, conflict: { code: "invalid_needs" } };
           }
           const needsMet = needs.every((need) => {
-            const row = tx.rows(
-              "SELECT state FROM task_state WHERE message_id = ?",
-              need,
-            )[0];
-            return row !== undefined && String(row.state) === "completed";
+            const row = this.taskRow(tx.rows, need);
+            return row !== null && String(row.state) === "completed";
           });
           const initialState: TaskStateName =
             needs.length > 0 ? "waiting" : "ready";
+          const finalState: TaskStateName =
+            needs.length > 0 && needsMet ? "ready" : initialState;
+          const forWho = input.for ?? null;
           tx.run(
             "INSERT INTO task_state (message_id, state, epoch, claim_token, claim_until, claim_holder, assignee, data) VALUES (?, ?, 0, NULL, NULL, NULL, ?, ?)",
             numeric,
-            initialState,
-            input.for ?? null,
+            finalState,
+            forWho,
             JSON.stringify(this.taskRecord(input.owner, input.actor)),
           );
           for (const need of needs) {
@@ -711,20 +699,15 @@ export class BoardStore {
               need,
             );
           }
-          this.bumpTaskLabel(tx, numeric, initialState);
+          this.bumpTaskLabel(tx, numeric, finalState);
           tx.journal("task.created", input.actor, {
             id: numeric,
             thread: numeric,
             state: initialState,
             needs,
-            for: input.for ?? null,
+            for: forWho,
           });
           if (needs.length > 0 && needsMet) {
-            tx.run(
-              "UPDATE task_state SET state = 'ready' WHERE message_id = ?",
-              numeric,
-            );
-            this.bumpTaskLabel(tx, numeric, "ready");
             tx.journal("task.ready", null, { id: numeric });
           }
           return this.readIn(tx, numeric);
@@ -1070,17 +1053,8 @@ export class BoardStore {
   ): StoreResult<MessageView> {
     const numeric = parseMessageRef(id);
     if (numeric === null) return refused(NOT_FOUND);
-    const needs: number[] = [];
-    const seenNeeds = new Set<number>();
-    for (const need of input.needs) {
-      const parsed = parseMessageRef(need);
-      if (parsed === null || parsed === numeric)
-        return refused({ code: "invalid_needs" });
-      if (!seenNeeds.has(parsed)) {
-        seenNeeds.add(parsed);
-        needs.push(parsed);
-      }
-    }
+    const needs = this.parseNeeds(input.needs, numeric);
+    if (needs === null) return refused({ code: "invalid_needs" });
     return this.map(
       this.run({
         claim: {
@@ -1089,14 +1063,22 @@ export class BoardStore {
         },
         conflict: () => NOT_FOUND,
         apply: (tx) => {
-          if (!this.isTask(tx.rows, numeric))
-            return { ok: false, conflict: NOT_FOUND };
-          for (const need of needs) {
-            if (!this.isTask(tx.rows, need))
-              return { ok: false, conflict: { code: "invalid_needs" } };
+          const row = this.taskRow(tx.rows, numeric);
+          if (!row) return { ok: false, conflict: NOT_FOUND };
+          const stateBefore = String(row.state) as TaskStateName;
+          if (
+            stateBefore === "completed" ||
+            stateBefore === "failed" ||
+            stateBefore === "canceled"
+          ) {
+            return { ok: false, conflict: { code: "task_finished" } };
           }
-          if (this.wouldCycle(tx.rows, numeric, needs))
+          if (
+            !this.validNeeds(tx.rows, needs) ||
+            this.wouldCycle(tx.rows, numeric, needs)
+          ) {
             return { ok: false, conflict: { code: "invalid_needs" } };
+          }
           const existingNeeds = tx
             .rows(
               "SELECT needs_id FROM task_needs WHERE message_id = ?",
@@ -1944,6 +1926,27 @@ export class BoardStore {
         Number(edge.needs_id),
       )[0];
       if (!row || String(row.state) !== "completed") return false;
+    }
+    return true;
+  }
+
+  private parseNeeds(
+    refs: readonly string[] | undefined,
+    self: number | null,
+  ): number[] | null {
+    const needs: number[] = [];
+    for (const ref of refs ?? []) {
+      const parsed = parseMessageRef(ref);
+      if (parsed === null || parsed === self) return null;
+      if (!needs.includes(parsed)) needs.push(parsed);
+    }
+    return needs;
+  }
+
+  private validNeeds(read: ReadSql, needs: readonly number[]): boolean {
+    for (const need of needs) {
+      const row = this.taskRow(read, need);
+      if (!row || String(row.state) === "canceled") return false;
     }
     return true;
   }
