@@ -1277,3 +1277,121 @@ describe("the storage seam swap", () => {
     });
   });
 });
+
+describe("task state reporting and edit claim invalidation", () => {
+  test("createTask with met needs readies the task and allows immediate claim", () => {
+    const store = new BoardStore(new ShimStorage(":memory:"));
+    try {
+      const dep = store.createTask({
+        channel: "dev",
+        text: "dep",
+        author: AUTHOR,
+        owner: "prj_1",
+        claim: true,
+        token: "tok-dep",
+        leaseSeconds: 60,
+      });
+      if (!dep.ok) throw new Error("dep failed");
+      store.completeTask(dep.value.message.id, { epoch: 1, token: "tok-dep" });
+
+      const ready = store.createTask({
+        channel: "dev",
+        text: "ready on create",
+        author: AUTHOR,
+        owner: "prj_1",
+        needs: [dep.value.message.id],
+        claim: false,
+      });
+      expect(ready).toMatchObject({
+        ok: true,
+        value: {
+          message: {
+            labels: { "board.task": "ready" },
+            task: { state: "ready" },
+          },
+        },
+      });
+
+      const claimed = store.createTask({
+        channel: "dev",
+        text: "claimed on create",
+        author: AUTHOR,
+        owner: "prj_1",
+        needs: [dep.value.message.id],
+        claim: true,
+        token: "tok-child",
+        leaseSeconds: 60,
+      });
+      expect(claimed).toMatchObject({
+        ok: true,
+        value: {
+          message: {
+            labels: { "board.task": "claimed" },
+            task: { state: "claimed", epoch: 1 },
+          },
+          claim: { epoch: 1, token: "tok-child" },
+        },
+      });
+    } finally {
+      store.close();
+    }
+  });
+
+  test("non-owner root edit clears active claim and blocks the task while owner edit leaves it intact", () => {
+    const store = new BoardStore(new ShimStorage(":memory:"));
+    try {
+      const made = store.createTask({
+        channel: "dev",
+        text: "root task",
+        author: AUTHOR,
+        owner: "prj_1",
+        claim: true,
+        token: "tok-1",
+        leaseSeconds: 60,
+      });
+      if (!made.ok) throw new Error("create failed");
+      const id = made.value.message.id;
+
+      // Owner edit (principal matches owner) does not block.
+      const ownerEdited = store.edit(id, {
+        text: "owner updated",
+        actor: "ada",
+        principal: "prj_1",
+      });
+      expect(ownerEdited).toMatchObject({
+        ok: true,
+        value: {
+          text: "owner updated",
+          task: { state: "claimed", epoch: 1 },
+        },
+      });
+
+      // Non-owner edit clears claim, bumps epoch, and blocks with kind "edited".
+      const otherEdited = store.edit(id, {
+        text: "external updated",
+        actor: "prj_1+ext",
+      });
+      expect(otherEdited).toMatchObject({
+        ok: true,
+        value: {
+          text: "external updated",
+          labels: { "board.task": "blocked" },
+          task: {
+            state: "blocked",
+            epoch: 2,
+            claim: null,
+            blocked: { kind: "edited" },
+          },
+        },
+      });
+      expect(
+        store.completeTask(id, { epoch: 1, token: "tok-1" }),
+      ).toMatchObject({
+        ok: false,
+        refusal: { code: "claim_lost" },
+      });
+    } finally {
+      store.close();
+    }
+  });
+});

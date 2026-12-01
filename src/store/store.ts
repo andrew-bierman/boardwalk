@@ -349,7 +349,12 @@ export class BoardStore {
 
   edit(
     id: string,
-    input: { text: string; revision?: number; actor: string },
+    input: {
+      text: string;
+      revision?: number;
+      actor: string;
+      principal?: string;
+    },
   ): StoreResult<MessageView> {
     const numeric = parseMessageRef(id);
     if (numeric === null) return refused(NOT_FOUND);
@@ -379,17 +384,16 @@ export class BoardStore {
             text: input.text,
           });
           const taskRow = this.taskRow(tx.rows, numeric);
-          if (taskRow !== null) {
-            const taskState = String(taskRow.state);
+          if (taskRow) {
+            const state = String(taskRow.state);
+            const finished =
+              state === "completed" ||
+              state === "failed" ||
+              state === "canceled";
             const record = this.taskRecordOf(taskRow);
-            if (
-              record.owner !== input.actor &&
-              (taskState === "ready" ||
-                taskState === "waiting" ||
-                taskState === "claimed")
-            ) {
-              const reason =
-                "root edited by someone other than the task's owner";
+            const editor = input.principal ?? input.actor;
+            if (!finished && editor !== record.owner) {
+              const reason = "root message edited";
               tx.run(
                 "UPDATE task_state SET state = 'blocked', epoch = epoch + 1, claim_token = NULL, claim_until = NULL, claim_holder = NULL, data = ? WHERE message_id = ?",
                 JSON.stringify({
@@ -403,6 +407,7 @@ export class BoardStore {
                 id: numeric,
                 kind: "edited",
                 reason,
+                state: "blocked",
               });
             }
           }
@@ -598,10 +603,16 @@ export class BoardStore {
             )[0];
             return row !== undefined && String(row.state) === "completed";
           });
-          // A task with needs waits, even when they are met already — the
-          // task.ready row right after says it became ready.
-          const state: TaskStateName =
+          // A task with needs starts waiting, then transitions to ready if its
+          // needs are already met.
+          const initialState: TaskStateName =
             needs.length > 0 ? "waiting" : claim ? "claimed" : "ready";
+          const state: TaskStateName =
+            needs.length > 0 && needsMet
+              ? claim
+                ? "claimed"
+                : "ready"
+              : initialState;
           this.insertMessage(
             tx,
             id,
@@ -651,19 +662,13 @@ export class BoardStore {
             id,
             channel: input.channel,
             thread: id,
-            state,
+            state: initialState,
             needs,
             for: input.for ?? null,
             ...(claim ? { epoch, until } : {}),
           });
-          if (needs.length > 0 && needsMet) {
-            tx.run(
-              "UPDATE task_state SET state = 'ready' WHERE message_id = ?",
-              id,
-            );
-            this.bumpTaskLabel(tx, id, "ready");
-            tx.journal("task.ready", null, { id });
-          }
+          if (needs.length > 0 && needsMet)
+            tx.journal("task.ready", null, { id, state: "ready" });
           const message = this.readIn(tx, id);
           if (!message.ok) return message;
           return {
@@ -844,7 +849,7 @@ export class BoardStore {
               for: item.for ?? null,
             });
             if (needs.length > 0 && needsMet) {
-              tx.journal("task.ready", null, { id });
+              tx.journal("task.ready", null, { id, state: "ready" });
             }
           }
 
@@ -934,7 +939,7 @@ export class BoardStore {
             for: forWho,
           });
           if (needs.length > 0 && needsMet) {
-            tx.journal("task.ready", null, { id: numeric });
+            tx.journal("task.ready", null, { id: numeric, state: "ready" });
           }
           return this.readIn(tx, numeric);
         },
@@ -984,6 +989,7 @@ export class BoardStore {
             id: numeric,
             epoch,
             until,
+            state: "claimed",
           });
           const message = this.readIn(tx, numeric);
           if (!message.ok) return message;
@@ -1026,6 +1032,7 @@ export class BoardStore {
             id: numeric,
             epoch: input.epoch,
             until,
+            state: "claimed",
           });
           const message = this.readIn(tx, numeric);
           if (!message.ok) return message;
@@ -1058,7 +1065,10 @@ export class BoardStore {
             numeric,
           );
           this.bumpTaskLabel(tx, numeric, state);
-          tx.journal("task.released", this.holderOf(row), { id: numeric });
+          tx.journal("task.released", this.holderOf(row), {
+            id: numeric,
+            state,
+          });
           return this.readIn(tx, numeric);
         },
       }),
@@ -1091,6 +1101,7 @@ export class BoardStore {
           tx.journal("task.completed", this.holderOf(row), {
             id: numeric,
             result: input.result ?? null,
+            state: "completed",
           });
           this.readyWaiters(tx, numeric);
           return this.readIn(tx, numeric);
@@ -1125,6 +1136,7 @@ export class BoardStore {
           tx.journal("task.failed", this.holderOf(row), {
             id: numeric,
             reason: input.reason,
+            state: "failed",
           });
           return this.readIn(tx, numeric);
         },
@@ -1161,6 +1173,7 @@ export class BoardStore {
             id: numeric,
             kind: input.kind ?? null,
             reason: input.reason,
+            state: "blocked",
           });
           return this.readIn(tx, numeric);
         },
@@ -1199,15 +1212,12 @@ export class BoardStore {
             numeric,
           );
           this.bumpTaskLabel(tx, numeric, state);
-          if (hasNeeds && state === "ready") {
-            tx.journal("task.unblocked", null, {
-              id: numeric,
-              state: "waiting",
-            });
-            tx.journal("task.ready", null, { id: numeric });
-          } else {
-            tx.journal("task.unblocked", null, { id: numeric, state });
-          }
+          tx.journal("task.unblocked", null, {
+            id: numeric,
+            state: hasNeeds && state === "ready" ? "waiting" : state,
+          });
+          if (hasNeeds && state === "ready")
+            tx.journal("task.ready", null, { id: numeric, state: "ready" });
           return this.readIn(tx, numeric);
         },
       }),
@@ -1307,15 +1317,14 @@ export class BoardStore {
           }
           const existingNeeds = tx
             .rows(
-              "SELECT needs_id FROM task_needs WHERE message_id = ?",
+              "SELECT needs_id FROM task_needs WHERE message_id = ? ORDER BY needs_id",
               numeric,
             )
-            .map((row) => Number(row.needs_id))
-            .sort((a, b) => a - b);
-          const nextSorted = [...needs].sort((a, b) => a - b);
+            .map((r) => Number(r.needs_id));
+          const sortedNew = [...needs].sort((a, b) => a - b);
           if (
-            existingNeeds.length === nextSorted.length &&
-            existingNeeds.every((val, idx) => val === nextSorted[idx])
+            existingNeeds.length === sortedNew.length &&
+            existingNeeds.every((v, i) => v === sortedNew[i])
           ) {
             return this.readIn(tx, numeric);
           }
@@ -1328,8 +1337,8 @@ export class BoardStore {
             );
           }
           const current = this.taskStateName(tx.rows, numeric);
+          const met = this.needsMet(tx.rows, numeric);
           if (current === "waiting" || current === "ready") {
-            const met = this.needsMet(tx.rows, numeric);
             const state: TaskStateName = met ? "ready" : "waiting";
             if (state !== current) {
               tx.run(
@@ -1339,15 +1348,19 @@ export class BoardStore {
               );
               this.bumpTaskLabel(tx, numeric, state);
             }
-            const changedState: TaskStateName =
-              needs.length > 0 ? "waiting" : "ready";
-            tx.journal("task.needs_changed", null, {
-              id: numeric,
-              needs,
-              state: changedState,
-            });
-            if (needs.length > 0 && state === "ready") {
-              tx.journal("task.ready", null, { id: numeric });
+            if (needs.length > 0 && met) {
+              tx.journal("task.needs_changed", null, {
+                id: numeric,
+                needs,
+                state: "waiting",
+              });
+              tx.journal("task.ready", null, { id: numeric, state: "ready" });
+            } else {
+              tx.journal("task.needs_changed", null, {
+                id: numeric,
+                needs,
+                state,
+              });
             }
           } else {
             tx.journal("task.needs_changed", null, {
@@ -1391,6 +1404,7 @@ export class BoardStore {
           tx.journal("task.canceled", null, {
             id: numeric,
             reason: input.reason,
+            state: "canceled",
           });
           return this.readIn(tx, numeric);
         },
@@ -2239,7 +2253,7 @@ export class BoardStore {
       if (!this.needsMet(tx.rows, id)) continue;
       tx.run("UPDATE task_state SET state = 'ready' WHERE message_id = ?", id);
       this.bumpTaskLabel(tx, id, "ready");
-      tx.journal("task.ready", null, { id });
+      tx.journal("task.ready", null, { id, state: "ready" });
     }
   }
 

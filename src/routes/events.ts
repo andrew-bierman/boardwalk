@@ -35,7 +35,12 @@ import {
 import { decodeEventCursor } from "../model/cursors.ts";
 import { createLabels } from "../model/labels.ts";
 import { messageRef } from "../model/messages.ts";
-import type { BoardLabels, JournalEntry, JsonValue } from "../model/types.ts";
+import type {
+  BoardLabels,
+  JournalEntry,
+  JsonValue,
+  TaskStateName,
+} from "../model/types.ts";
 import type { BoardStore } from "../store/store.ts";
 import type { WaiterRefusal, Waiters } from "../events/waiters.ts";
 
@@ -178,6 +183,14 @@ function matchesFilters(
   if (input.label !== undefined) {
     if (message === null) return false;
     for (const [name, values] of input.label) {
+      if (
+        name === "board.task" &&
+        values !== null &&
+        values.includes("ready") &&
+        (row.type === "task.ready" || row.type === "task.claimed")
+      ) {
+        continue;
+      }
       const carried = message.labels[name];
       const matchesReadyClaim =
         name === "board.task" &&
@@ -201,20 +214,24 @@ function matchesFilters(
 function taskStateForEvent(
   type: string,
   payload: Record<string, JsonValue>,
-): string | null {
+): TaskStateName | null {
   switch (type) {
     case "task.created":
     case "task.unblocked":
     case "task.reopened":
     case "task.needs_changed":
-      return typeof payload.state === "string" ? payload.state : null;
+      return typeof payload.state === "string"
+        ? (payload.state as TaskStateName)
+        : null;
     case "task.ready":
       return "ready";
     case "task.claimed":
     case "task.renewed":
       return "claimed";
     case "task.released":
-      return typeof payload.state === "string" ? payload.state : "ready";
+      return typeof payload.state === "string"
+        ? (payload.state as TaskStateName)
+        : "ready";
     case "task.completed":
       return "completed";
     case "task.failed":
@@ -228,15 +245,43 @@ function taskStateForEvent(
   }
 }
 
+/** Projects the message snapshot at the time of a task lifecycle event. */
+function messageForEvent(
+  row: JournalEntry,
+  message: MessageView | null,
+): MessageView | null {
+  if (message === null || message.task === undefined) return message;
+  if (!row.type.startsWith("task.")) return message;
+  const payload = toViewPayload(row.payload);
+  const eventState = taskStateForEvent(row.type, payload);
+  if (eventState === null) return message;
+  const needs =
+    row.type === "task.needs_changed" && Array.isArray(payload.needs)
+      ? payload.needs.filter((one): one is string => typeof one === "string")
+      : message.task.needs;
+  return {
+    ...message,
+    labels: { ...message.labels, "board.task": eventState },
+    task: {
+      ...message.task,
+      state: eventState,
+      needs,
+      ...(eventState !== "claimed" ? { claim: null } : {}),
+      ...(eventState !== "blocked" ? { blocked: null } : {}),
+    },
+  };
+}
+
 /**
  * One journal row → one Board event view: the seq is the cursor, the row's
  * type and time carry over, and the payload reads as clients see it — ids as
  * refs, a claim's token left out, the board's own label namespace folded away.
  */
-function toEventView(row: JournalEntry, store: BoardStore): BoardEventView {
+function toEventView(
+  row: JournalEntry,
+  message: MessageView | null,
+): BoardEventView {
   const payload = toViewPayload(row.payload);
-  const id = messageIdOf(row.payload);
-  const read = id === null ? null : store.getMessage(id);
   const event: {
     cursor: string;
     type: string;
@@ -249,32 +294,7 @@ function toEventView(row: JournalEntry, store: BoardStore): BoardEventView {
     createdAt: row.createdAt,
     payload,
   };
-  if (read !== null && read.ok) {
-    let message = read.value;
-    if (row.type.startsWith("task.") && message.task !== undefined) {
-      const eventState = taskStateForEvent(row.type, payload);
-      if (eventState !== null) {
-        const needs =
-          row.type === "task.needs_changed" && Array.isArray(payload.needs)
-            ? payload.needs.filter(
-                (one): one is string => typeof one === "string",
-              )
-            : message.task.needs;
-        message = {
-          ...message,
-          labels: { ...message.labels, "board.task": eventState },
-          task: {
-            ...message.task,
-            state: eventState as NonNullable<MessageView["task"]>["state"],
-            needs,
-            ...(eventState !== "claimed" ? { claim: null } : {}),
-            ...(eventState !== "blocked" ? { blocked: null } : {}),
-          },
-        };
-      }
-    }
-    event.message = message;
-  }
+  if (message !== null) event.message = message;
   // The journal row is the stored truth; its view shape is the protocol's.
   // The mapping is typed here once and pinned by the route's tests.
   return event as unknown as BoardEventView;
@@ -345,9 +365,12 @@ export function createEventsRoutes(
       cursor = row.seq;
       const id = messageIdOf(row.payload);
       const read = id === null ? null : store.getMessage(id);
-      const message = read !== null && read.ok ? read.value : null;
+      const message = messageForEvent(
+        row,
+        read !== null && read.ok ? read.value : null,
+      );
       if (matchesFilters(row, message, input)) {
-        matched.push(toEventView(row, store));
+        matched.push(toEventView(row, message));
       }
     }
     return { events: matched, cursor, full: rows.length >= pageSize };

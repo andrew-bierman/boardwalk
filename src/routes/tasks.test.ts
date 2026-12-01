@@ -1445,4 +1445,39 @@ describe("the tasks routes across a restart", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("createTask with met needs and claim succeeds in one turn", async () => {
+    const fixture = makeFixture("memory");
+    try {
+      const caller = adaCaller();
+      const routes = createTasksRoutes(fixture.store, {});
+      const dep = await makeTask(fixture, "dep");
+      const depClaim = await routes.claimTask(
+        caller,
+        { id: dep, lease: 60 },
+        signal(),
+      );
+      await routes.completeTask(
+        caller,
+        { id: dep, epoch: depClaim.claim.epoch, token: depClaim.claim.token },
+        signal(),
+      );
+
+      const made = await routes.createTask(
+        caller,
+        {
+          channel: "dev",
+          text: "child",
+          needs: [dep],
+          claim: true,
+          lease: 60,
+        },
+        signal(),
+      );
+      expect(made.task.task?.state).toBe("claimed");
+      expect(made.claim).toBeDefined();
+    } finally {
+      fixture.close();
+    }
+  });
 });

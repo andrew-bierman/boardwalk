@@ -367,4 +367,86 @@ describe("the events long-poll", () => {
       fx.store.close();
     }
   });
+
+  test("historical task transitions keep event-time state and board.task=ready surfaces ready and claimed without token", async () => {
+    const fx = makeFixture();
+    try {
+      const dep = fx.store.createTask({
+        channel: "dev",
+        text: "dep",
+        author: AUTHOR,
+        owner: "prj_1",
+        claim: true,
+        token: "tok-dep",
+        leaseSeconds: 60,
+      });
+      if (!dep.ok) throw new Error("dep failed");
+      const open = fx.store.createTask({
+        channel: "dev",
+        text: "open",
+        author: AUTHOR,
+        owner: "prj_1",
+      });
+      if (!open.ok) throw new Error("open failed");
+      fx.store.completeTask(dep.value.message.id, {
+        epoch: 1,
+        token: "tok-dep",
+      });
+
+      const target = fx.store.createTask({
+        channel: "dev",
+        text: "target",
+        author: AUTHOR,
+        owner: "prj_1",
+      });
+      if (!target.ok) throw new Error("target failed");
+      const id = target.value.message.id;
+      const start = String(fx.store.journalHead());
+
+      fx.store.setTaskNeeds(id, { needs: [open.value.message.id] });
+      fx.store.setTaskNeeds(id, { needs: [dep.value.message.id] });
+      fx.store.blockTask(id, { reason: "hold", kind: "manual" });
+      fx.store.unblockTask(id);
+      fx.store.claimTask(id, {
+        token: "secret-claim-token",
+        actor: "ada",
+        leaseSeconds: 60,
+      });
+
+      const all = await fx.events(
+        CALLER,
+        { after: start },
+        new AbortController().signal,
+      );
+      const transitions = all.events
+        .filter((e) => e.message?.id === id)
+        .map((e) => [e.type, e.message?.task?.state]);
+      expect(transitions).toEqual([
+        ["task.needs_changed", "waiting"],
+        ["task.needs_changed", "waiting"],
+        ["task.ready", "ready"],
+        ["task.blocked", "blocked"],
+        ["task.unblocked", "waiting"],
+        ["task.ready", "ready"],
+        ["task.claimed", "claimed"],
+      ]);
+
+      const readyFeed = await fx.events(
+        CALLER,
+        { after: start, label: [["board.task", ["ready"]]] },
+        new AbortController().signal,
+      );
+      const readyTypes = readyFeed.events
+        .filter((e) => e.message?.id === id)
+        .map((e) => e.type);
+      expect(readyTypes).toEqual(["task.ready", "task.ready", "task.claimed"]);
+      const claimedEvent = readyFeed.events.find(
+        (e) => e.type === "task.claimed" && e.message?.id === id,
+      );
+      expect(claimedEvent?.message?.task?.state).toBe("claimed");
+      expect("token" in (claimedEvent?.payload ?? {})).toBe(false);
+    } finally {
+      fx.store.close();
+    }
+  });
 });

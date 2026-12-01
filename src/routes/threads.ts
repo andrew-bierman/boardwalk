@@ -793,6 +793,7 @@ export function createThreadsRoutes(
         text: input.text,
         ...(input.revision !== undefined ? { revision: input.revision } : {}),
         actor: identity.actorId,
+        principal: identity.principalId,
       });
       if (!written.ok) throw refusalToError(written.refusal);
       return { ok: true };
