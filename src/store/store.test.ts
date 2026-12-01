@@ -852,6 +852,113 @@ for (const kind of ["memory", "file"] as const) {
       }
     });
 
+    test("createTasks is atomic and enforces batch idempotency", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const single = store.createTask({
+          channel: "dev",
+          text: "single",
+          author: AUTHOR,
+          owner: "p",
+          clientId: "single-client-id",
+        });
+        expect(single.ok).toBe(true);
+
+        // Colliding with a single message clientId refuses with duplicate_id.
+        expect(
+          store.createTasks({
+            channel: "dev",
+            author: AUTHOR,
+            owner: "p",
+            clientId: "single-client-id",
+            tasks: [{ text: "one" }],
+          }),
+        ).toEqual({
+          ok: false,
+          refusal: { code: "duplicate_id" },
+        });
+
+        // Invalid external need in the second entry rolls back the entire batch.
+        const beforeCount = store.tasksByState().length;
+        expect(
+          store.createTasks({
+            channel: "dev",
+            author: AUTHOR,
+            owner: "p",
+            clientId: "atomic-fail",
+            tasks: [
+              { text: "valid first" },
+              { text: "invalid second", needs: [{ kind: "id", ref: "9999" }] },
+            ],
+          }),
+        ).toEqual({
+          ok: false,
+          refusal: { code: "invalid_needs" },
+        });
+        expect(store.tasksByState().length).toBe(beforeCount);
+        expect(store.findBatch("atomic-fail")).toEqual({
+          ok: false,
+          code: "not_found",
+        });
+
+        // Valid batch with request hash is stored, idempotent on match, and refused on mismatch.
+        const made = store.createTasks({
+          channel: "dev",
+          author: AUTHOR,
+          owner: "p",
+          clientId: "batch-req-1",
+          request: "hash-a",
+          tasks: [
+            { text: "first", needs: [{ kind: "key", index: 1 }] },
+            { text: "second" },
+          ],
+        });
+        if (!made.ok) throw new Error("expected batch creation to succeed");
+        expect(made.value.reused).toBe(false);
+        expect(made.value.tasks.length).toBe(2);
+        expect(made.value.tasks[0]?.task?.state).toBe("waiting");
+        expect(made.value.tasks[1]?.task?.state).toBe("ready");
+
+        const retry = store.createTasks({
+          channel: "dev",
+          author: AUTHOR,
+          owner: "p",
+          clientId: "batch-req-1",
+          request: "hash-a",
+          tasks: [
+            { text: "first", needs: [{ kind: "key", index: 1 }] },
+            { text: "second" },
+          ],
+        });
+        expect(retry).toMatchObject({
+          ok: true,
+          value: {
+            reused: true,
+            tasks: [
+              { id: made.value.tasks[0]!.id },
+              { id: made.value.tasks[1]!.id },
+            ],
+          },
+        });
+
+        expect(
+          store.createTasks({
+            channel: "dev",
+            author: AUTHOR,
+            owner: "p",
+            clientId: "batch-req-1",
+            request: "hash-b",
+            tasks: [{ text: "different" }],
+          }),
+        ).toEqual({
+          ok: false,
+          refusal: { code: "duplicate_id" },
+        });
+      } finally {
+        close();
+      }
+    });
+
     test("channels create once, count their messages, and page", () => {
       const { store, close } = makeFixture(kind);
       try {

@@ -1004,6 +1004,42 @@ for (const kind of ["memory", "file"] as const) {
           "batch_not_found",
         );
 
+        // Request hash mismatch on createdTasks or createTasks returns 409 duplicate_id.
+        const hashed = await routes.createTasks(
+          caller,
+          {
+            channel: "dev",
+            id: "batch-hashed",
+            request: "req-1",
+            tasks: [{ text: "hashed one" }],
+          },
+          signal(),
+        );
+        expect(hashed.tasks.length).toBe(1);
+        await refuses(
+          routes.createdTasks(
+            caller,
+            { id: "batch-hashed", request: "req-2" },
+            signal(),
+          ),
+          409,
+          "duplicate_id",
+        );
+        await refuses(
+          routes.createTasks(
+            caller,
+            {
+              channel: "dev",
+              id: "batch-hashed",
+              request: "req-2",
+              tasks: [{ text: "hashed two" }],
+            },
+            signal(),
+          ),
+          409,
+          "duplicate_id",
+        );
+
         const before = store.tasksByState().length;
         await refuses(
           routes.createTasks(
@@ -1278,6 +1314,33 @@ for (const kind of ["memory", "file"] as const) {
           400,
           "invalid_request",
         );
+
+        // Latest returns the trailing `limit` tasks ordered oldest-to-newest activity (latest last).
+        const t1 = await makeTask(fixture, "latest-1");
+        const t2 = await makeTask(fixture, "latest-2");
+        const t3 = await makeTask(fixture, "latest-3");
+        fixture.store.reply({
+          channel: "dev",
+          thread: t1,
+          after: null,
+          text: "reply bumps t1",
+          author: {
+            by: { actor: "alice", principal: "alice", profile: null },
+            view: {
+              kind: "agent",
+              handle: "alice",
+              name: "Alice",
+              avatar: null,
+            },
+          },
+        });
+        const top2 = await routes.tasks(
+          caller,
+          { channel: "dev", state: "all", latest: true, limit: 2 },
+          signal(),
+        );
+        expect(top2.tasks.map((one) => one.message.id)).toEqual([t3, t1]);
+        expect(top2.tasks.map((one) => one.message.id)).not.toContain(t2);
       } finally {
         fixture.close();
       }

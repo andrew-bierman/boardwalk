@@ -95,6 +95,32 @@ export interface CreateTaskInput extends PostInput {
   leaseSeconds?: number;
 }
 
+export interface CreateTasksItemInput {
+  text: string;
+  labels?: BoardLabels;
+  noSync?: boolean;
+  needs?: readonly (
+    { kind: "id"; ref: string } | { kind: "key"; index: number }
+  )[];
+  for?: string | null;
+}
+
+export interface CreateTasksInput {
+  channel: string;
+  author: AuthorBlob;
+  owner: string;
+  clientId?: string | null;
+  request?: string | null;
+  tasks: readonly CreateTasksItemInput[];
+}
+
+export interface BatchRecord {
+  principal: string;
+  actor: string;
+  request: string | null;
+  tasks: MessageView[];
+}
+
 export interface ClaimTaskInput {
   token: string;
   actor: string;
@@ -549,6 +575,15 @@ export class BoardStore {
         claim: fenceless,
         conflict: () => NOT_FOUND,
         apply: (tx) => {
+          if (input.clientId !== undefined && input.clientId !== null) {
+            const batch = tx.rows(
+              "SELECT id FROM task_batches WHERE id = ?",
+              input.clientId,
+            )[0];
+            if (batch !== undefined) {
+              return { ok: false, conflict: { code: "duplicate_id" } };
+            }
+          }
           // The whole task is one write: its root, its state, its waits, and
           // its event land together or not at all.
           if (!this.validNeeds(tx.rows, needs)) {
@@ -641,6 +676,197 @@ export class BoardStore {
                   : null,
             },
           };
+        },
+      }),
+    );
+  }
+
+  /** Creates a batch of tasks atomically in one transaction. */
+  createTasks(
+    input: CreateTasksInput,
+  ): StoreResult<{ reused: boolean; tasks: MessageView[] }> {
+    const parsedNeeds: (
+      { kind: "id"; ref: number } | { kind: "key"; index: number }
+    )[][] = [];
+    const externalNeeds: number[] = [];
+    for (const item of input.tasks) {
+      const guarded = labelApi.guardCallerLabels(item.labels ?? {});
+      if (!guarded.ok) return refused(guarded.error);
+      const tooLarge = this.guardPayload(item.text, item.labels);
+      if (tooLarge) return refused(tooLarge);
+      const itemNeeds: (
+        { kind: "id"; ref: number } | { kind: "key"; index: number }
+      )[] = [];
+      for (const need of item.needs ?? []) {
+        if (need.kind === "id") {
+          const numeric = parseMessageRef(need.ref);
+          if (numeric === null) return refused({ code: "invalid_needs" });
+          itemNeeds.push({ kind: "id", ref: numeric });
+          if (!externalNeeds.includes(numeric)) externalNeeds.push(numeric);
+        } else {
+          if (need.index < 0 || need.index >= input.tasks.length) {
+            return refused({ code: "invalid_needs" });
+          }
+          itemNeeds.push({ kind: "key", index: need.index });
+        }
+      }
+      parsedNeeds.push(itemNeeds);
+    }
+
+    return this.map(
+      this.run({
+        claim: fenceless,
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          const clientId = input.clientId ?? null;
+          if (clientId !== null) {
+            const existingBatch = tx.rows(
+              "SELECT principal, request, task_ids FROM task_batches WHERE id = ?",
+              clientId,
+            )[0];
+            if (existingBatch !== undefined) {
+              if (String(existingBatch.principal) !== input.owner) {
+                return { ok: false, conflict: { code: "duplicate_id" } };
+              }
+              if (
+                input.request !== undefined &&
+                input.request !== null &&
+                existingBatch.request !== null &&
+                String(existingBatch.request) !== input.request
+              ) {
+                return { ok: false, conflict: { code: "duplicate_id" } };
+              }
+              const taskIds = JSON.parse(
+                String(existingBatch.task_ids),
+              ) as number[];
+              const tasks: MessageView[] = [];
+              for (const id of taskIds) {
+                const msg = this.readIn(tx, id);
+                if (!msg.ok) return msg;
+                tasks.push(msg.value);
+              }
+              return { ok: true, value: { reused: true as boolean, tasks } };
+            }
+            const existingClient = tx.rows(
+              "SELECT id FROM messages WHERE client = ? LIMIT 1",
+              clientId,
+            )[0];
+            if (existingClient !== undefined) {
+              return { ok: false, conflict: { code: "duplicate_id" } };
+            }
+          }
+
+          if (!this.validNeeds(tx.rows, externalNeeds)) {
+            return { ok: false, conflict: { code: "invalid_needs" } };
+          }
+
+          const ids = input.tasks.map(() => tx.nextId("message"));
+          const lastId = ids[ids.length - 1];
+          if (lastId !== undefined) {
+            tx.run(
+              "INSERT INTO channels (path) VALUES (?) ON CONFLICT(path) DO NOTHING",
+              input.channel,
+            );
+            tx.run(
+              "UPDATE channels SET messages = messages + ?, threads = threads + ?, last_index = ? WHERE path = ?",
+              ids.length,
+              ids.length,
+              lastId,
+              input.channel,
+            );
+          }
+
+          for (let at = 0; at < input.tasks.length; at++) {
+            const item = input.tasks[at]!;
+            const id = ids[at]!;
+            const needs: number[] = [];
+            for (const entry of parsedNeeds[at] ?? []) {
+              const resolved =
+                entry.kind === "id" ? entry.ref : ids[entry.index]!;
+              if (resolved === id) {
+                return { ok: false, conflict: { code: "invalid_needs" } };
+              }
+              if (!needs.includes(resolved)) needs.push(resolved);
+            }
+            const needsMet = needs.every((need) => {
+              const row = this.taskRow(tx.rows, need);
+              return row !== null && String(row.state) === "completed";
+            });
+            const initialState: TaskStateName =
+              needs.length > 0 ? "waiting" : "ready";
+            const finalState: TaskStateName =
+              needs.length > 0 && needsMet ? "ready" : initialState;
+
+            this.insertMessage(
+              tx,
+              id,
+              id,
+              null,
+              null,
+              {
+                channel: input.channel,
+                text: item.text,
+                author: input.author,
+                clientId: null,
+                noSync: item.noSync ?? false,
+                labels: this.mergeTaskLabel(
+                  labelApi.toStoredLabels(item.labels ?? {}),
+                  {},
+                  [],
+                  finalState,
+                ),
+              },
+              1,
+              1,
+            );
+            tx.run(
+              "INSERT INTO task_state (message_id, state, epoch, claim_token, claim_until, claim_holder, assignee, data) VALUES (?, ?, 0, NULL, NULL, NULL, ?, ?)",
+              id,
+              finalState,
+              item.for ?? null,
+              JSON.stringify(
+                this.taskRecord(input.owner, input.author.by.actor),
+              ),
+            );
+            for (const need of needs) {
+              tx.run(
+                "INSERT INTO task_needs (message_id, needs_id) VALUES (?, ?)",
+                id,
+                need,
+              );
+            }
+            tx.journal("task.created", input.author.by.actor, {
+              id,
+              channel: input.channel,
+              thread: id,
+              state: initialState,
+              needs,
+              for: item.for ?? null,
+            });
+            if (needs.length > 0 && needsMet) {
+              tx.journal("task.ready", null, { id });
+            }
+          }
+
+          if (clientId !== null) {
+            tx.run(
+              "INSERT INTO task_batches (id, actor, principal, request, task_ids, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+              clientId,
+              input.author.by.actor,
+              input.owner,
+              input.request ?? null,
+              JSON.stringify(ids),
+              this.now(),
+            );
+          }
+
+          const tasks: MessageView[] = [];
+          for (const id of ids) {
+            const msg = this.readIn(tx, id);
+            if (!msg.ok) return msg;
+            tasks.push(msg.value);
+          }
+          return { ok: true, value: { reused: false, tasks } };
         },
       }),
     );
@@ -1272,6 +1498,33 @@ export class BoardStore {
       .toArray()[0];
     if (!row) return { ok: false, code: "not_found" };
     return this.readMessage(this.reader(), Number(row.id));
+  }
+
+  findBatch(id: string): ReadResult<BatchRecord> {
+    const row = this.storage.sql
+      .exec(
+        "SELECT principal, actor, request, task_ids FROM task_batches WHERE id = ?",
+        id,
+      )
+      .toArray()[0];
+    if (!row) return { ok: false, code: "not_found" };
+    const taskIds = JSON.parse(String(row.task_ids)) as number[];
+    const read = this.reader();
+    const tasks: MessageView[] = [];
+    for (const taskId of taskIds) {
+      const msg = this.readMessage(read, taskId);
+      if (!msg.ok) return { ok: false, code: "not_found" };
+      tasks.push(msg.value);
+    }
+    return {
+      ok: true,
+      value: {
+        principal: String(row.principal),
+        actor: String(row.actor),
+        request: row.request === null ? null : String(row.request),
+        tasks,
+      },
+    };
   }
 
   getReplies(

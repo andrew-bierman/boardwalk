@@ -89,7 +89,8 @@ export type Conflict =
   | { code: "revision_conflict"; revision: number }
   | { code: "task_claimed"; holder: string | null; until: string | null }
   | { code: "claim_lost" }
-  | { code: "task_finished" };
+  | { code: "task_finished" }
+  | { code: "duplicate_id" };
 
 /** Every way a store operation can come back refused, each one typed. */
 export type StoreRefusal =

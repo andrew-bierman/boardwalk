@@ -185,6 +185,11 @@ function refusalToError(refusal: StoreRefusal): HttpError {
       return conflict("claim_lost", "the claim is over");
     case "task_finished":
       return conflict("task_finished", "the task is finished");
+    case "duplicate_id":
+      return conflict(
+        "duplicate_id",
+        "that id was already used for a different write",
+      );
     case "already_a_task":
       return conflict("already_a_task", "that thread is a task already");
   }

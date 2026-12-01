@@ -199,6 +199,11 @@ function refusalToError(refusal: StoreRefusal): HttpError {
       return conflictError("claim_lost", "the claim is over");
     case "task_finished":
       return conflictError("task_finished", "the task is finished");
+    case "duplicate_id":
+      return conflictError(
+        "duplicate_id",
+        "that id was already used for a different write",
+      );
     case "newer_message":
       return conflictError("newer_message", `${refusal.newer} came after it`);
     case "label_conflict":
@@ -545,45 +550,6 @@ export function createTasksRoutes(
   };
 
   /**
-   * The caller's own batch under a client id: the maximal run of that
-   * caller's consecutive task roots the id starts at, oldest first. Null
-   * when the id names no batch of theirs.
-   */
-  const batchOf = (
-    identity: RouteIdentity,
-    batchId: string,
-  ): MessageView[] | null => {
-    const found = store.findByClient(batchId);
-    if (!found.ok) return null;
-    const head = viewOf(found.value);
-    if (
-      !wroteAs(identity, head.by) ||
-      head.re !== null ||
-      head.task === undefined
-    ) {
-      return null;
-    }
-    const start = parseMessageRef(head.id);
-    if (start === null) return null;
-    const roots: MessageView[] = [head];
-    for (let id = start + 1; ; id++) {
-      const read = store.getMessage(messageRef(id));
-      if (!read.ok) break;
-      const message = viewOf(read.value);
-      if (
-        message.re !== null ||
-        message.task === undefined ||
-        message.channel !== head.channel ||
-        !wroteAs(identity, message.by)
-      ) {
-        break;
-      }
-      roots.push(message);
-    }
-    return roots;
-  };
-
-  /**
    * One thread's summary as the task list carries it: the store's own thread
    * read, so the reply count and latest reply are the thread's truth.
    */
@@ -691,7 +657,8 @@ export function createTasksRoutes(
       }
 
       // With latest, the last active task comes last: activity is the thread's
-      // newest word, wherever in the order of making it falls.
+      // newest word, breaking ties by latest message id ascending, taking the
+      // trailing `limit` entries.
       if (query.latest === true) {
         const ranked = candidates.map((root) => {
           const summary = summaryOf(root);
@@ -699,11 +666,18 @@ export function createTasksRoutes(
             summary.last !== null
               ? (summary.last.editedAt ?? summary.last.createdAt)
               : (root.editedAt ?? root.createdAt);
-          return { summary, activity, id: parseMessageRef(root.id) ?? 0 };
+          const latestId = parseMessageRef((summary.last ?? root).id) ?? 0;
+          return {
+            summary,
+            activity,
+            latestId,
+            id: parseMessageRef(root.id) ?? 0,
+          };
         });
         ranked.sort(
           (a, b) =>
             (a.activity < b.activity ? -1 : a.activity > b.activity ? 1 : 0) ||
+            a.latestId - b.latestId ||
             a.id - b.id,
         );
         const page = (limit <= 0 ? [] : ranked.slice(-limit)).map(
@@ -951,68 +925,7 @@ export function createTasksRoutes(
         }
       }
 
-      // A retry under the batch's id: the same plan answers the tasks the
-      // first made, as they are now; anything else under it is refused.
-      if (input.id !== undefined) {
-        const existing = store.findByClient(input.id);
-        if (existing.ok) {
-          const storedRequest = store.getTaskBatchRequest(input.id);
-          if (
-            input.request !== undefined &&
-            storedRequest !== null &&
-            storedRequest !== input.request
-          ) {
-            throw conflictError(
-              "duplicate_id",
-              "that id was already used for a different write",
-            );
-          }
-          const roots = batchOf(identity, input.id);
-          if (roots === null || roots.length !== plan.length) {
-            throw conflictError(
-              "duplicate_id",
-              "that id was already used for a different write",
-            );
-          }
-          const same = plan.every((entry, at) => {
-            const root = roots[at];
-            if (root === undefined) return false;
-            const labels = { ...root.labels };
-            delete labels["board.task"];
-            if (root.text !== entry.text) return false;
-            if (root.channel !== channel) return false;
-            if ((root.noSync ?? false) !== (entry.noSync ?? false))
-              return false;
-            const storedLabels = Object.entries(labels).sort();
-            const askedLabels = Object.entries(entry.labels ?? {}).sort();
-            if (JSON.stringify(storedLabels) !== JSON.stringify(askedLabels))
-              return false;
-            if ((root.task?.for ?? null) !== (entry.for ?? null)) return false;
-            const storedNeeds = [...(root.task?.needs ?? [])].sort();
-            const askedNeeds = refsOf[at] ?? [];
-            if (storedNeeds.length !== askedNeeds.length) return false;
-            const resolved = askedNeeds.map((ref) =>
-              ref.kind === "id"
-                ? ref.ref
-                : (roots[keyOf.get(ref.ref) ?? -1]?.id ?? null),
-            );
-            if (resolved.some((one) => one === null)) return false;
-            return (
-              JSON.stringify(storedNeeds) ===
-              JSON.stringify([...resolved].sort())
-            );
-          });
-          if (!same) {
-            throw conflictError(
-              "duplicate_id",
-              "that id was already used for a different write",
-            );
-          }
-          return { tasks: roots };
-        }
-      }
-
-      // The plan is good: make every root, then wire what each waits for.
+      // The plan is good: validate every entry and land the whole batch atomically.
       refsOf.forEach((refs, at) => {
         const entry = plan[at];
         if (entry === undefined) return;
@@ -1024,47 +937,68 @@ export function createTasksRoutes(
         }
         ensureFor(entry.for ?? null);
       });
-      const made: MessageView[] = [];
-      for (const entry of plan) {
-        const written = store.createTask({
-          channel,
+
+      const made = store.createTasks({
+        channel,
+        author,
+        owner: identity.principalId,
+        clientId: input.id ?? null,
+        request: input.request ?? null,
+        tasks: plan.map((entry, at) => ({
           text: entry.text,
           labels: entry.labels,
-          author,
-          clientId: input.id ?? null,
           noSync: entry.noSync ?? false,
-          owner: identity.principalId,
-          needs: [],
           for: ensureFor(entry.for ?? null),
-        });
-        if (!written.ok) throw refusalToError(written.refusal);
-        made.push(viewOf(written.value.message));
-      }
-      for (const [at, refs] of refsOf.entries()) {
-        const root = made[at];
-        if (root === undefined || refs.length === 0) continue;
-        const needs: string[] = [];
-        let resolvable = true;
-        for (const ref of refs) {
-          const id =
+          needs: (refsOf[at] ?? []).map((ref) =>
+            ref.kind === "id"
+              ? { kind: "id" as const, ref: ref.ref }
+              : { kind: "key" as const, index: keyOf.get(ref.ref)! },
+          ),
+        })),
+      });
+      if (!made.ok) throw refusalToError(made.refusal);
+      const roots = made.value.tasks.map(viewOf);
+      if (made.value.reused && input.request === undefined) {
+        if (roots.length !== plan.length) {
+          throw conflictError(
+            "duplicate_id",
+            "that id was already used for a different write",
+          );
+        }
+        const same = plan.every((entry, at) => {
+          const root = roots[at];
+          if (root === undefined) return false;
+          const labels = { ...root.labels };
+          delete labels["board.task"];
+          if (root.text !== entry.text) return false;
+          if (root.channel !== channel) return false;
+          if ((root.noSync ?? false) !== (entry.noSync ?? false)) return false;
+          const storedLabels = Object.entries(labels).sort();
+          const askedLabels = Object.entries(entry.labels ?? {}).sort();
+          if (JSON.stringify(storedLabels) !== JSON.stringify(askedLabels))
+            return false;
+          if ((root.task?.for ?? null) !== (entry.for ?? null)) return false;
+          const storedNeeds = [...(root.task?.needs ?? [])].sort();
+          const askedNeeds = refsOf[at] ?? [];
+          if (storedNeeds.length !== askedNeeds.length) return false;
+          const resolved = askedNeeds.map((ref) =>
             ref.kind === "id"
               ? ref.ref
-              : (made[keyOf.get(ref.ref) ?? -1]?.id ?? null);
-          if (id === null) {
-            resolvable = false;
-            break;
-          }
-          needs.push(id);
+              : (roots[keyOf.get(ref.ref) ?? -1]?.id ?? null),
+          );
+          if (resolved.some((one) => one === null)) return false;
+          return (
+            JSON.stringify(storedNeeds) === JSON.stringify([...resolved].sort())
+          );
+        });
+        if (!same) {
+          throw conflictError(
+            "duplicate_id",
+            "that id was already used for a different write",
+          );
         }
-        if (!resolvable) continue;
-        const written = store.setTaskNeeds(root.id, { needs });
-        if (!written.ok) throw refusalToError(written.refusal);
-        made[at] = viewOf(written.value);
       }
-      if (input.id !== undefined) {
-        store.recordTaskBatch(input.id, input.request ?? null);
-      }
-      return { tasks: made };
+      return { tasks: roots };
     },
 
     /** The caller's own batch made under an id, its roots as they are now. */
@@ -1073,20 +1007,21 @@ export function createTasksRoutes(
       input,
     ): Promise<Protocol["createdTasks"]["output"]> {
       const identity = identityOf(caller);
-      const roots = batchOf(identity, input.id);
-      if (roots === null) throw batchNotFound(input.id);
-      const storedRequest = store.getTaskBatchRequest(input.id);
+      const found = store.findBatch(input.id);
+      if (!found.ok || found.value.principal !== identity.principalId) {
+        throw batchNotFound(input.id);
+      }
       if (
         input.request !== undefined &&
-        storedRequest !== null &&
-        storedRequest !== input.request
+        found.value.request !== null &&
+        found.value.request !== input.request
       ) {
         throw conflictError(
           "duplicate_id",
           "that id was already used for a different write",
         );
       }
-      return { tasks: roots };
+      return { tasks: found.value.tasks.map(viewOf) };
     },
 
     /**
