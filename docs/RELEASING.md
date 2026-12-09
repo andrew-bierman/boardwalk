@@ -133,3 +133,43 @@ If headless automation lacks permission to merge PRs, push tags to `origin`, or 
    ```bash
    npm view board-cloudflare@0.1.0
    ```
+
+## 6. Current Release Readiness & Handoff Status
+
+- **Consolidated Branch & Verified Commit**: `feat/v0.1.0-release-ready` (all 8 local verification gates and `.github/workflows/ci.yml` check passed at `a6114ce6e320ec11ed61f5520556e57aeea82d0c`).
+  - `bun fmt --check`: passed (`All 55 files are formatted.`)
+  - `bun check`: passed (`No type errors in 39 files`)
+  - `bun test`: passed (`182 pass, 0 fail, 1142 expect() calls`)
+  - `bun run conformance`: passed (`ok: true`, `0 failed`)
+  - `bun run receipt:workerd`: passed (`ok: true`, 4/4 checks passed)
+  - `bun run build`: passed (`dist/index.js` 5.49 kB, `dist/index.d.ts` 1.90 kB)
+  - `npm pack --dry-run`: passed (8 files: `LICENSE`, `README.md`, `dist/index.d.ts`, `dist/index.js`, `package.json`, `templates/worker/*`)
+  - `bunx wrangler deploy --dry-run --config templates/worker/wrangler.jsonc`: passed (`Total Upload: 1587.48 KiB / gzip: 303.06 KiB`)
+- **Remote & Credential Check Status (headless rig environment)**:
+  - `git remote -v`: `origin` fetch is `/home/andrew-bierman/Code/board-cloudflare` and push is `/dev/null` (remote GitHub push disabled in rig).
+  - `gh pr list` / `gh secret list`: blocked in rig checkout (`none of the git remotes configured for this repository point to a known GitHub host`), so `NPM_TOKEN` and open PRs on GitHub could not be queried from the rig.
+  - `bunx wrangler whoami`: unauthenticated (`You are not authenticated. Please run wrangler login.`).
+- **Remaining Manual Operator Commands** (run from a GitHub-connected checkout):
+
+  ```bash
+  # 1. Push feat/v0.1.0-release-ready to GitHub and open/merge PR into main
+  git push -u origin feat/v0.1.0-release-ready
+  gh pr create --base main --head feat/v0.1.0-release-ready --fill
+  gh pr list --state open
+  gh pr merge --squash
+
+  # 2. Verify NPM_TOKEN secret and Cloudflare auth (if deploying worker)
+  gh secret list
+  bunx wrangler whoami
+
+  # 3. Sync main, tag v0.1.0, and push tag to trigger release.yml
+  git checkout main
+  git pull --rebase origin main
+  git tag -a v0.1.0 -m "v0.1.0"
+  git push origin v0.1.0
+
+  # 4. Monitor release workflow and verify npm publication
+  gh run list --workflow=release.yml --limit 5
+  gh run watch
+  npm view board-cloudflare@0.1.0
+  ```
