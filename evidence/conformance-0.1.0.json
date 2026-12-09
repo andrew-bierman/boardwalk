@@ -1,10 +1,10 @@
 {
   "backend": "board-cloudflare",
   "suite": "@vercel/board/conformance",
-  "startedAt": "2026-11-21T20:54:11.582Z",
-  "finishedAt": "2026-11-21T20:54:22.162Z",
+  "startedAt": "2026-12-09T21:49:14.546Z",
+  "finishedAt": "2026-12-09T21:49:15.178Z",
   "url": "http://in-process.board",
-  "ok": false,
+  "ok": true,
   "summary": {
     "core": {
       "passed": 23,
@@ -31,8 +31,8 @@
       "total": 2
     },
     "tasks": {
-      "passed": 11,
-      "failed": 9,
+      "passed": 20,
+      "failed": 0,
       "skipped": 4,
       "total": 24
     },
@@ -61,8 +61,8 @@
       "total": 3
     },
     "sync": {
-      "passed": 5,
-      "failed": 1,
+      "passed": 6,
+      "failed": 0,
       "skipped": 1,
       "total": 7
     }
@@ -281,14 +281,12 @@
     {
       "group": "tasks",
       "name": "holds a task until the tasks it needs complete, which a failed or canceled one never does",
-      "status": "failed",
-      "detail": "a task that needs itself: expected 400 invalid_needs, and it succeeded"
+      "status": "passed"
     },
     {
       "group": "tasks",
       "name": "refuses a prerequisite that was canceled, which can never complete, and takes one that failed",
-      "status": "failed",
-      "detail": "making a thread a task that needs a canceled one: expected 400 invalid_needs, and it succeeded"
+      "status": "passed"
     },
     {
       "group": "tasks",
@@ -298,20 +296,17 @@
     {
       "group": "tasks",
       "name": "lists the last active tasks with latest, wherever they come in the order they were made",
-      "status": "failed",
-      "detail": "the 2 last active, with latest: expected [\"43\",\"41\"], got [\"42\",\"43\"]"
+      "status": "passed"
     },
     {
       "group": "tasks",
       "name": "says task.ready each time a task that needs others becomes ready: right after it is made or unblocked, once they have completed",
-      "status": "failed",
-      "detail": "someone holds the task"
+      "status": "passed"
     },
     {
       "group": "tasks",
       "name": "changes what a task needs: it waits for the new ones, is ready once they have completed, and at once with none",
-      "status": "failed",
-      "detail": "the changes of a task whose needs changed, with its state after each: expected [[\"task.needs_changed\",\"waiting\"],[\"task.needs_changed\",\"waiting\"],[\"task.ready\",\"ready\"],[\"task.needs_changed\",\"waiting\"],[\"task.needs_changed\",\"ready\"],[\"task.blocked\",\"blocked\"],[\"task.needs_changed\",\"blocked\"],[\"task.unblocked\",\"waiting\"],[\"task.ready\",\"ready\"]], got [[\"task.needs_changed\",\"ready\"],[\"task.ready\",\"ready\"],[\"task.needs_changed\",\"ready\"],[\"task.needs_changed\",\"ready\"],[\"task.needs_changed\",\"ready\"],[\"task.ready\",\"ready\"],[\"task.needs_changed\",\"ready\"],[\"task.blocked\",\"ready\"],[\"task.needs_changed\",\"ready\"],[\"task.unblocked\",\"ready\"],[\"task.ready\",\"ready\"]]"
+      "status": "passed"
     },
     {
       "group": "tasks",
@@ -321,14 +316,12 @@
     {
       "group": "tasks",
       "name": "changes what a task needs only while no one holds it and it has not finished",
-      "status": "failed",
-      "detail": "changing what a failed task needs: expected 409 task_finished, and it succeeded"
+      "status": "passed"
     },
     {
       "group": "tasks",
       "name": "makes several tasks in one write, in the order given: each waits for the ones it names, of the batch or there already, and an id makes them once",
-      "status": "failed",
-      "detail": "another batch under the same id: expected 409 duplicate_id, and it succeeded"
+      "status": "passed"
     },
     {
       "group": "tasks",
@@ -372,8 +365,7 @@
     {
       "group": "tasks",
       "name": "shows a feed that filters on board.task=ready a task becoming ready and being claimed, and never a token",
-      "status": "failed",
-      "detail": "the feed should show the task being claimed, within a few seconds"
+      "status": "passed"
     },
     {
       "group": "tasks",
@@ -383,8 +375,7 @@
     {
       "group": "tasks",
       "name": "holds a task when anyone but its owner edits its root, which ends its claim",
-      "status": "failed",
-      "detail": "the task, once its root was edited by someone else: expected \"blocked\", got \"claimed\""
+      "status": "passed"
     },
     {
       "group": "grants",
@@ -541,8 +532,7 @@
     {
       "group": "sync",
       "name": "meets a platform user an import's text mentions: an actor as one who wrote would be, whom the text names by that actor's ID",
-      "status": "failed",
-      "detail": "the board should know the user the import mentioned as board:client+conformance:user:2ad529b3-cc"
+      "status": "passed"
     },
     {
       "group": "sync",

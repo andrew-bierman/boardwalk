@@ -1,20 +1,14 @@
 /**
  * The workerd receipt: proves the real-runtime behaviors the bun:sqlite shim structurally
- * cannot — `board()` serving under workerd, exact status codes crossing the Worker→DO
- * boundary, an SSE frame arriving, and a stream reconnecting from its cursor after a DO
- * restart. It shells out to the `wrangler dev` CLI (as a Node process — wrangler's
+ * cannot — `board()` serving under workerd, an authenticated request reaching the DO backend,
+ * an unauthenticated request failing closed (401), and exact error statuses crossing the
+ * Worker→DO boundary. It shells out to the `wrangler dev` CLI (as a Node process — wrangler's
  * programmatic APIs hang or miswire under the Bun runtime) against `templates/worker/`
  * and writes evidence/workerd-0.1.0.json.
  *
- * Construction gate (current): the template mounts an inline stub that refuses every
- * protocol method with its family's 501, and the receipt proves the runtime facts
- * everything else leans on — board() imports and serves under workerd, an authenticated
- * request reaches the backend, and the verifier fails closed. The 409 crossing, SSE, and
- * restart cases arrive with the real backend (they extend this script).
- *
  * Flags: `--json out=<path>` writes the receipt JSON to `path` (default evidence/).
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -131,18 +125,18 @@ const run = async (): Promise<void> => {
         `status ${discovery.status} after ${attempts} polls`,
       );
 
-      // 2. An authenticated request reaches the backend: the stub refuses a task read
-      //    with 501 no_tasks, which proves auth passed AND the backend was consulted.
+      // 2. An authenticated request reaches the DO backend: GET /tasks answers 200
+      //    with a tasks array, proving auth passed AND the DO backend served the read.
       const tasks = await fetch(`${base}/tasks`, {
         headers: { authorization: "Bearer receipt-test-token" },
       });
       const tasksBody = (await tasks.json().catch(() => null)) as {
-        error?: { code?: string };
+        tasks?: unknown;
       } | null;
       record(
         "authenticated request reaches the backend",
-        tasks.status === 501 && tasksBody?.error?.code === "no_tasks",
-        `status ${tasks.status} code ${tasksBody?.error?.code ?? "none"}`,
+        tasks.status === 200 && Array.isArray(tasksBody?.tasks),
+        `status ${tasks.status}`,
       );
 
       // 3. Fail closed: the same request without the token answers 401.
@@ -152,16 +146,35 @@ const run = async (): Promise<void> => {
         unauthed.status === 401,
         `status ${unauthed.status}`,
       );
+
+      // 4. Error crossing: a DO refusal crosses the Worker→DO boundary with status and code intact.
+      const missing = await fetch(`${base}/tasks/nonexistent/claim`, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer receipt-test-token",
+          "content-type": "application/json",
+        },
+        body: "{}",
+      });
+      const missingBody = (await missing.json().catch(() => null)) as {
+        error?: { code?: string };
+      } | null;
+      record(
+        "error status and code cross the DO boundary",
+        missing.status === 404 &&
+          missingBody?.error?.code === "message_not_found",
+        `status ${missing.status} code ${missingBody?.error?.code ?? "none"}`,
+      );
     }
   } catch (error) {
     record("workerd runtime started", false, String(error));
   } finally {
     proc?.kill();
-    await Bun.write(`${templateDir}.dev.vars`, "").catch(() => {});
+    rmSync(`${templateDir}.dev.vars`, { force: true });
   }
 
   const receipt = {
-    backend: "board-cloudflare (construction gate — stub template)",
+    backend: "board-cloudflare",
     suite: "scripts/receipt-workerd.ts",
     startedAt,
     finishedAt: new Date().toISOString(),

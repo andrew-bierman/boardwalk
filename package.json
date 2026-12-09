@@ -34,6 +34,9 @@
   "files": [
     "dist",
     "templates",
+    "!templates/**/.wrangler",
+    "!templates/**/.wrangler/**",
+    "!templates/**/.dev.vars",
     "README.md",
     "LICENSE"
   ],
@@ -51,6 +54,7 @@
     "@cloudflare/workers-types": "5.20260830.1",
     "@types/bun": "1.4.4",
     "tsdown": "0.23.7",
+    "typescript": "^5.8.0",
     "wrangler": "4.151.3"
   }
 }

@@ -439,6 +439,19 @@ export function createSyncRoutes(
                 noSync: body.noSync,
               });
         if (!written.ok) throw storeRefusalToError(written.refusal);
+        if (body.mentioned && body.mentioned.length > 0) {
+          store.recordMentionedActors(
+            channel,
+            body.mentioned.map((user) => ({
+              by: {
+                actor: `${identity.principalId}+${user.id}`,
+                principal: identity.principalId,
+                profile: user.id,
+              },
+              view: externalCard(identity, user, entry.platform),
+            })),
+          );
+        }
         if (origin !== null && origin.message !== undefined) {
           sync.recordImport({
             externalThread: origin.thread,
@@ -486,6 +499,19 @@ export function createSyncRoutes(
           ...(revision !== undefined ? { revision } : {}),
           actor: actorId,
         });
+        if (written.ok && body.mentioned && body.mentioned.length > 0) {
+          store.recordMentionedActors(
+            read.value.channel,
+            body.mentioned.map((user) => ({
+              by: {
+                actor: `${identity.principalId}+${user.id}`,
+                principal: identity.principalId,
+                profile: user.id,
+              },
+              view: externalCard(identity, user, entry.platform),
+            })),
+          );
+        }
         return { message: written.ok ? String(id) : null };
       }
       if (body.op === "delete") {

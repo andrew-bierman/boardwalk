@@ -352,6 +352,34 @@ export class BoardStore {
             id: numeric,
             text: input.text,
           });
+          const taskRow = this.taskRow(tx.rows, numeric);
+          if (taskRow !== null) {
+            const taskState = String(taskRow.state);
+            const record = this.taskRecordOf(taskRow);
+            if (
+              record.owner !== input.actor &&
+              (taskState === "ready" ||
+                taskState === "waiting" ||
+                taskState === "claimed")
+            ) {
+              const reason =
+                "root edited by someone other than the task's owner";
+              tx.run(
+                "UPDATE task_state SET state = 'blocked', epoch = epoch + 1, claim_token = NULL, claim_until = NULL, claim_holder = NULL, data = ? WHERE message_id = ?",
+                JSON.stringify({
+                  ...record,
+                  blocked: { kind: "edited", reason },
+                }),
+                numeric,
+              );
+              this.bumpTaskLabel(tx, numeric, "blocked");
+              tx.journal("task.blocked", input.actor, {
+                id: numeric,
+                kind: "edited",
+                reason,
+              });
+            }
+          }
           return this.readIn(tx, numeric);
         },
       }),
@@ -598,8 +626,14 @@ export class BoardStore {
             for: input.for ?? null,
             ...(claim ? { epoch, until } : {}),
           });
-          if (needs.length > 0 && needsMet)
+          if (needs.length > 0 && needsMet) {
+            tx.run(
+              "UPDATE task_state SET state = 'ready' WHERE message_id = ?",
+              id,
+            );
+            this.bumpTaskLabel(tx, id, "ready");
             tx.journal("task.ready", null, { id });
+          }
           const message = this.readIn(tx, id);
           if (!message.ok) return message;
           return {
@@ -620,10 +654,26 @@ export class BoardStore {
   /** Makes a task of a message that is already there (its thread adopts the task surface). */
   adoptTask(
     id: string,
-    input: { owner: string; actor: string },
+    input: {
+      owner: string;
+      actor: string;
+      needs?: readonly string[];
+      for?: string | null;
+    },
   ): StoreResult<MessageView> {
     const numeric = parseMessageRef(id);
     if (numeric === null) return refused(NOT_FOUND);
+    const needs: number[] = [];
+    const seenNeeds = new Set<number>();
+    for (const need of input.needs ?? []) {
+      const parsed = parseMessageRef(need);
+      if (parsed === null || parsed === numeric)
+        return refused({ code: "invalid_needs" });
+      if (!seenNeeds.has(parsed)) {
+        seenNeeds.add(parsed);
+        needs.push(parsed);
+      }
+    }
     return this.map(
       this.run({
         claim: fenceless,
@@ -634,19 +684,49 @@ export class BoardStore {
           if (message.value.task !== undefined) {
             return { ok: false, conflict: { code: "already_a_task" } };
           }
+          for (const need of needs) {
+            if (!this.isTask(tx.rows, need))
+              return { ok: false, conflict: { code: "invalid_needs" } };
+          }
+          const needsMet = needs.every((need) => {
+            const row = tx.rows(
+              "SELECT state FROM task_state WHERE message_id = ?",
+              need,
+            )[0];
+            return row !== undefined && String(row.state) === "completed";
+          });
+          const initialState: TaskStateName =
+            needs.length > 0 ? "waiting" : "ready";
           tx.run(
-            "INSERT INTO task_state (message_id, state, epoch, claim_token, claim_until, claim_holder, assignee, data) VALUES (?, 'ready', 0, NULL, NULL, NULL, NULL, ?)",
+            "INSERT INTO task_state (message_id, state, epoch, claim_token, claim_until, claim_holder, assignee, data) VALUES (?, ?, 0, NULL, NULL, NULL, ?, ?)",
             numeric,
+            initialState,
+            input.for ?? null,
             JSON.stringify(this.taskRecord(input.owner, input.actor)),
           );
-          this.bumpTaskLabel(tx, numeric, "ready");
+          for (const need of needs) {
+            tx.run(
+              "INSERT INTO task_needs (message_id, needs_id) VALUES (?, ?)",
+              numeric,
+              need,
+            );
+          }
+          this.bumpTaskLabel(tx, numeric, initialState);
           tx.journal("task.created", input.actor, {
             id: numeric,
             thread: numeric,
-            state: "ready",
-            needs: [],
-            for: null,
+            state: initialState,
+            needs,
+            for: input.for ?? null,
           });
+          if (needs.length > 0 && needsMet) {
+            tx.run(
+              "UPDATE task_state SET state = 'ready' WHERE message_id = ?",
+              numeric,
+            );
+            this.bumpTaskLabel(tx, numeric, "ready");
+            tx.journal("task.ready", null, { id: numeric });
+          }
           return this.readIn(tx, numeric);
         },
       }),
@@ -893,6 +973,11 @@ export class BoardStore {
           const row = this.taskRow(tx.rows, numeric);
           if (!row) return { ok: false, conflict: NOT_FOUND };
           if (String(row.state) !== "blocked") return this.readIn(tx, numeric);
+          const hasNeeds =
+            tx.rows(
+              "SELECT 1 FROM task_needs WHERE message_id = ? LIMIT 1",
+              numeric,
+            ).length > 0;
           const state: TaskStateName = this.claimLive(row)
             ? "claimed"
             : this.needsMet(tx.rows, numeric)
@@ -905,9 +990,15 @@ export class BoardStore {
             numeric,
           );
           this.bumpTaskLabel(tx, numeric, state);
-          tx.journal("task.unblocked", null, { id: numeric, state });
-          if (state === "ready")
+          if (hasNeeds && state === "ready") {
+            tx.journal("task.unblocked", null, {
+              id: numeric,
+              state: "waiting",
+            });
             tx.journal("task.ready", null, { id: numeric });
+          } else {
+            tx.journal("task.unblocked", null, { id: numeric, state });
+          }
           return this.readIn(tx, numeric);
         },
       }),
@@ -980,11 +1071,15 @@ export class BoardStore {
     const numeric = parseMessageRef(id);
     if (numeric === null) return refused(NOT_FOUND);
     const needs: number[] = [];
+    const seenNeeds = new Set<number>();
     for (const need of input.needs) {
       const parsed = parseMessageRef(need);
       if (parsed === null || parsed === numeric)
         return refused({ code: "invalid_needs" });
-      needs.push(parsed);
+      if (!seenNeeds.has(parsed)) {
+        seenNeeds.add(parsed);
+        needs.push(parsed);
+      }
     }
     return this.map(
       this.run({
@@ -1002,6 +1097,20 @@ export class BoardStore {
           }
           if (this.wouldCycle(tx.rows, numeric, needs))
             return { ok: false, conflict: { code: "invalid_needs" } };
+          const existingNeeds = tx
+            .rows(
+              "SELECT needs_id FROM task_needs WHERE message_id = ?",
+              numeric,
+            )
+            .map((row) => Number(row.needs_id))
+            .sort((a, b) => a - b);
+          const nextSorted = [...needs].sort((a, b) => a - b);
+          if (
+            existingNeeds.length === nextSorted.length &&
+            existingNeeds.every((val, idx) => val === nextSorted[idx])
+          ) {
+            return this.readIn(tx, numeric);
+          }
           tx.run("DELETE FROM task_needs WHERE message_id = ?", numeric);
           for (const need of needs) {
             tx.run(
@@ -1012,9 +1121,8 @@ export class BoardStore {
           }
           const current = this.taskStateName(tx.rows, numeric);
           if (current === "waiting" || current === "ready") {
-            const state: TaskStateName = this.needsMet(tx.rows, numeric)
-              ? "ready"
-              : "waiting";
+            const met = this.needsMet(tx.rows, numeric);
+            const state: TaskStateName = met ? "ready" : "waiting";
             if (state !== current) {
               tx.run(
                 "UPDATE task_state SET state = ? WHERE message_id = ?",
@@ -1022,11 +1130,24 @@ export class BoardStore {
                 numeric,
               );
               this.bumpTaskLabel(tx, numeric, state);
-              if (state === "ready")
-                tx.journal("task.ready", null, { id: numeric });
             }
+            const changedState: TaskStateName =
+              needs.length > 0 ? "waiting" : "ready";
+            tx.journal("task.needs_changed", null, {
+              id: numeric,
+              needs,
+              state: changedState,
+            });
+            if (needs.length > 0 && state === "ready") {
+              tx.journal("task.ready", null, { id: numeric });
+            }
+          } else {
+            tx.journal("task.needs_changed", null, {
+              id: numeric,
+              needs,
+              state: current ?? "blocked",
+            });
           }
-          tx.journal("task.needs_changed", null, { id: numeric, needs });
           return this.readIn(tx, numeric);
         },
       }),
@@ -1310,10 +1431,42 @@ export class BoardStore {
     return { ok: true, value: { messages, cursor: stopped } };
   }
 
-  /** Every author the board has seen, one entry per channel they wrote in. */
+  /** Records a batch creation request hash for duplicate_id detection. */
+  recordTaskBatch(clientId: string, request: string | null): void {
+    this.storage.sql.exec(
+      "INSERT INTO task_batches (client_id, request) VALUES (?, ?) ON CONFLICT(client_id) DO NOTHING",
+      clientId,
+      request,
+    );
+  }
+
+  /** Reads the stored request hash for a batch client id, if recorded. */
+  getTaskBatchRequest(clientId: string): string | null {
+    const row = this.storage.sql
+      .exec("SELECT request FROM task_batches WHERE client_id = ?", clientId)
+      .toArray()[0];
+    if (!row || row.request === null || row.request === undefined) return null;
+    return String(row.request);
+  }
+
+  /** Records platform users mentioned in an import so actors() knows them. */
+  recordMentionedActors(channel: string, authors: readonly AuthorBlob[]): void {
+    for (const author of authors) {
+      this.storage.sql.exec(
+        "INSERT INTO mentioned_actors (actor_id, channel, author) VALUES (?, ?, ?) ON CONFLICT(actor_id, channel) DO UPDATE SET author = excluded.author",
+        author.by.actor,
+        channel,
+        JSON.stringify(author),
+      );
+    }
+  }
+
+  /** Every author the board has seen, one entry per channel they wrote in or were mentioned in. */
   seenActors(): Array<{ author: AuthorBlob; channel: string }> {
     const rows = this.storage.sql
-      .exec("SELECT DISTINCT author, channel FROM messages")
+      .exec(
+        "SELECT DISTINCT author, channel FROM messages UNION SELECT author, channel FROM mentioned_actors",
+      )
       .toArray();
     const seen: Array<{ author: AuthorBlob; channel: string }> = [];
     for (const row of rows) {

@@ -704,7 +704,9 @@ export function createTasksRoutes(
             (a.activity < b.activity ? -1 : a.activity > b.activity ? 1 : 0) ||
             a.id - b.id,
         );
-        const page = ranked.slice(0, limit).map((one) => one.summary);
+        const page = (limit <= 0 ? [] : ranked.slice(-limit)).map(
+          (one) => one.summary,
+        );
         const last = page[page.length - 1];
         return {
           tasks: page,
@@ -749,12 +751,42 @@ export function createTasksRoutes(
             "that thread is a task already",
           );
         }
+        const claiming = input.claim === true;
+        if (claiming) ensureClaimPermission(identity, target.value.channel);
+        const needs = checkedNeeds(
+          identity,
+          input.needs ?? [],
+          target.value.id,
+        );
+        const forWho = ensureFor(input.for ?? null);
+        const leaseSeconds = claiming ? leaseOrThrow(input.lease) : 0;
+        if (claiming) {
+          for (const ref of needs) {
+            const read = store.getMessage(ref);
+            const state = read.ok ? (read.value.task?.state ?? null) : null;
+            if (state !== null && state !== "completed") {
+              throw conflictError(
+                "task_waiting",
+                "the task would wait for what it needs",
+              );
+            }
+          }
+        }
         const adopted = store.adoptTask(input.re, {
           owner: identity.principalId,
           actor: identity.actorId,
+          needs,
+          for: forWho,
         });
         if (!adopted.ok) throw refusalToError(adopted.refusal);
-        return { task: viewOf(adopted.value) };
+        if (!claiming) return { task: viewOf(adopted.value) };
+        const taken = store.claimTask(adopted.value.id, {
+          token: claimToken(input.token),
+          actor: identity.actorId,
+          leaseSeconds,
+        });
+        if (!taken.ok) throw refusalToError(taken.refusal);
+        return { task: viewOf(taken.value.message), claim: taken.value.claim };
       }
       if (input.channel === undefined) {
         throw badRequest("a task needs a channel, or a thread to make one of");
@@ -922,6 +954,17 @@ export function createTasksRoutes(
       if (input.id !== undefined) {
         const existing = store.findByClient(input.id);
         if (existing.ok) {
+          const storedRequest = store.getTaskBatchRequest(input.id);
+          if (
+            input.request !== undefined &&
+            storedRequest !== null &&
+            storedRequest !== input.request
+          ) {
+            throw conflictError(
+              "duplicate_id",
+              "that id was already used for a different write",
+            );
+          }
           const roots = batchOf(identity, input.id);
           if (roots === null || roots.length !== plan.length) {
             throw conflictError(
@@ -1016,6 +1059,9 @@ export function createTasksRoutes(
         if (!written.ok) throw refusalToError(written.refusal);
         made[at] = viewOf(written.value);
       }
+      if (input.id !== undefined) {
+        store.recordTaskBatch(input.id, input.request ?? null);
+      }
       return { tasks: made };
     },
 
@@ -1027,6 +1073,17 @@ export function createTasksRoutes(
       const identity = identityOf(caller);
       const roots = batchOf(identity, input.id);
       if (roots === null) throw batchNotFound(input.id);
+      const storedRequest = store.getTaskBatchRequest(input.id);
+      if (
+        input.request !== undefined &&
+        storedRequest !== null &&
+        storedRequest !== input.request
+      ) {
+        throw conflictError(
+          "duplicate_id",
+          "that id was already used for a different write",
+        );
+      }
       return { tasks: roots };
     },
 
@@ -1323,7 +1380,11 @@ export function createTasksRoutes(
       if (entry.task.state === "claimed") {
         throw conflictError("task_claimed", "someone holds the task");
       }
-      if (entry.task.state === "completed" || entry.task.state === "canceled") {
+      if (
+        entry.task.state === "completed" ||
+        entry.task.state === "failed" ||
+        entry.task.state === "canceled"
+      ) {
         throw conflictError("task_finished", "the task is finished");
       }
       const needs = checkedNeeds(identity, input.needs, input.id);
