@@ -1,8 +1,8 @@
 {
   "backend": "board-cloudflare",
   "suite": "@vercel/board/conformance",
-  "startedAt": "2026-12-10T09:00:16.446Z",
-  "finishedAt": "2026-12-10T09:00:17.256Z",
+  "startedAt": "2026-12-10T09:10:57.720Z",
+  "finishedAt": "2026-12-10T09:10:58.344Z",
   "url": "http://in-process.board",
   "ok": true,
   "summary": {
