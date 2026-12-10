@@ -19,25 +19,68 @@ git status -sb
 
 ## 2. Pre-release local verification
 
-Run the full local gate suite, package build, tarball check, and Worker dry-run from the repository root:
+Use a fresh checkout of the release candidate with Node.js 22.18 or newer,
+npm, and the Bun version pinned in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
+(currently 1.4.4). Use a checkout free of local Worker credentials and keep
+port `18790` available. The workerd receipt writes and removes
+`templates/worker/.dev.vars`.
+
+Run these commands from the repository root. Use a disk-backed scratch
+directory for the receipts and bundle output.
 
 ```bash
+set -euo pipefail
+mkdir -p "$HOME/.cache"
+release_scratch=$(mktemp -d "${TMPDIR:-$HOME/.cache}/board-release.XXXXXXXX")
+
+git rev-parse HEAD
+bun --version
+node --version
+npm --version
 bun install --frozen-lockfile
+./node_modules/.bin/wrangler --version
 bun fmt --check
 bun check
 bun test
-bun run conformance
-bun run receipt:workerd
+bun run conformance "--json out=$release_scratch/conformance.json"
+bun run receipt:workerd "--json out=$release_scratch/workerd.json"
 bun run build
-npm pack --dry-run
-bunx wrangler deploy --dry-run --config templates/worker/wrangler.jsonc
+bun run prepublishOnly
+npm pack --dry-run --json > "$release_scratch/pack.json"
+node -e 'const [pack] = require(process.argv[1]); for (const file of pack.files) console.log(file.path)' "$release_scratch/pack.json"
 ```
 
-Confirm:
+Confirm each command exits successfully, both receipts report `"ok": true`,
+and the two `dist/` entries exist on disk. Compare the printed package paths
+with the `exports` and `files` in [`package.json`](../package.json). The
+report must contain all eight paths.
 
-- All commands above exit `0`.
-- `npm pack --dry-run` includes `dist/index.js`, `dist/index.d.ts`, `templates/`, `README.md`, and `LICENSE` without extraneous files.
-- `wrangler deploy --dry-run` bundles `templates/worker/src/index.ts` and validates `templates/worker/wrangler.jsonc` cleanly.
+- `dist/index.js` and `dist/index.d.ts`
+- `package.json`, `README.md`, and `LICENSE`
+- `templates/worker/src/index.ts`, `templates/worker/tsconfig.json`, and
+  `templates/worker/wrangler.jsonc`
+
+Review any additional paths against the manifest. Under `templates/`, the
+package must exclude `.wrangler` and its contents, along with files whose names
+start with `.dev.vars` or `.env`. To exercise the exclusions, use a disposable
+copy of the built checkout. Add dummy files at `.wrangler/state/local`,
+`.dev.vars`, `.dev.vars.staging`, `.env`, `.env.staging`, `.env.local`, and
+`.env.staging.local` inside `templates/worker/`. Repeat the pack inspection and
+confirm that all eight required paths remain and every dummy path is absent.
+
+From the same shell, bundle the Worker using the installed Wrangler CLI and the
+template's working directory and config.
+
+```bash
+(
+  cd templates/worker
+  ../../node_modules/.bin/wrangler deploy --dry-run --outdir "$release_scratch/worker"
+)
+```
+
+Confirm Wrangler exits successfully, reports the `BOARD` binding for
+`BoardBackendDO`, and writes `$release_scratch/worker/index.js`. Keep the
+receipts and package report with the commit SHA recorded above.
 
 ## 3. Credential readiness
 
