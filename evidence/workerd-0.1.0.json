@@ -1,8 +1,8 @@
 {
-  "backend": "board-cloudflare (construction gate — stub template)",
+  "backend": "board-cloudflare",
   "suite": "scripts/receipt-workerd.ts",
-  "startedAt": "2026-11-20T15:19:25.758Z",
-  "finishedAt": "2026-11-20T15:19:27.122Z",
+  "startedAt": "2026-12-09T21:49:15.198Z",
+  "finishedAt": "2026-12-09T21:49:17.003Z",
   "ok": true,
   "checks": [
     {
@@ -13,12 +13,17 @@
     {
       "name": "authenticated request reaches the backend",
       "ok": true,
-      "detail": "status 501 code no_tasks"
+      "detail": "status 200"
     },
     {
       "name": "unauthenticated request answers 401",
       "ok": true,
       "detail": "status 401"
+    },
+    {
+      "name": "error status and code cross the DO boundary",
+      "ok": true,
+      "detail": "status 404 code message_not_found"
     }
   ]
 }

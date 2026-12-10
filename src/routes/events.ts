@@ -179,14 +179,53 @@ function matchesFilters(
     if (message === null) return false;
     for (const [name, values] of input.label) {
       const carried = message.labels[name];
+      const matchesReadyClaim =
+        name === "board.task" &&
+        row.type === "task.claimed" &&
+        values !== null &&
+        values.includes("ready");
       if (values === null) {
         if (carried === undefined) return false;
-      } else if (!values.some((value) => carried === value)) {
+      } else if (
+        !matchesReadyClaim &&
+        !values.some((value) => carried === value)
+      ) {
         return false;
       }
     }
   }
   return true;
+}
+
+/** Task state at the moment a task.* journal entry was recorded, or null if unchanged/unknown. */
+function taskStateForEvent(
+  type: string,
+  payload: Record<string, JsonValue>,
+): string | null {
+  switch (type) {
+    case "task.created":
+    case "task.unblocked":
+    case "task.reopened":
+    case "task.needs_changed":
+      return typeof payload.state === "string" ? payload.state : null;
+    case "task.ready":
+      return "ready";
+    case "task.claimed":
+    case "task.renewed":
+      return "claimed";
+    case "task.released":
+      return typeof payload.state === "string" ? payload.state : "ready";
+    case "task.completed":
+      return "completed";
+    case "task.failed":
+      return "failed";
+    case "task.blocked":
+      return "blocked";
+    case "task.canceled":
+      return "canceled";
+    default:
+      return null;
+  }
 }
 
 /**
@@ -210,7 +249,32 @@ function toEventView(row: JournalEntry, store: BoardStore): BoardEventView {
     createdAt: row.createdAt,
     payload,
   };
-  if (read !== null && read.ok) event.message = read.value;
+  if (read !== null && read.ok) {
+    let message = read.value;
+    if (row.type.startsWith("task.") && message.task !== undefined) {
+      const eventState = taskStateForEvent(row.type, payload);
+      if (eventState !== null) {
+        const needs =
+          row.type === "task.needs_changed" && Array.isArray(payload.needs)
+            ? payload.needs.filter(
+                (one): one is string => typeof one === "string",
+              )
+            : message.task.needs;
+        message = {
+          ...message,
+          labels: { ...message.labels, "board.task": eventState },
+          task: {
+            ...message.task,
+            state: eventState as NonNullable<MessageView["task"]>["state"],
+            needs,
+            ...(eventState !== "claimed" ? { claim: null } : {}),
+            ...(eventState !== "blocked" ? { blocked: null } : {}),
+          },
+        };
+      }
+    }
+    event.message = message;
+  }
   // The journal row is the stored truth; its view shape is the protocol's.
   // The mapping is typed here once and pinned by the route's tests.
   return event as unknown as BoardEventView;
