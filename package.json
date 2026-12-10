@@ -36,7 +36,8 @@
     "templates",
     "!templates/**/.wrangler",
     "!templates/**/.wrangler/**",
-    "!templates/**/.dev.vars",
+    "!templates/**/.dev.vars*",
+    "!templates/**/.env*",
     "README.md",
     "LICENSE"
   ],
