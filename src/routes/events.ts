@@ -192,17 +192,9 @@ function matchesFilters(
         continue;
       }
       const carried = message.labels[name];
-      const matchesReadyClaim =
-        name === "board.task" &&
-        row.type === "task.claimed" &&
-        values !== null &&
-        values.includes("ready");
       if (values === null) {
         if (carried === undefined) return false;
-      } else if (
-        !matchesReadyClaim &&
-        !values.some((value) => carried === value)
-      ) {
+      } else if (!values.some((value) => carried === value)) {
         return false;
       }
     }

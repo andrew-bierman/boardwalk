@@ -1680,24 +1680,6 @@ export class BoardStore {
     return { ok: true, value: { messages, cursor: stopped } };
   }
 
-  /** Records a batch creation request hash for duplicate_id detection. */
-  recordTaskBatch(clientId: string, request: string | null): void {
-    this.storage.sql.exec(
-      "INSERT INTO task_batches (client_id, request) VALUES (?, ?) ON CONFLICT(client_id) DO NOTHING",
-      clientId,
-      request,
-    );
-  }
-
-  /** Reads the stored request hash for a batch client id, if recorded. */
-  getTaskBatchRequest(clientId: string): string | null {
-    const row = this.storage.sql
-      .exec("SELECT request FROM task_batches WHERE client_id = ?", clientId)
-      .toArray()[0];
-    if (!row || row.request === null || row.request === undefined) return null;
-    return String(row.request);
-  }
-
   /** Records platform users mentioned in an import so actors() knows them. */
   recordMentionedActors(channel: string, authors: readonly AuthorBlob[]): void {
     for (const author of authors) {
