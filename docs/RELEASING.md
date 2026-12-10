@@ -146,13 +146,14 @@ If headless automation lacks permission to merge PRs, push tags to `origin`, or 
    gh pr merge <pr-number> --squash
    ```
 
-2. **Sync `main` and re-run local verification** from a clean checkout:
+2. **Sync `main`** from a clean checkout.
 
    ```bash
    git checkout main
    git pull --rebase origin main
-   bun fmt --check && bun check && bun test && bun run conformance && bun run receipt:workerd && bun run build
    ```
+
+   Complete [Pre-release local verification](#2-pre-release-local-verification) before proceeding.
 
 3. **Configure `NPM_TOKEN` if missing** in GitHub repository settings (**Settings → Secrets and variables → Actions**) or via `gh secret set NPM_TOKEN`.
 
