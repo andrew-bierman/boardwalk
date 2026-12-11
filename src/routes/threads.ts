@@ -183,6 +183,13 @@ function refusalToError(refusal: StoreRefusal): HttpError {
       return conflict("task_claimed", "someone holds the task");
     case "claim_lost":
       return conflict("claim_lost", "the claim is over");
+    case "task_finished":
+      return conflict("task_finished", "the task is finished");
+    case "duplicate_id":
+      return conflict(
+        "duplicate_id",
+        "that id was already used for a different write",
+      );
     case "already_a_task":
       return conflict("already_a_task", "that thread is a task already");
   }
@@ -786,6 +793,7 @@ export function createThreadsRoutes(
         text: input.text,
         ...(input.revision !== undefined ? { revision: input.revision } : {}),
         actor: identity.actorId,
+        principal: identity.principalId,
       });
       if (!written.ok) throw refusalToError(written.refusal);
       return { ok: true };

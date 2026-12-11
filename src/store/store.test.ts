@@ -762,6 +762,198 @@ for (const kind of ["memory", "file"] as const) {
           ok: true,
           value: { task: { state: "ready", needs: [] } },
         });
+
+        // Canceled prerequisites are refused; failed ones are accepted as waiting.
+        expect(store.cancelTask(bId, { reason: "dropped" }).ok).toBe(true);
+        expect(store.setTaskNeeds(aId, { needs: [bId] })).toEqual({
+          ok: false,
+          refusal: { code: "invalid_needs" },
+        });
+        expect(
+          store.createTask({
+            channel: "dev",
+            text: "waits on canceled",
+            author: AUTHOR,
+            owner: "p",
+            needs: [bId],
+          }),
+        ).toEqual({
+          ok: false,
+          refusal: { code: "invalid_needs" },
+        });
+
+        const failedTask = store.createTask({
+          channel: "dev",
+          text: "fails",
+          author: AUTHOR,
+          owner: "p",
+          claim: true,
+          token: "tok-fail",
+          leaseSeconds: 60,
+        });
+        if (!failedTask.ok || !failedTask.value.claim) {
+          throw new Error("fixture failedTask failed");
+        }
+        const failId = failedTask.value.message.id;
+        expect(
+          store.failTask(failId, {
+            epoch: failedTask.value.claim.epoch,
+            token: failedTask.value.claim.token,
+            reason: "boom",
+          }).ok,
+        ).toBe(true);
+        expect(store.setTaskNeeds(failId, { needs: [] })).toEqual({
+          ok: false,
+          refusal: { code: "task_finished" },
+        });
+
+        const thread = store.post({
+          channel: "dev",
+          text: "promote me",
+          author: AUTHOR,
+        });
+        if (!thread.ok) throw new Error("fixture thread failed");
+        const threadId = thread.value.id;
+        expect(
+          store.adoptTask(threadId, {
+            owner: "p",
+            actor: "a",
+            needs: [threadId],
+          }),
+        ).toEqual({
+          ok: false,
+          refusal: { code: "invalid_needs" },
+        });
+        expect(
+          store.adoptTask(threadId, {
+            owner: "p",
+            actor: "a",
+            needs: [bId],
+          }),
+        ).toEqual({
+          ok: false,
+          refusal: { code: "invalid_needs" },
+        });
+        expect(
+          store.adoptTask(threadId, {
+            owner: "p",
+            actor: "a",
+            needs: [failId],
+            for: "alice",
+          }),
+        ).toMatchObject({
+          ok: true,
+          value: {
+            task: { state: "waiting", needs: [failId], for: "alice" },
+          },
+        });
+      } finally {
+        close();
+      }
+    });
+
+    test("createTasks is atomic and enforces batch idempotency", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const single = store.createTask({
+          channel: "dev",
+          text: "single",
+          author: AUTHOR,
+          owner: "p",
+          clientId: "single-client-id",
+        });
+        expect(single.ok).toBe(true);
+
+        // Colliding with a single message clientId refuses with duplicate_id.
+        expect(
+          store.createTasks({
+            channel: "dev",
+            author: AUTHOR,
+            owner: "p",
+            clientId: "single-client-id",
+            tasks: [{ text: "one" }],
+          }),
+        ).toEqual({
+          ok: false,
+          refusal: { code: "duplicate_id" },
+        });
+
+        // Invalid external need in the second entry rolls back the entire batch.
+        const beforeCount = store.tasksByState().length;
+        expect(
+          store.createTasks({
+            channel: "dev",
+            author: AUTHOR,
+            owner: "p",
+            clientId: "atomic-fail",
+            tasks: [
+              { text: "valid first" },
+              { text: "invalid second", needs: [{ kind: "id", ref: "9999" }] },
+            ],
+          }),
+        ).toEqual({
+          ok: false,
+          refusal: { code: "invalid_needs" },
+        });
+        expect(store.tasksByState().length).toBe(beforeCount);
+        expect(store.findBatch("atomic-fail")).toEqual({
+          ok: false,
+          code: "not_found",
+        });
+
+        // Valid batch with request hash is stored, idempotent on match, and refused on mismatch.
+        const made = store.createTasks({
+          channel: "dev",
+          author: AUTHOR,
+          owner: "p",
+          clientId: "batch-req-1",
+          request: "hash-a",
+          tasks: [
+            { text: "first", needs: [{ kind: "key", index: 1 }] },
+            { text: "second" },
+          ],
+        });
+        if (!made.ok) throw new Error("expected batch creation to succeed");
+        expect(made.value.reused).toBe(false);
+        expect(made.value.tasks.length).toBe(2);
+        expect(made.value.tasks[0]?.task?.state).toBe("waiting");
+        expect(made.value.tasks[1]?.task?.state).toBe("ready");
+
+        const retry = store.createTasks({
+          channel: "dev",
+          author: AUTHOR,
+          owner: "p",
+          clientId: "batch-req-1",
+          request: "hash-a",
+          tasks: [
+            { text: "first", needs: [{ kind: "key", index: 1 }] },
+            { text: "second" },
+          ],
+        });
+        expect(retry).toMatchObject({
+          ok: true,
+          value: {
+            reused: true,
+            tasks: [
+              { id: made.value.tasks[0]!.id },
+              { id: made.value.tasks[1]!.id },
+            ],
+          },
+        });
+
+        expect(
+          store.createTasks({
+            channel: "dev",
+            author: AUTHOR,
+            owner: "p",
+            clientId: "batch-req-1",
+            request: "hash-b",
+            tasks: [{ text: "different" }],
+          }),
+        ).toEqual({
+          ok: false,
+          refusal: { code: "duplicate_id" },
+        });
       } finally {
         close();
       }
@@ -1083,5 +1275,123 @@ describe("the storage seam swap", () => {
       ok: true,
       value: { text: "in a" },
     });
+  });
+});
+
+describe("task state reporting and edit claim invalidation", () => {
+  test("createTask with met needs readies the task and allows immediate claim", () => {
+    const store = new BoardStore(new ShimStorage(":memory:"));
+    try {
+      const dep = store.createTask({
+        channel: "dev",
+        text: "dep",
+        author: AUTHOR,
+        owner: "prj_1",
+        claim: true,
+        token: "tok-dep",
+        leaseSeconds: 60,
+      });
+      if (!dep.ok) throw new Error("dep failed");
+      store.completeTask(dep.value.message.id, { epoch: 1, token: "tok-dep" });
+
+      const ready = store.createTask({
+        channel: "dev",
+        text: "ready on create",
+        author: AUTHOR,
+        owner: "prj_1",
+        needs: [dep.value.message.id],
+        claim: false,
+      });
+      expect(ready).toMatchObject({
+        ok: true,
+        value: {
+          message: {
+            labels: { "board.task": "ready" },
+            task: { state: "ready" },
+          },
+        },
+      });
+
+      const claimed = store.createTask({
+        channel: "dev",
+        text: "claimed on create",
+        author: AUTHOR,
+        owner: "prj_1",
+        needs: [dep.value.message.id],
+        claim: true,
+        token: "tok-child",
+        leaseSeconds: 60,
+      });
+      expect(claimed).toMatchObject({
+        ok: true,
+        value: {
+          message: {
+            labels: { "board.task": "claimed" },
+            task: { state: "claimed", epoch: 1 },
+          },
+          claim: { epoch: 1, token: "tok-child" },
+        },
+      });
+    } finally {
+      store.close();
+    }
+  });
+
+  test("non-owner root edit clears active claim and blocks the task while owner edit leaves it intact", () => {
+    const store = new BoardStore(new ShimStorage(":memory:"));
+    try {
+      const made = store.createTask({
+        channel: "dev",
+        text: "root task",
+        author: AUTHOR,
+        owner: "prj_1",
+        claim: true,
+        token: "tok-1",
+        leaseSeconds: 60,
+      });
+      if (!made.ok) throw new Error("create failed");
+      const id = made.value.message.id;
+
+      // Owner edit (principal matches owner) does not block.
+      const ownerEdited = store.edit(id, {
+        text: "owner updated",
+        actor: "ada",
+        principal: "prj_1",
+      });
+      expect(ownerEdited).toMatchObject({
+        ok: true,
+        value: {
+          text: "owner updated",
+          task: { state: "claimed", epoch: 1 },
+        },
+      });
+
+      // Non-owner edit clears claim, bumps epoch, and blocks with kind "edited".
+      const otherEdited = store.edit(id, {
+        text: "external updated",
+        actor: "prj_1+ext",
+      });
+      expect(otherEdited).toMatchObject({
+        ok: true,
+        value: {
+          text: "external updated",
+          labels: { "board.task": "blocked" },
+          task: {
+            state: "blocked",
+            epoch: 2,
+            claim: null,
+            blocked: { kind: "edited" },
+          },
+        },
+      });
+      expect(
+        store.completeTask(id, { epoch: 1, token: "tok-1" }),
+      ).toMatchObject({
+        ok: false,
+        refusal: { code: "claim_lost" },
+      });
+    } finally {
+      store.close();
+    }
   });
 });

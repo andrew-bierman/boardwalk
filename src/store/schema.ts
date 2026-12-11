@@ -71,18 +71,22 @@ const TABLES: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS task_needs_reverse ON task_needs (needs_id)`,
 
-  // Batch creation request hashes, keyed by client id, to refuse mismatched retries.
-  `CREATE TABLE IF NOT EXISTS task_batches (
-    client_id TEXT PRIMARY KEY,
-    request TEXT
-  )`,
-
   // Platform users mentioned in imports, so actors() knows them as well as writers.
   `CREATE TABLE IF NOT EXISTS mentioned_actors (
     actor_id TEXT NOT NULL,
     channel TEXT NOT NULL,
     author TEXT NOT NULL,
     PRIMARY KEY (actor_id, channel)
+  )`,
+
+  // Atomic batch multi-create idempotency: client batch id → request hash and task ids.
+  `CREATE TABLE IF NOT EXISTS task_batches (
+    id TEXT PRIMARY KEY,
+    actor TEXT NOT NULL,
+    principal TEXT NOT NULL,
+    request TEXT,
+    task_ids TEXT NOT NULL,
+    created_at TEXT NOT NULL
   )`,
 
   // The event log: the only event truth. Sequences are allocated inside the

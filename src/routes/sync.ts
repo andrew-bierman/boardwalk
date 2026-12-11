@@ -208,6 +208,14 @@ function storeRefusalToError(refusal: StoreRefusal): HttpError {
       return new HttpError(409, "task_claimed", "someone holds the task");
     case "claim_lost":
       return new HttpError(409, "claim_lost", "the claim is over");
+    case "task_finished":
+      return new HttpError(409, "task_finished", "the task is finished");
+    case "duplicate_id":
+      return new HttpError(
+        409,
+        "duplicate_id",
+        "that id was already used for a different write",
+      );
     case "already_a_task":
       return new HttpError(
         409,

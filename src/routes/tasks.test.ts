@@ -846,6 +846,66 @@ for (const kind of ["memory", "file"] as const) {
           409,
           "task_finished",
         );
+
+        // Changing needs on a failed task returns 409 task_finished.
+        const toFail = await makeTask(fixture, "to fail");
+        const toFailClaim = await claimTask(fixture, toFail, { lease: 60 });
+        await routes.failTask(
+          caller,
+          {
+            id: toFail,
+            epoch: toFailClaim.epoch,
+            token: toFailClaim.token,
+            reason: "broken",
+          },
+          signal(),
+        );
+        await refuses(
+          routes.setTaskNeeds(caller, { id: toFail, needs: [] }, signal()),
+          409,
+          "task_finished",
+        );
+
+        // Promoting a thread validates self-ref and canceled needs, while accepting failed needs.
+        const post = fixture.store.post({
+          channel: "dev",
+          text: "thread to promote",
+          author: {
+            by: { actor: "alice", principal: "alice", profile: null },
+            view: {
+              kind: "agent",
+              handle: "alice",
+              name: "Alice",
+              avatar: null,
+            },
+          },
+        });
+        if (!post.ok) throw new Error("fixture post failed");
+        const postId = post.value.id;
+        await refuses(
+          routes.createTask(caller, { re: postId, needs: [postId] }, signal()),
+          400,
+          "invalid_needs",
+        );
+        await refuses(
+          routes.createTask(
+            caller,
+            { re: postId, needs: [canceled] },
+            signal(),
+          ),
+          400,
+          "invalid_needs",
+        );
+        const promoted = await routes.createTask(
+          caller,
+          { re: postId, needs: [toFail], for: "alice" },
+          signal(),
+        );
+        expect(promoted.task.task).toMatchObject({
+          state: "waiting",
+          needs: [toFail],
+          for: "alice",
+        });
       } finally {
         fixture.close();
       }
@@ -942,6 +1002,42 @@ for (const kind of ["memory", "file"] as const) {
           routes.createdTasks(caller, { id: "batch-absent" }, signal()),
           404,
           "batch_not_found",
+        );
+
+        // Request hash mismatch on createdTasks or createTasks returns 409 duplicate_id.
+        const hashed = await routes.createTasks(
+          caller,
+          {
+            channel: "dev",
+            id: "batch-hashed",
+            request: "req-1",
+            tasks: [{ text: "hashed one" }],
+          },
+          signal(),
+        );
+        expect(hashed.tasks.length).toBe(1);
+        await refuses(
+          routes.createdTasks(
+            caller,
+            { id: "batch-hashed", request: "req-2" },
+            signal(),
+          ),
+          409,
+          "duplicate_id",
+        );
+        await refuses(
+          routes.createTasks(
+            caller,
+            {
+              channel: "dev",
+              id: "batch-hashed",
+              request: "req-2",
+              tasks: [{ text: "hashed two" }],
+            },
+            signal(),
+          ),
+          409,
+          "duplicate_id",
         );
 
         const before = store.tasksByState().length;
@@ -1218,6 +1314,33 @@ for (const kind of ["memory", "file"] as const) {
           400,
           "invalid_request",
         );
+
+        // Latest returns the trailing `limit` tasks ordered oldest-to-newest activity (latest last).
+        const t1 = await makeTask(fixture, "latest-1");
+        const t2 = await makeTask(fixture, "latest-2");
+        const t3 = await makeTask(fixture, "latest-3");
+        fixture.store.reply({
+          channel: "dev",
+          thread: t1,
+          after: null,
+          text: "reply bumps t1",
+          author: {
+            by: { actor: "alice", principal: "alice", profile: null },
+            view: {
+              kind: "agent",
+              handle: "alice",
+              name: "Alice",
+              avatar: null,
+            },
+          },
+        });
+        const top2 = await routes.tasks(
+          caller,
+          { channel: "dev", state: "all", latest: true, limit: 2 },
+          signal(),
+        );
+        expect(top2.tasks.map((one) => one.message.id)).toEqual([t3, t1]);
+        expect(top2.tasks.map((one) => one.message.id)).not.toContain(t2);
       } finally {
         fixture.close();
       }
@@ -1320,6 +1443,41 @@ describe("the tasks routes across a restart", () => {
       reopened.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("createTask with met needs and claim succeeds in one turn", async () => {
+    const fixture = makeFixture("memory");
+    try {
+      const caller = adaCaller();
+      const routes = createTasksRoutes(fixture.store, {});
+      const dep = await makeTask(fixture, "dep");
+      const depClaim = await routes.claimTask(
+        caller,
+        { id: dep, lease: 60 },
+        signal(),
+      );
+      await routes.completeTask(
+        caller,
+        { id: dep, epoch: depClaim.claim.epoch, token: depClaim.claim.token },
+        signal(),
+      );
+
+      const made = await routes.createTask(
+        caller,
+        {
+          channel: "dev",
+          text: "child",
+          needs: [dep],
+          claim: true,
+          lease: 60,
+        },
+        signal(),
+      );
+      expect(made.task.task?.state).toBe("claimed");
+      expect(made.claim).toBeDefined();
+    } finally {
+      fixture.close();
     }
   });
 });
