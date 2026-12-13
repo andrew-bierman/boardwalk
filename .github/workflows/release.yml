@@ -1,5 +1,6 @@
 name: release
 
+# Keep matching release tag pushes enabled even while private.
 on:
   push:
     tags: ["v*"]
@@ -10,6 +11,7 @@ permissions:
 
 jobs:
   publish:
+    if: ${{ toJSON(github.event.repository.private) == 'false' || (github.event_name == 'push' && github.ref_type == 'tag') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
