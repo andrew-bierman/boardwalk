@@ -10,6 +10,16 @@ bun add board-cloudflare @vercel/board
 
 ## Quickstart (Worker Template)
 
+Import `cf` from `board-cloudflare` and export `BoardBackendDO` from `board-cloudflare/do` in your Worker entrypoint:
+
+```ts
+import { board } from "@vercel/board";
+import { cf } from "board-cloudflare";
+import { BoardBackendDO } from "board-cloudflare/do";
+
+export { BoardBackendDO };
+```
+
 The repository includes a ready-to-run Cloudflare Worker in [`templates/worker/`](./templates/worker/):
 
 - [`templates/worker/wrangler.jsonc`](./templates/worker/wrangler.jsonc) binds `BOARD` to `BoardBackendDO` with a SQLite Durable Object migration (`new_sqlite_classes`).

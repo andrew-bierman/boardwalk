@@ -51,11 +51,11 @@ node -e 'const [pack] = require(process.argv[1]); for (const file of pack.files)
 ```
 
 Confirm each command exits successfully, both receipts report `"ok": true`,
-and the two `dist/` entries exist on disk. Compare the printed package paths
+and the `dist/` entries exist on disk (`index.js`, `index.d.ts`, `do.js`, `do.d.ts`, and any shared chunk). Compare the printed package paths
 with the `exports` and `files` in [`package.json`](../package.json). The
-report must contain all eight paths.
+report must contain all required paths:
 
-- `dist/index.js` and `dist/index.d.ts`
+- `dist/index.js`, `dist/index.d.ts`, `dist/do.js`, `dist/do.d.ts` (plus any shared `dist/*.js` chunk)
 - `package.json`, `README.md`, and `LICENSE`
 - `templates/worker/src/index.ts`, `templates/worker/tsconfig.json`, and
   `templates/worker/wrangler.jsonc`
@@ -66,7 +66,7 @@ start with `.dev.vars` or `.env`. To exercise the exclusions, use a disposable
 copy of the built checkout. Add dummy files at `.wrangler/state/local`,
 `.dev.vars`, `.dev.vars.staging`, `.env`, `.env.staging`, `.env.local`, and
 `.env.staging.local` inside `templates/worker/`. Repeat the pack inspection and
-confirm that all eight required paths remain and every dummy path is absent.
+confirm that all required paths remain and every dummy path is absent.
 
 From the same shell, bundle the Worker using the installed Wrangler CLI and the
 template's working directory and config.
