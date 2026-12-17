@@ -391,8 +391,12 @@ export class BoardStore {
               state === "failed" ||
               state === "canceled";
             const record = this.taskRecordOf(taskRow);
-            const editor = input.principal ?? input.actor;
-            if (!finished && editor !== record.owner) {
+            const isOwner =
+              input.principal !== undefined &&
+              input.actor === input.principal &&
+              input.principal === record.owner;
+            const isCreatorProfile = input.actor === record.by;
+            if (!finished && !isOwner && !isCreatorProfile) {
               const reason = "root message edited";
               tx.run(
                 "UPDATE task_state SET state = 'blocked', epoch = epoch + 1, claim_token = NULL, claim_until = NULL, claim_holder = NULL, data = ? WHERE message_id = ?",

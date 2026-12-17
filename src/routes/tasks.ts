@@ -461,10 +461,20 @@ function ensureWord(
 }
 
 /** Who the task is for: an actor of its owner's, or null for anyone who may. */
-function ensureFor(forWho: string | null | undefined): string | null {
+function ensureFor(
+  forWho: string | null | undefined,
+  owner: string,
+): string | null {
   if (forWho === undefined || forWho === null) return null;
   if (forWho.trim().length === 0)
     throw badRequest("for: name an actor, or null");
+  if (
+    forWho !== owner &&
+    !forWho.startsWith(`${owner}+`) &&
+    !forWho.startsWith(`${owner}:`)
+  ) {
+    throw badRequest("for: actor must belong to the task's owner");
+  }
   return forWho;
 }
 
@@ -734,7 +744,7 @@ export function createTasksRoutes(
           input.needs ?? [],
           target.value.id,
         );
-        const forWho = ensureFor(input.for ?? null);
+        const forWho = ensureFor(input.for ?? null, identity.principalId);
         const leaseSeconds = claiming ? leaseOrThrow(input.lease) : 0;
         if (claiming) {
           for (const ref of needs) {
@@ -775,7 +785,7 @@ export function createTasksRoutes(
       const claiming = input.claim === true;
       if (claiming) ensureClaimPermission(identity, channel);
       const needs = checkedNeeds(identity, input.needs ?? [], null);
-      const forWho = ensureFor(input.for ?? null);
+      const forWho = ensureFor(input.for ?? null, identity.principalId);
       const leaseSeconds = claiming ? leaseOrThrow(input.lease) : 0;
       // A claim lands in the same write or not at all: a task that would
       // wait for what it needs can't be claimed, so nothing is made.
@@ -935,7 +945,7 @@ export function createTasksRoutes(
         for (const ref of refs) {
           if (ref.kind === "id") checkNeed(identity, ref.ref);
         }
-        ensureFor(entry.for ?? null);
+        ensureFor(entry.for ?? null, identity.principalId);
       });
 
       const made = store.createTasks({
@@ -948,7 +958,7 @@ export function createTasksRoutes(
           text: entry.text,
           labels: entry.labels,
           noSync: entry.noSync ?? false,
-          for: ensureFor(entry.for ?? null),
+          for: ensureFor(entry.for ?? null, identity.principalId),
           needs: (refsOf[at] ?? []).map((ref) =>
             ref.kind === "id"
               ? { kind: "id" as const, ref: ref.ref }
@@ -1297,7 +1307,7 @@ export function createTasksRoutes(
       if (entry.task.state === "completed" || entry.task.state === "canceled") {
         throw conflictError("task_finished", "the task is finished");
       }
-      const forWho = ensureFor(input.for);
+      const forWho = ensureFor(input.for, entry.task.owner);
       const assigned = store.assignTask(input.id, { for: forWho });
       if (!assigned.ok) throw refusalToError(assigned.refusal);
       return { task: viewOf(assigned.value) };
