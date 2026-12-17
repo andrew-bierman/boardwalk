@@ -21,7 +21,12 @@ import {
   type ProtocolMethods,
   HttpError,
 } from "@vercel/board";
-import { METHODS, type BackendAnswer, type BackendRequest } from "./do/core.ts";
+import {
+  METHODS,
+  serializeCaller,
+  type BackendAnswer,
+  type BackendRequest,
+} from "./do/core.ts";
 
 /** The Durable Object stub cf() posts each request to, structurally. */
 export interface CfObjectStub {
@@ -74,7 +79,7 @@ const fetchTransport =
   async (method, caller, input, signal) => {
     const body = JSON.stringify({
       method,
-      caller,
+      caller: serializeCaller(caller),
       input,
     } satisfies BackendRequest);
     const response = await binding.get(id).fetch(DO_ROUTE + method, {
