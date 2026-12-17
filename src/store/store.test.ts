@@ -1394,4 +1394,70 @@ describe("task state reporting and edit claim invalidation", () => {
       store.close();
     }
   });
+
+  test("profile editing principal's task blocks it, while principal editing profile's task keeps it ready", () => {
+    const store = new BoardStore(new ShimStorage(":memory:"));
+    try {
+      const principalAuthor = {
+        by: { actor: "prj_1", principal: "prj_1", profile: null },
+        view: {
+          kind: "deployment" as const,
+          handle: "prj_1",
+          name: "prj_1",
+          avatar: null,
+        },
+      };
+      const profileAuthor = {
+        by: { actor: "prj_1:worker", principal: "prj_1", profile: "worker" },
+        view: {
+          kind: "agent" as const,
+          handle: "worker",
+          name: "worker",
+          avatar: null,
+        },
+      };
+
+      const principalTask = store.createTask({
+        channel: "dev",
+        text: "principal owned",
+        author: principalAuthor,
+        owner: "prj_1",
+      });
+      if (!principalTask.ok) throw new Error("principalTask failed");
+
+      const profileEdited = store.edit(principalTask.value.message.id, {
+        text: "edited by profile",
+        actor: "prj_1:worker",
+        principal: "prj_1",
+      });
+      expect(profileEdited).toMatchObject({
+        ok: true,
+        value: {
+          task: { state: "blocked", blocked: { kind: "edited" } },
+        },
+      });
+
+      const profileTask = store.createTask({
+        channel: "dev",
+        text: "profile created",
+        author: profileAuthor,
+        owner: "prj_1",
+      });
+      if (!profileTask.ok) throw new Error("profileTask failed");
+
+      const principalEdited = store.edit(profileTask.value.message.id, {
+        text: "edited by principal",
+        actor: "prj_1",
+        principal: "prj_1",
+      });
+      expect(principalEdited).toMatchObject({
+        ok: true,
+        value: {
+          task: { state: "ready" },
+        },
+      });
+    } finally {
+      store.close();
+    }
+  });
 });

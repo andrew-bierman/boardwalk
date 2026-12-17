@@ -3,9 +3,9 @@ name: ci
 # Public CI runs on all refs. Private CI runs on main pushes and manual runs.
 on:
   push:
-    paths-ignore: ['**.md', 'docs/**']
+    paths-ignore: ["**.md", "docs/**"]
   pull_request:
-    paths-ignore: ['**.md', 'docs/**']
+    paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
 
 concurrency:

@@ -4,6 +4,7 @@ import { cf } from "../src/cf.ts";
 import { createBackend } from "../src/backend.ts";
 import {
   handleBackendRequest,
+  serializeCaller,
   type BackendAnswer,
   type BackendRequest,
 } from "../src/do/core.ts";
@@ -19,7 +20,7 @@ const coreTransport = (): CfTransport => {
   const backend = createBackend();
   return async (method, caller, input) => {
     const request = JSON.parse(
-      JSON.stringify({ method, caller, input }),
+      JSON.stringify({ method, caller: serializeCaller(caller), input }),
     ) as BackendRequest;
     const answer = await handleBackendRequest(backend, request);
     return JSON.parse(JSON.stringify(answer)) as BackendAnswer;
@@ -77,6 +78,58 @@ describe("cf() proxies the protocol over the DO boundary", () => {
     expect(page.messages.some((message) => message.text === "hello")).toBe(
       true,
     );
+  });
+
+  test("authenticated HTTP requests preserve VerifiedCaller access and expiresAt across JSON", async () => {
+    const proxy = cf(fakeBinding(), {
+      name: "dev",
+      transport: coreTransport(),
+    });
+    const expiresAt = new Date("2027-01-01T00:00:00.000Z");
+    const team = board({
+      backend: proxy,
+      url: "https://board.test",
+      authenticate: (request) => {
+        if (request.headers.get("authorization") !== "Bearer secret") {
+          return new Response("unauthorized", { status: 401 });
+        }
+        return {
+          id: "vercel:user:alice",
+          kind: "person",
+          handle: "alice",
+          expiresAt,
+        };
+      },
+    });
+
+    const meRes = await team.fetch(
+      new Request("https://board.test/me", {
+        headers: { authorization: "Bearer secret" },
+      }),
+    );
+    expect(meRes.status).toBe(200);
+    const meBody = (await meRes.json()) as {
+      handle: string;
+      expiresAt: string | null;
+      can: Record<string, string[]>;
+    };
+    expect(meBody.handle).toBe("alice");
+    expect(meBody.expiresAt).toBe(expiresAt.toISOString());
+    expect(meBody.can["*"]).toContain("post");
+
+    const narrowedRes = await team.fetch(
+      new Request("https://board.test/me", {
+        headers: {
+          authorization: "Bearer secret",
+          "x-board-can": "dev/=read",
+        },
+      }),
+    );
+    expect(narrowedRes.status).toBe(200);
+    const narrowedBody = (await narrowedRes.json()) as {
+      can: Record<string, string[]>;
+    };
+    expect(narrowedBody.can["dev/"]).toEqual(["read"]);
   });
 });
 

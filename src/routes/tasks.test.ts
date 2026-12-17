@@ -744,22 +744,53 @@ for (const kind of ["memory", "file"] as const) {
         expect(reopened.task.task).toMatchObject({ state: "ready" });
         await routes.reopenTask(caller, { id: failed }, signal());
 
-        // Assign hands a task to one actor, and back to the pool.
+        // Assign hands a task to one of its owner's actors, and back to the pool.
         const assigned = await makeTask(fixture, "to assign");
+        await refuses(
+          routes.assignTask(
+            caller,
+            { id: assigned, for: "agent:bob" },
+            signal(),
+          ),
+          400,
+          "invalid_request",
+        );
         await routes.assignTask(
           caller,
-          { id: assigned, for: "agent:bob" },
+          { id: assigned, for: "prj_run:worker" },
           signal(),
         );
-        expect(taskOf(fixture, assigned)?.for).toBe("agent:bob");
-        const bobsClaim = await claimTask(fixture, assigned, {
+        expect(taskOf(fixture, assigned)?.for).toBe("prj_run:worker");
+        const workerCaller: VerifiedCaller = {
+          ...adaCaller(),
+          identity: {
+            ...adaCaller().identity,
+            author: {
+              actor: "prj_run:worker",
+              principal: "prj_run",
+              profile: "worker",
+            },
+            actor: {
+              id: "prj_run:worker",
+              kind: "agent",
+              handle: "worker",
+              name: "worker",
+              avatar: null,
+            },
+          },
+        };
+        const workersClaim = await claimTask(fixture, assigned, {
           lease: 60,
-          caller: bobCaller(),
+          caller: workerCaller,
         });
-        expect(bobsClaim.epoch).toBe(1);
+        expect(workersClaim.epoch).toBe(1);
         await routes.releaseTask(
-          bobCaller(),
-          { id: assigned, epoch: bobsClaim.epoch, token: bobsClaim.token },
+          workerCaller,
+          {
+            id: assigned,
+            epoch: workersClaim.epoch,
+            token: workersClaim.token,
+          },
           signal(),
         );
         const pooled = await routes.assignTask(
@@ -898,13 +929,13 @@ for (const kind of ["memory", "file"] as const) {
         );
         const promoted = await routes.createTask(
           caller,
-          { re: postId, needs: [toFail], for: "alice" },
+          { re: postId, needs: [toFail], for: "prj_run:alice" },
           signal(),
         );
         expect(promoted.task.task).toMatchObject({
           state: "waiting",
           needs: [toFail],
-          for: "alice",
+          for: "prj_run:alice",
         });
       } finally {
         fixture.close();

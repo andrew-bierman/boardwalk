@@ -14,6 +14,7 @@ import {
   type Method,
   HttpError,
 } from "@vercel/board";
+import { compileAccess, type Access } from "@vercel/board/access";
 import { createBackend } from "../backend.ts";
 import type { SqlRow, Storage } from "../storage/interface.ts";
 
@@ -95,6 +96,53 @@ export interface BackendRequest {
   input: unknown;
 }
 
+type AccessSummary = ReturnType<Access["summary"]>;
+
+/** Prepares a Caller for JSON transport across the Worker→DO boundary. */
+export function serializeCaller(caller: Caller): Caller {
+  if (!("identity" in caller)) return caller;
+  const { principal } = caller.identity;
+  const accessSummary =
+    typeof principal.access?.summary === "function"
+      ? principal.access.summary()
+      : principal.access;
+  return {
+    ...caller,
+    identity: {
+      ...caller.identity,
+      principal: {
+        ...principal,
+        access: accessSummary as unknown as Access,
+      },
+    },
+  };
+}
+
+/** Restores non-JSON fields on a VerifiedCaller (Access methods and Date expiresAt). */
+export function rehydrateCaller(caller: Caller): Caller {
+  if (!("identity" in caller)) return caller;
+  const { principal } = caller.identity;
+  const access =
+    typeof principal.access?.can === "function"
+      ? principal.access
+      : compileAccess((principal.access ?? {}) as unknown as AccessSummary);
+  const expiresAt =
+    typeof principal.expiresAt === "string"
+      ? new Date(principal.expiresAt)
+      : principal.expiresAt;
+  return {
+    ...caller,
+    identity: {
+      ...caller.identity,
+      principal: {
+        ...principal,
+        access,
+        expiresAt,
+      },
+    },
+  };
+}
+
 /** A backend method's failure, serialized: HttpError's exact semantics, flat. */
 export interface ErrorAnswer {
   ok: false;
@@ -142,7 +190,11 @@ export async function handleBackendRequest(
   try {
     return {
       ok: true,
-      output: await handler(request.caller, request.input, signal),
+      output: await handler(
+        rehydrateCaller(request.caller),
+        request.input,
+        signal,
+      ),
     };
   } catch (error) {
     if (error instanceof HttpError) {
