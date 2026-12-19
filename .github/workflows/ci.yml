@@ -1,6 +1,6 @@
 name: ci
 
-# Public CI runs on all refs. Private CI runs on main pushes and manual runs.
+# Public CI runs on all refs. Private CI runs on same-repo PRs, main pushes, and manual runs.
 on:
   push:
     paths-ignore: ["**.md", "docs/**"]
@@ -14,10 +14,13 @@ concurrency:
 
 jobs:
   gates:
-    if: ${{ toJSON(github.event.repository.private) == 'false' || (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) }}
-    runs-on: ubuntu-latest
+    if: ${{ toJSON(github.event.repository.private) == 'false' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) }}
+    runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
