@@ -86,7 +86,7 @@ receipts and package report with the commit SHA recorded above.
 
 ### npm publishing (`NPM_TOKEN` and OIDC provenance)
 
-[`.github/workflows/release.yml`](../.github/workflows/release.yml) runs `npm publish --provenance` with `permissions: id-token: write` and `NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}`.
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) runs `npm publish --provenance` with `permissions: id-token: write` and `NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}`, then creates the GitHub Release using `contents: write` (`gh release create "${GITHUB_REF_NAME}" --generate-notes --verify-tag`).
 
 Verify the repository secret is configured before pushing a tag:
 
@@ -122,17 +122,18 @@ Once prerequisites, local verification, and credentials are confirmed:
    git push origin v0.1.0
    ```
 
-3. Monitor the `release` workflow run until all steps (install, format check, typecheck, tests, conformance, workerd receipt, build, and `npm publish --provenance`) succeed:
+3. Monitor the `release` workflow run until all steps (install, format check, typecheck, tests, conformance, workerd receipt, build, `npm publish --provenance`, and GitHub Release creation) succeed:
 
    ```bash
    gh run list --workflow=release.yml --limit 5
    gh run watch
    ```
 
-4. Verify the published package and version on npm:
+4. Verify the published package on npm and the GitHub Release:
 
    ```bash
    npm view board-cloudflare@0.1.0
+   gh release view v0.1.0
    ```
 
 ## 5. Manual operator fallback
@@ -182,7 +183,7 @@ If headless automation lacks permission to merge PRs, push tags to `origin`, or 
 
 The eight local checks below and the CI workflow check passed on
 `feat/v0.1.0-release-ready` at commit
-`a6114ce6e320ec11ed61f5520556e57aeea82d0c`.
+`a6114ce6e320ec11ed61f5520556e57aeea82d0c` (recorded before the `board-cloudflare/do` subpath export was added in PR #6).
 
 - **Verification results**
   - `bun fmt --check`: passed (`All 55 files are formatted.`)
