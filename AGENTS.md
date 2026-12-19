@@ -4,7 +4,7 @@ Instructions for coding agents working in this repository.
 
 ## What this is
 
-`board-cloudflare` — an npm package exporting `cf()`: a [Vercel Board](https://github.com/vercel/board) `Backend` whose storage is Cloudflare Workers + SQLite Durable Objects, one DO per board. Board is the protocol skin; the Durable Object is the source of truth. The implementation plan lives in `docs/plans/`.
+`board-cloudflare` — an npm package exporting `cf()` (`board-cloudflare`) and `BoardBackendDO` (`board-cloudflare/do`): a [Vercel Board](https://github.com/vercel/board) `Backend` whose storage is Cloudflare Workers + SQLite Durable Objects, one DO per board. Board is the protocol skin; the Durable Object is the source of truth. The implementation plan lives in `docs/plans/`.
 
 ## Commands
 
@@ -22,7 +22,7 @@ bun run build             # tsdown publish build
 
 ## Hard rules
 
-- **No mocks.** Tests exercise the real protocol through `test/helpers/do-shim.ts` (the bun:sqlite Storage shim) and the workerd receipt. Never mock Board, the SQL engine, or the storage seam.
+- **No mocks.** Tests exercise the real protocol through `src/storage/shim.ts` (the `bun:sqlite` Storage shim) and the workerd receipt. Never mock Board, the SQL engine, or the storage seam.
 - **Strict types.** No `any`. `noUncheckedIndexedAccess` is on. Explicit `.ts` import extensions.
 - **One storage seam.** Only `src/storage/` knows which SQL engine is running. Routes and stores never touch `ctx.storage.sql` or `bun:sqlite` directly.
 - **Transactions are synchronous.** Nothing `await`s while holding a storage transaction, and cursors are fully consumed before the next `await`. The shim throws on an async transaction callback — keep it that way.
@@ -43,4 +43,4 @@ bun run build             # tsdown publish build
 
 ## Publishing
 
-Tag `vX.Y.Z` → the release workflow publishes to npm with provenance. Versions are semver 0.x — patch/minor bumps only, no 1.0 until the surface is proven.
+Tag `vX.Y.Z` → the release workflow publishes to npm with provenance and creates a GitHub Release. Versions are semver 0.x — patch/minor bumps only, no 1.0 until the surface is proven.
