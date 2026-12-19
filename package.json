@@ -29,6 +29,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./do": {
+      "types": "./dist/do.d.ts",
+      "import": "./dist/do.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [

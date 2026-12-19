@@ -1,9 +1,15 @@
 import { defineConfig } from "tsdown";
 
 export default defineConfig({
-  entry: ["src/index.ts"],
+  entry: {
+    index: "src/index.ts",
+    do: "src/do/board-do.ts",
+  },
   format: "esm",
   dts: true,
   clean: true,
   fixedExtension: false,
+  deps: {
+    neverBundle: ["cloudflare:workers"],
+  },
 });

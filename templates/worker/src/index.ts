@@ -4,8 +4,10 @@
 // a deploy without a real credential is a board nobody can write to, not one
 // everybody can.
 import { board } from "@vercel/board";
-// The package's own source while board-cloudflare is unreleased. Once it is on
-// npm this line becomes: import { cf } from "board-cloudflare";
+// The package's own source while running in-repo tests/receipts. Once
+// installed from npm, replace both relative imports with:
+//   import { cf } from "board-cloudflare";
+//   import { BoardBackendDO } from "board-cloudflare/do";
 import { cf } from "../../../src/index.ts";
 // The Durable Object class wrangler needs exported from the main module.
 import { BoardBackendDO } from "../../../src/do/board-do.ts";
