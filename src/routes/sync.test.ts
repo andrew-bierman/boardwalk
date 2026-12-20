@@ -411,6 +411,157 @@ describe("sync routes", () => {
     );
   });
 
+  test("replaying an import id refuses foreign origin prefixes and cannot overwrite another message's sync_find", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const firstId = await importRoot(fx, {
+      id: "import-first",
+      origin: {
+        channel: "conformance:run",
+        thread: "conformance:run:first",
+        subthread: null,
+        message: "1",
+        context: null,
+      },
+    });
+    const secondId = await importRoot(fx, {
+      id: "import-second",
+      origin: {
+        channel: "conformance:run",
+        thread: "conformance:run:second",
+        subthread: null,
+        message: "1",
+        context: null,
+      },
+    });
+    const replyA = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      re: firstId,
+      text: "reply A",
+      noSync: true,
+      id: "import-reply-a",
+      origin: {
+        channel: "conformance:run",
+        thread: "conformance:run:first",
+        subthread: null,
+        message: "2",
+        context: null,
+      },
+    });
+    const replyB = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      re: firstId,
+      text: "reply B",
+      noSync: true,
+      id: "import-reply-b",
+      origin: {
+        channel: "conformance:run",
+        thread: "conformance:run:first",
+        subthread: null,
+        message: "3",
+        context: null,
+      },
+    });
+    expect(replyA.message).not.toBeNull();
+    expect(replyB.message).not.toBeNull();
+
+    // Replaying an existing client id with a foreign origin prefix is refused with 400.
+    for (const badOrigin of [
+      {
+        channel: "other:run",
+        thread: "conformance:run:first",
+        subthread: null,
+        message: "1",
+        context: null,
+      },
+      {
+        channel: "conformance:run",
+        thread: "other:run:hijack",
+        subthread: null,
+        message: "1",
+        context: null,
+      },
+      {
+        channel: "conformance:run",
+        thread: "conformance:run:first",
+        subthread: "other:run:sub",
+        message: "1",
+        context: null,
+      },
+    ]) {
+      await refuses(
+        fx.routes.syncImport(fx.caller, {
+          op: "post",
+          author,
+          from: "conformance",
+          channel: "dev",
+          text: "foreign replay",
+          noSync: true,
+          id: "import-first",
+          origin: badOrigin,
+        }),
+        400,
+        "invalid_request",
+      );
+    }
+
+    // Replaying firstId's client id with secondId's already-synced external thread/message
+    // returns firstId idempotently without overwriting secondId's sync_find mapping.
+    const crossThreadReplay = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      channel: "dev",
+      text: "cross-thread replay",
+      noSync: true,
+      id: "import-first",
+      origin: {
+        channel: "conformance:run",
+        thread: "conformance:run:second",
+        subthread: null,
+        message: "1",
+        context: null,
+      },
+    });
+    expect(crossThreadReplay.message).toBe(firstId);
+    expect(
+      await fx.routes.syncFind(fx.caller, {
+        thread: "conformance:run:second",
+        message: "1",
+      }),
+    ).toEqual({ thread: secondId, message: secondId });
+
+    // Replaying replyA's client id with replyB's external message in the same thread
+    // cannot overwrite replyB's sync_find mapping either.
+    const sameThreadReplay = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      re: firstId,
+      text: "same-thread replay",
+      noSync: true,
+      id: "import-reply-a",
+      origin: {
+        channel: "conformance:run",
+        thread: "conformance:run:first",
+        subthread: null,
+        message: "3",
+        context: null,
+      },
+    });
+    expect(sameThreadReplay.message).toBe(replyA.message);
+    expect(
+      await fx.routes.syncFind(fx.caller, {
+        thread: "conformance:run:first",
+        message: "3",
+      }),
+    ).toEqual({ thread: firstId, message: replyB.message });
+  });
+
   test("an import edits and deletes by its origin", async () => {
     const fx = makeFixture();
     await registerSync(fx);
