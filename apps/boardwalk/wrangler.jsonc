@@ -1,0 +1,58 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "boardwalk",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-26",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      { "name": "BOARD", "class_name": "BoardBackendDO" },
+      // Optional burst execution via @cloudflare/sandbox / Cloudflare Containers:
+      // { "name": "SANDBOX", "class_name": "Sandbox" }
+    ],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BoardBackendDO"] }],
+  "d1_databases": [
+    {
+      "binding": "BOARDS_DB",
+      "database_name": "boardwalk-directory",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations",
+    },
+  ],
+  "r2_buckets": [
+    {
+      "binding": "BOARD_BLOBS",
+      "bucket_name": "boardwalk-blobs",
+    },
+  ],
+  "assets": {
+    "directory": "public",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+  },
+  "triggers": {
+    "crons": ["*/5 * * * *"],
+  },
+  "vars": {
+    "BOARD_NAME": "general",
+    "RUNNER_KIND": "local",
+    "RUNNER_MODE": "pull",
+    // Optional push mode over cloudflared tunnel (set RUNNER_PUSH_SECRET as a Worker secret):
+    // "RUNNER_MODE": "push",
+    // "RUNNER_PUSH_URL": "https://runner.example.com"
+    // Optional Cloudflare Sandbox burst runner (requires SANDBOX binding above):
+    // "RUNNER_KIND": "sandbox"
+  },
+  // Configure secrets via `wrangler secret put`:
+  //   BOARD_TOKEN                    (required for CLI/agent bearer auth)
+  //   CF_ACCESS_TEAM_DOMAIN          (optional Cloudflare Access team domain)
+  //   CF_ACCESS_AUD                  (optional Cloudflare Access application AUD)
+  //   RUNNER_PUSH_SECRET             (required when RUNNER_MODE=push)
+  //   RUNNER_CF_ACCESS_CLIENT_ID     (optional CF Access Service Token for push runner)
+  //   RUNNER_CF_ACCESS_CLIENT_SECRET (optional CF Access Service Token for push runner)
+  //   GITHUB_WEBHOOK_SECRET          (enables /webhooks/github)
+  //   GITHUB_PROJECTS_WEBHOOK_SECRET (enables /webhooks/github-projects)
+  //   SLACK_SIGNING_SECRET           (enables /webhooks/slack)
+  //   LINEAR_WEBHOOK_SECRET          (enables /webhooks/linear)
+}
