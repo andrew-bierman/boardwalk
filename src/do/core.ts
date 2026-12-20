@@ -162,23 +162,67 @@ const isMethod = (value: unknown): value is Method =>
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+const isAccessPayload = (value: unknown): boolean => {
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    if (typeof (value as { can?: unknown }).can === "function") return true;
+    for (const entry of Object.values(value)) {
+      if (
+        !Array.isArray(entry) ||
+        !entry.every((item) => typeof item === "string")
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+};
+
+const isExpiresAt = (value: unknown): boolean =>
+  value === null ||
+  (value instanceof Date && Number.isFinite(value.getTime())) ||
+  (typeof value === "string" && Number.isFinite(Date.parse(value)));
+
+const isValidCaller = (value: unknown): value is Caller => {
+  if (!isPlainRecord(value)) return false;
+  if (!isPlainRecord(value.origin)) return false;
+  if (Object.hasOwn(value, "identity")) {
+    const identity = value.identity;
+    if (!isPlainRecord(identity)) return false;
+    const { principal, actor, author } = identity;
+    if (
+      !isPlainRecord(principal) ||
+      !isPlainRecord(actor) ||
+      !isPlainRecord(author)
+    ) {
+      return false;
+    }
+    if (
+      typeof principal.id !== "string" ||
+      typeof principal.handle !== "string"
+    ) {
+      return false;
+    }
+    if (!isExpiresAt(principal.expiresAt)) return false;
+    if (!isAccessPayload(principal.access)) return false;
+    return true;
+  }
+  if (!Object.hasOwn(value, "self")) return false;
+  if (value.self !== null && typeof value.self !== "string") return false;
+  if (value.can !== undefined && typeof value.can !== "string") return false;
+  return true;
+};
+
 /**
  * Whether an unknown decoded JSON value has the wire shape of a boundary
- * request: a plain object with a string `method` and an object `caller`.
- * Unknown `method` names still pass so the handler answers 501 `not_supported`.
+ * request: a plain object with a string `method` and a structurally valid
+ * `caller`. Unknown `method` names still pass so the handler answers 501
+ * `not_supported`.
  */
 export function isBackendRequest(value: unknown): value is BackendRequest {
   if (!isPlainRecord(value)) return false;
   if (typeof value.method !== "string") return false;
-  if (!isPlainRecord(value.caller)) return false;
-  if ("identity" in value.caller) {
-    if (
-      !isPlainRecord(value.caller.identity) ||
-      !isPlainRecord(value.caller.identity.principal)
-    ) {
-      return false;
-    }
-  }
+  if (!isValidCaller(value.caller)) return false;
   return true;
 }
 
@@ -221,14 +265,21 @@ export async function handleBackendRequest(
       message: `this backend keeps nothing here, so ${String(request.method)} is refused`,
     };
   }
+  let caller: Caller;
+  try {
+    caller = rehydrateCaller(request.caller);
+  } catch {
+    return {
+      ok: false,
+      status: 400,
+      code: "invalid_request",
+      message: "invalid caller access",
+    };
+  }
   try {
     return {
       ok: true,
-      output: await handler(
-        rehydrateCaller(request.caller),
-        request.input,
-        signal,
-      ),
+      output: await handler(caller, request.input, signal),
     };
   } catch (error) {
     if (error instanceof HttpError) {
@@ -242,8 +293,12 @@ export async function handleBackendRequest(
       if (error.retryAfter !== undefined) answer.retryAfter = error.retryAfter;
       return answer;
     }
-    const message = error instanceof Error ? error.message : String(error);
-    return { ok: false, status: 500, code: "internal", message };
+    return {
+      ok: false,
+      status: 500,
+      code: "internal",
+      message: "internal backend error",
+    };
   }
 }
 
