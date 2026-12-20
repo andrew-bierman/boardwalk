@@ -38,12 +38,21 @@ export type {
   BoardWorkerEnv,
   MultiBoardHandlerOptions,
 } from "./multi-board.ts";
-export { dataKey, MemoryBlobStore, R2BlobStore } from "./storage/blob.ts";
+export {
+  BlobChecksumError,
+  blobPrefixForId,
+  BlobSizeError,
+  dataKey,
+  MemoryBlobStore,
+  R2BlobStore,
+} from "./storage/blob.ts";
 export type {
   BlobHead,
   BlobObject,
+  BlobPutOptions,
   BlobStore,
   R2BucketLike,
   R2ObjectBodyLike,
   R2ObjectLike,
+  R2ObjectsLike,
 } from "./storage/blob.ts";

@@ -120,16 +120,12 @@ export interface ThreadsRoutesOptions {
   /** Returns pending schedules replying in `rootId` for ThreadView inclusion. */
   schedulesForThread?: (rootId: string) => ScheduleView[];
   /**
-   * Validates and prepares grant rewrites for an atomic channel rename;
-   * returns a hook invoked inside the rename transaction before commit.
+   * Resolves async context upfront and returns a synchronous hook invoked inside
+   * the rename transaction to validate and rewrite affected grants atomically.
    */
   prepareRename?: (
     caller: Caller,
-    rename: {
-      from: string;
-      to: string;
-      under: { from: boolean; to: boolean };
-    },
+    rename: { from: string; to: string },
   ) => Promise<(tx: Tx) => void>;
   /** Resolves caller-supplied attachment IDs into verified attachment views. */
   resolveAttachments?: (
@@ -552,25 +548,9 @@ export function createThreadsRoutes(
       if (from === to) {
         throw badRequest(`${from} is already its path`);
       }
-      if (store.channelView(from) === null) {
-        throw refusalToError({ code: "channel_not_found", path: from });
-      }
-      if (store.channelView(to) !== null) {
-        throw refusalToError({ code: "channel_exists", path: to });
-      }
-      let onBeforeCommit: ((tx: Tx) => void) | undefined;
-      if (options.prepareRename !== undefined) {
-        const paths = store.listChannelPaths();
-        const others = paths.filter((path) => path !== from && path !== to);
-        onBeforeCommit = await options.prepareRename(caller, {
-          from,
-          to,
-          under: {
-            from: others.some((path) => path.startsWith(`${from}/`)),
-            to: others.some((path) => path.startsWith(`${to}/`)),
-          },
-        });
-      }
+      const onBeforeCommit = options.prepareRename
+        ? await options.prepareRename(caller, { from, to })
+        : undefined;
       const renamed = store.renameChannel(
         from,
         to,

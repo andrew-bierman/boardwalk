@@ -9,7 +9,7 @@ import {
   type UploadTicket,
 } from "@vercel/board";
 import { accessOf } from "./events.ts";
-import { dataKey, type BlobStore } from "../storage/blob.ts";
+import { dataKey, sha256Hex, type BlobStore } from "../storage/blob.ts";
 import type { AttachmentsStore } from "../store/attachments-store.ts";
 import type { BoardStore } from "../store/store.ts";
 
@@ -25,6 +25,10 @@ export const MESSAGE_ATTACHMENTS_MAX = 10;
 const INVISIBLE_FORMAT = /[\p{Cf}\u2028\u2029]/u;
 const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
 const ATTACHMENT_ID = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$/;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+const SHA256_BASE64 = /^[A-Za-z0-9+/]{43}=$/;
+
+export { sha256Hex };
 
 export interface AttachmentsRoutesOptions {
   binding?: () => BoardBinding | null;
@@ -42,6 +46,11 @@ export type AttachmentsRoutes = Pick<
   ProtocolMethods,
   "upload" | "attachment" | "uploadStart" | "uploadFinish"
 > & {
+  /** Authorizes an attachment download and confirms blob existence via HEAD without opening a stream. */
+  attachmentMeta(
+    caller: Caller,
+    input: { id: string },
+  ): Promise<{ attachment: Attachment }>;
   resolveAttachments(
     caller: Caller,
     ids: readonly string[] | undefined,
@@ -54,8 +63,13 @@ export type AttachmentsRoutes = Pick<
   ): LinkView[] | undefined;
 };
 
-function principalIdOf(caller: Caller): string {
+/** Mirrors `selfIdentity` from `threads.ts` for consistent principal ownership across all caller kinds. */
+export function principalIdOf(caller: Caller): string {
   if ("identity" in caller) return caller.identity.principal.id;
+  const via = caller.origin.via;
+  if (via?.kind === "watcher") return `board:watch:${caller.self}`;
+  if (via?.kind === "middleware") return "board:middleware";
+  if (via?.kind === "engine") return "board:sync";
   return caller.self === null ? "board:client" : `board:client:${caller.self}`;
 }
 
@@ -87,17 +101,28 @@ function generateUploadToken(): string {
   return toBase64Url(buf);
 }
 
-/** Computes lowercase hex SHA-256 digest using Web Crypto. */
-export async function sha256Hex(data: Uint8Array): Promise<string> {
-  const copy = new Uint8Array(data.byteLength);
-  copy.set(data);
-  const digest = await crypto.subtle.digest("SHA-256", copy);
-  const bytes = new Uint8Array(digest);
-  let hex = "";
-  for (let i = 0; i < bytes.byteLength; i++) {
-    hex += bytes[i]!.toString(16).padStart(2, "0");
+/**
+ * Validates and normalizes an optional SHA-256 digest to 64 lowercase hex chars.
+ * Accepts 64 lowercase hex chars or standard 44-char base64 SHA-256 (per Board's UploadStartBody).
+ */
+export function normalizeSha256(raw: string | undefined): string | null {
+  if (raw === undefined) return null;
+  if (SHA256_HEX.test(raw)) return raw;
+  if (SHA256_BASE64.test(raw)) {
+    const binary = atob(raw);
+    if (binary.length === 32) {
+      let hex = "";
+      for (let i = 0; i < binary.length; i++) {
+        hex += binary.charCodeAt(i).toString(16).padStart(2, "0");
+      }
+      return hex;
+    }
   }
-  return hex;
+  throw new HttpError(
+    400,
+    "invalid_request",
+    "sha256 must be a 64-character lowercase hex or base64 SHA-256 digest",
+  );
 }
 
 /** Strips ASCII control characters (0x00-0x1F, 0x7F) from a filename segment. */
@@ -144,12 +169,21 @@ function attachmentNotFound(id: string): HttpError {
   return new HttpError(404, "attachment_not_found", `no attachment: ${id}`);
 }
 
+function noFiles(): HttpError {
+  return new HttpError(501, "no_files", "this board keeps no files");
+}
+
 export function createAttachmentsRoutes(
   store: AttachmentsStore,
-  blobs: BlobStore,
+  blobs: BlobStore | null,
   options: AttachmentsRoutesOptions = {},
 ): AttachmentsRoutes {
   const now = options.now ?? (() => Date.now());
+
+  const requireBlobs = (): BlobStore => {
+    if (blobs === null) throw noFiles();
+    return blobs;
+  };
 
   const isReadable = (
     caller: Caller,
@@ -169,6 +203,7 @@ export function createAttachmentsRoutes(
     ids: readonly string[] | undefined,
   ): Attachment[] => {
     if (ids === undefined || ids.length === 0) return [];
+    requireBlobs();
     const unique = [...new Set(ids)];
     if (unique.length > MESSAGE_ATTACHMENTS_MAX) {
       throw new HttpError(
@@ -276,6 +311,7 @@ export function createAttachmentsRoutes(
     resolveLinks,
 
     async upload(caller, input): Promise<Protocol["upload"]["output"]> {
+      const storeBlobs = requireBlobs();
       const access = accessOf(caller);
       if (!access.anywhere("post") && !access.anywhere("sync")) {
         throw new HttpError(
@@ -298,7 +334,10 @@ export function createAttachmentsRoutes(
       const type = mediaType(input.type);
       const id = generateAttachmentId();
       const sha256 = await sha256Hex(input.data);
-      await blobs.put(dataKey(id), input.data, type);
+      await storeBlobs.put(dataKey(id), input.data, type, {
+        sha256,
+        maxBytes: ATTACHMENT_BYTES_MAX,
+      });
       const record = store.putAttachment({
         id,
         name,
@@ -310,17 +349,31 @@ export function createAttachmentsRoutes(
       return { attachment: record.attachment };
     },
 
-    async attachment(
-      caller,
-      { id },
-    ): Promise<Protocol["attachment"]["output"]> {
+    async attachmentMeta(caller, { id }): Promise<{ attachment: Attachment }> {
+      const storeBlobs = requireBlobs();
       if (!ATTACHMENT_ID.test(id)) throw attachmentNotFound(id);
       const record = store.getAttachment(id);
       if (record === null) throw attachmentNotFound(id);
       if (!isReadable(caller, id, record.uploadedBy)) {
         throw attachmentNotFound(id);
       }
-      const found = await blobs.get(dataKey(id));
+      const head = await storeBlobs.head(dataKey(id));
+      if (head === null) throw attachmentNotFound(id);
+      return { attachment: record.attachment };
+    },
+
+    async attachment(
+      caller,
+      { id },
+    ): Promise<Protocol["attachment"]["output"]> {
+      const storeBlobs = requireBlobs();
+      if (!ATTACHMENT_ID.test(id)) throw attachmentNotFound(id);
+      const record = store.getAttachment(id);
+      if (record === null) throw attachmentNotFound(id);
+      if (!isReadable(caller, id, record.uploadedBy)) {
+        throw attachmentNotFound(id);
+      }
+      const found = await storeBlobs.get(dataKey(id));
       if (found === null) throw attachmentNotFound(id);
       return {
         attachment: record.attachment,
@@ -329,6 +382,7 @@ export function createAttachmentsRoutes(
     },
 
     async uploadStart(caller, input): Promise<UploadTicket> {
+      requireBlobs();
       const access = accessOf(caller);
       if (!access.anywhere("post") && !access.anywhere("sync")) {
         throw new HttpError(
@@ -357,6 +411,7 @@ export function createAttachmentsRoutes(
       }
       const name = uploadName(input.name ?? null);
       const type = mediaType(input.type ?? null);
+      const sha256 = normalizeSha256(input.sha256);
       const id = generateAttachmentId();
       const token = generateUploadToken();
       const expiresAt = new Date(now() + DIRECT_UPLOAD_TTL_MS).toISOString();
@@ -366,7 +421,7 @@ export function createAttachmentsRoutes(
         name,
         type,
         size: input.size,
-        sha256: input.sha256 ?? null,
+        sha256,
         uploadedBy: principalIdOf(caller),
         expiresAt,
       });
@@ -391,6 +446,7 @@ export function createAttachmentsRoutes(
       caller,
       { id },
     ): Promise<Protocol["uploadFinish"]["output"]> {
+      const storeBlobs = requireBlobs();
       const principalId = principalIdOf(caller);
       if (!ATTACHMENT_ID.test(id)) {
         throw new HttpError(404, "upload_not_found", `no upload: ${id}`);
@@ -403,7 +459,7 @@ export function createAttachmentsRoutes(
       if (ticket === null || ticket.uploadedBy !== principalId) {
         throw new HttpError(404, "upload_not_found", `no upload: ${id}`);
       }
-      const stored = await blobs.head(dataKey(id));
+      const stored = await storeBlobs.head(dataKey(id));
       if (stored === null) {
         throw new HttpError(
           409,
@@ -418,7 +474,7 @@ export function createAttachmentsRoutes(
           `the store has ${stored.size} bytes for ${id}, but its upload said ${ticket.size}`,
         );
       }
-      const record = store.putAttachment({
+      const record = store.finalizeUpload({
         id: ticket.id,
         name: ticket.name,
         type: ticket.type,

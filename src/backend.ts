@@ -2,8 +2,10 @@
 // implement, the 501 table for the capability groups v1 declines, and the factory
 // the conformance harness and the Worker mount both use.
 import {
+  type Attachment,
   type Backend,
   type BoardBinding,
+  type Caller,
   type Method,
   HttpError,
 } from "@vercel/board";
@@ -218,8 +220,12 @@ export interface BackendOptions {
   storage?: Storage;
   /** Optional alarm scheduler hook; defaults to `storage.alarm` when present. */
   alarm?: AlarmScheduler;
-  /** Blob store for attachment bytes; omitted builds an in-memory store. */
-  blobs?: BlobStore;
+  /**
+   * Blob store for attachment bytes.
+   * - `undefined` (omitted): defaults to an in-memory store (tests / local conformance).
+   * - `null`: disables attachments explicitly (`501 no_files`, e.g. Worker without R2).
+   */
+  blobs?: BlobStore | null;
   /** Optional public base URL used to form direct upload ticket URLs. */
   uploadBaseUrl?: string;
 }
@@ -228,6 +234,20 @@ export interface BackendOptions {
 export type BoardBackend = Backend & {
   fireDueSchedules(nowMs?: number): Promise<number>;
 };
+
+type AttachmentMetaFn = (
+  caller: Caller,
+  input: { id: string },
+) => Promise<{ attachment: Attachment }>;
+
+const attachmentMetaRegistry = new WeakMap<Backend, AttachmentMetaFn>();
+
+/** Internal lookup used by `handleBackendRequest` for HEAD-only direct R2 downloads. */
+export function attachmentMetaFor(
+  backend: Backend,
+): AttachmentMetaFn | undefined {
+  return attachmentMetaRegistry.get(backend);
+}
 
 /**
  * The bun:sqlite shim, Bun-local: it loads on the first file-backed construction
@@ -261,7 +281,8 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
   const store = new BoardStore(storage);
   const grantsStore = new GrantsStore(storage);
   const attachmentsStore = new AttachmentsStore(storage);
-  const blobs = options.blobs ?? new MemoryBlobStore();
+  const blobs: BlobStore | null =
+    options.blobs === undefined ? new MemoryBlobStore() : options.blobs;
   const waiters: Waiters = createWaiters();
   store.onCommit((seqs) => waiters.wake(seqs));
   const sync = new SyncStore(storage, {
@@ -312,10 +333,8 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
     onPost: typingTracker.clearOnPost,
     validateBlocks,
     schedulesForThread: schedulesController.forThread,
-    prepareRename: async (caller, rename) => {
-      const prepared = await grantsRoutes.prepareChannelRename(caller, rename);
-      return (tx) => grantsStore.applyCansWith(tx.run, prepared.changes);
-    },
+    prepareRename: (caller, rename) =>
+      grantsRoutes.prepareChannelRename(caller, rename),
     resolveAttachments: attachmentsRoutes.resolveAttachments,
   });
   const events = createEventsRoutes(store, waiters, {});
@@ -343,7 +362,7 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
       ]),
   ) as Record<Method, () => never>;
 
-  return {
+  const backend: BoardBackend = {
     ...refused,
     routes: [],
     keeps: true,
@@ -375,4 +394,6 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
     fireDueSchedules: (nowMs?: number) =>
       schedulesController.fireDueSchedules(nowMs),
   } satisfies BoardBackend;
+  attachmentMetaRegistry.set(backend, attachmentsRoutes.attachmentMeta);
+  return backend;
 }

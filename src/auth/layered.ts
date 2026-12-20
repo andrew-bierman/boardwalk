@@ -177,8 +177,8 @@ function sanitizeIdentifier(value: string): string {
   const cleaned = value
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9._@-]+/g, "-")
-    .replace(/^-+|-+$/g, "");
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[^a-z0-9]+|-+$/g, "");
   return cleaned.length > 0 ? cleaned.slice(0, 128) : "unknown";
 }
 
@@ -368,7 +368,7 @@ async function verifyCloudflareAccessJwt(
 
   if (email !== null) {
     return {
-      id: `cf:access:user:${sanitizeIdentifier(sub ?? email)}`,
+      id: `cf-access:user:${sanitizeIdentifier(sub ?? email)}`,
       kind: "person",
       handle: deriveHandle(email),
       expiresAt,
@@ -376,7 +376,7 @@ async function verifyCloudflareAccessJwt(
   }
   if (commonName !== null) {
     return {
-      id: `cf:access:service:${sanitizeIdentifier(commonName)}`,
+      id: `cf-access:service:${sanitizeIdentifier(commonName)}`,
       kind: "person",
       handle: deriveHandle(commonName),
       expiresAt,
@@ -384,7 +384,7 @@ async function verifyCloudflareAccessJwt(
   }
   if (sub !== null) {
     return {
-      id: `cf:access:user:${sanitizeIdentifier(sub)}`,
+      id: `cf-access:user:${sanitizeIdentifier(sub)}`,
       kind: "person",
       handle: deriveHandle(sub),
       expiresAt,

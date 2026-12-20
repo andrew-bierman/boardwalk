@@ -1660,6 +1660,8 @@ export class BoardStore {
               conflict: { code: "channel_exists", path: to },
             };
           }
+          // Run transactional grant validation & rewrites against pre-rename channels before mutating.
+          options.onBeforeCommit?.(tx);
           tx.run(
             "INSERT INTO channels (path, messages, threads, last_index) VALUES (?, ?, ?, ?)",
             to,
@@ -1685,7 +1687,6 @@ export class BoardStore {
             );
           }
           tx.run("DELETE FROM channels WHERE path = ?", from);
-          options.onBeforeCommit?.(tx);
           tx.journal("channel.renamed", by.actor, { from, to, by });
           return {
             ok: true,

@@ -16,8 +16,18 @@ import {
   HttpError,
 } from "@vercel/board";
 import { compileAccess, type Access } from "@vercel/board/access";
-import { createBackend, type BoardBackend } from "../backend.ts";
-import { dataKey, readAllBytes, type BlobStore } from "../storage/blob.ts";
+import {
+  attachmentMetaFor,
+  createBackend,
+  type BoardBackend,
+} from "../backend.ts";
+import { ATTACHMENT_BYTES_MAX } from "../routes/attachments.ts";
+import {
+  BlobSizeError,
+  dataKey,
+  readAllBytes,
+  type BlobStore,
+} from "../storage/blob.ts";
 import {
   createSqlCursor,
   type AlarmScheduler,
@@ -308,6 +318,9 @@ export function serializeInput(
   return input;
 }
 
+/** Maximum base64 wire string length accepted for a single 4 MB inline upload. */
+const MAX_WIRE_BASE64_LEN = Math.ceil(ATTACHMENT_BYTES_MAX / 3) * 4 + 4;
+
 /** Restores binary fields in method input received across the Worker→DO JSON boundary. */
 export function rehydrateInput(
   method: Method,
@@ -315,6 +328,13 @@ export function rehydrateInput(
 ): { input: unknown; streamDirect: boolean } {
   if (method === "upload" && isPlainRecord(input)) {
     if (isEncodedBytes(input.data)) {
+      if (input.data.__bytes_b64.length > MAX_WIRE_BASE64_LEN) {
+        throw new HttpError(
+          413,
+          "too_large",
+          `attachments are at most ${ATTACHMENT_BYTES_MAX / 1024 / 1024} MB`,
+        );
+      }
       return {
         input: { ...input, data: base64ToBytes(input.data.__bytes_b64) },
         streamDirect: false,
@@ -352,7 +372,29 @@ export async function serializeOutput(
           __blob_key: dataKey(attachment.id),
         };
       }
-      const bytes = await readAllBytes(data);
+      if (attachment.size > ATTACHMENT_BYTES_MAX) {
+        if (!(data instanceof Uint8Array)) {
+          await data.cancel().catch(() => {});
+        }
+        throw new HttpError(
+          501,
+          "no_direct_downloads",
+          `attachments larger than ${ATTACHMENT_BYTES_MAX / 1024 / 1024} MB require a BOARD_BLOBS binding on the Worker for direct streaming`,
+        );
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = await readAllBytes(data, ATTACHMENT_BYTES_MAX);
+      } catch (error) {
+        if (error instanceof BlobSizeError) {
+          throw new HttpError(
+            501,
+            "no_direct_downloads",
+            `attachments larger than ${ATTACHMENT_BYTES_MAX / 1024 / 1024} MB require a BOARD_BLOBS binding on the Worker for direct streaming`,
+          );
+        }
+        throw error;
+      }
       return {
         attachment,
         data: { __bytes_b64: bytesToBase64(bytes) } satisfies EncodedBytes,
@@ -404,6 +446,7 @@ export type UploadTicketAnswer =
       name: string;
       type: string;
       size: number;
+      sha256: string | null;
       expiresAt: string;
     }
   | ErrorAnswer;
@@ -429,6 +472,14 @@ export function handleUploadTicketRequest(
   const store = new AttachmentsStore(storage);
   const verified = store.verifyTicket(body.id, body.token, nowMs);
   if (!verified.ok) {
+    if (verified.code === "already_uploaded") {
+      return {
+        ok: false,
+        status: 409,
+        code: "already_uploaded",
+        message: `upload already finished: ${body.id}`,
+      };
+    }
     if (verified.code === "upload_not_found") {
       return {
         ok: false,
@@ -458,6 +509,7 @@ export function handleUploadTicketRequest(
     name: verified.ticket.name,
     type: verified.ticket.type,
     size: verified.ticket.size,
+    sha256: verified.ticket.sha256,
     expiresAt: verified.ticket.expiresAt,
   };
 }
@@ -515,7 +567,15 @@ export async function handleBackendRequest(
   let hydrated: { input: unknown; streamDirect: boolean };
   try {
     hydrated = rehydrateInput(request.method, request.input);
-  } catch {
+  } catch (error) {
+    if (error instanceof HttpError) {
+      return {
+        ok: false,
+        status: error.status,
+        code: error.code,
+        message: error.message,
+      };
+    }
     return {
       ok: false,
       status: 400,
@@ -524,6 +584,26 @@ export async function handleBackendRequest(
     };
   }
   try {
+    if (
+      request.method === "attachment" &&
+      hydrated.streamDirect &&
+      isPlainRecord(hydrated.input) &&
+      typeof hydrated.input.id === "string"
+    ) {
+      const checkMeta = attachmentMetaFor(backend);
+      if (checkMeta !== undefined) {
+        const { attachment } = await checkMeta(caller, {
+          id: hydrated.input.id,
+        });
+        return {
+          ok: true,
+          output: {
+            attachment,
+            __blob_key: dataKey(attachment.id),
+          },
+        };
+      }
+    }
     const rawOutput = await handler(caller, hydrated.input, signal);
     const output = await serializeOutput(
       request.method,
@@ -641,7 +721,8 @@ export function storageFromContext(context: DoStorageContext): Storage {
 }
 
 export interface CreateDoBackendOptions {
-  blobs?: BlobStore;
+  /** Blob store for attachments; `null` disables files (`501 no_files`), `undefined` uses in-memory. */
+  blobs?: BlobStore | null;
   uploadBaseUrl?: string;
 }
 

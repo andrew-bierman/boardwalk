@@ -27,6 +27,7 @@ import {
   type Permission,
 } from "@vercel/board/access";
 import { accessOf } from "./events.ts";
+import type { Tx } from "../store/commit.ts";
 import {
   grantRef,
   parseGrantRef,
@@ -43,6 +44,11 @@ const GRANT_CLAIMS_MAX = 32;
 const GRANT_VALUES_MAX = 32;
 const GRANT_VALUE_MAX = 1_000;
 
+const PROTO_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
 const TEAM_ENVIRONMENTS: readonly string[] = [
   "production",
   "preview",
@@ -78,16 +84,15 @@ export type GrantsRoutes = Pick<
   | "explain"
   | "revokeGrant"
 > & {
+  /**
+   * Resolves async team context upfront and returns a synchronous transaction
+   * hook that evaluates and rewrites grants atomically inside the channel
+   * rename transaction (preventing TOCTOU races across `await`).
+   */
   prepareChannelRename(
     caller: Caller,
-    rename: {
-      from: string;
-      to: string;
-      under: { from: boolean; to: boolean };
-    },
-  ): Promise<{
-    changes: { id: number; can: WrittenCan; by: string }[];
-  }>;
+    rename: { from: string; to: string },
+  ): Promise<(tx: Tx) => void>;
 };
 
 interface ResolvedIdentity {
@@ -177,12 +182,13 @@ function checkIssuer(issuer: string, trusted: readonly string[]): void {
       `an oidc principal's issuer is an https URL, got ${issuer}`,
     );
   }
-  if (VERCEL_ISSUER.test(issuer)) {
+  const normalized = issuer.replace(/\/+$/, "");
+  if (VERCEL_ISSUER.test(normalized)) {
     throw invalidGrant(
       "name Vercel's deployments as a project or all-projects, not as an oidc issuer",
     );
   }
-  if (issuer === GITHUB_ISSUER) {
+  if (normalized === GITHUB_ISSUER) {
     throw invalidGrant(
       "name GitHub Actions runs as a github principal, not as an oidc issuer",
     );
@@ -233,8 +239,11 @@ function checkClaims(
       `an oidc principal names at most ${GRANT_CLAIMS_MAX} claims`,
     );
   }
-  const claims: Record<string, string | string[]> = {};
+  const safe = Object.create(null) as Record<string, string | string[]>;
   for (const [name, value] of entries.sort(([a], [b]) => a.localeCompare(b))) {
+    if (PROTO_KEYS.has(name)) {
+      throw invalidGrant(`claim name ${JSON.stringify(name)} is not allowed`);
+    }
     const values =
       typeof value === "string"
         ? [value]
@@ -272,7 +281,11 @@ function checkClaims(
       );
     }
     const sorted = [...values].sort();
-    claims[name] = sorted.length === 1 ? sorted[0]! : sorted;
+    safe[name] = sorted.length === 1 ? sorted[0]! : sorted;
+  }
+  const claims: Record<string, string | string[]> = {};
+  for (const [k, v] of Object.entries(safe)) {
+    claims[k] = v;
   }
   return claims;
 }
@@ -991,13 +1004,21 @@ function principalNamed(
     };
   }
   const iss = query.oidc ?? "";
-  const claims: Record<string, string> = {};
+  const safeClaims = Object.create(null) as Record<string, string>;
   for (const pair of query.claim ?? []) {
     const at = pair.indexOf("=");
     if (at <= 0) {
       throw badRequest(`a claim is name=value, and ${pair} isn't one`);
     }
-    claims[pair.slice(0, at)] = pair.slice(at + 1);
+    const key = pair.slice(0, at);
+    if (PROTO_KEYS.has(key)) {
+      throw badRequest(`claim name ${JSON.stringify(key)} is not allowed`);
+    }
+    safeClaims[key] = pair.slice(at + 1);
+  }
+  const claims: Record<string, string> = {};
+  for (const [k, v] of Object.entries(safeClaims)) {
+    claims[k] = v;
   }
   let name: string;
   try {
@@ -1484,55 +1505,69 @@ export function createGrantsRoutes(
     async prepareChannelRename(caller, rename) {
       const identity = identityOf(caller);
       const team = await teamOf();
-      const before = store.storedGrants();
-      const result = renamedGrants({
-        grants: before,
-        from: rename.from,
-        to: rename.to,
-        under: rename.under,
-      });
-      if ("refused" in result) {
-        throw renameRefused(result.refused, rename.from, lists(identity));
-      }
-      const standing = changerAccess(identity, before, team);
-      if (standing !== null) {
-        if (!standing.caller.can("manage", rename.from)) {
-          throw forbidden(
-            `this token can't manage ${rename.from}, so it can't rename it`,
-          );
+      return (tx: Tx) => {
+        const paths = tx
+          .rows("SELECT path FROM channels ORDER BY path ASC")
+          .map((row) => String(row.path));
+        const others = paths.filter(
+          (path) => path !== rename.from && path !== rename.to,
+        );
+        const under = {
+          from: others.some((path) => path.startsWith(`${rename.from}/`)),
+          to: others.some((path) => path.startsWith(`${rename.to}/`)),
+        };
+        const before = store.storedGrants();
+        const result = renamedGrants({
+          grants: before,
+          from: rename.from,
+          to: rename.to,
+          under,
+        });
+        if ("refused" in result) {
+          throw renameRefused(result.refused, rename.from, lists(identity));
         }
-        if (!standing.caller.can("manage", rename.to)) {
-          throw forbidden(
-            `this token can't manage ${rename.to}, so it can't rename there`,
-          );
-        }
-        if (result.patterns.length > 0) {
-          const after = withCans(before, result.then);
-          const refused = checkGrantChange({
-            ...standing,
-            after,
-            revoked: {
-              can: Object.fromEntries(
-                result.patterns.map((pattern) => [pattern, [] as Permission[]]),
-              ),
-            },
-          });
-          if (refused !== null) {
+        const standing = changerAccess(identity, before, team);
+        if (standing !== null) {
+          if (!standing.caller.can("manage", rename.from)) {
             throw forbidden(
-              lists(identity)
-                ? `this token can't rename ${rename.from}: its grants would change at ${refused.pattern}, where you can't manage grants`
-                : `this token can't rename ${rename.from}: it needs manage wherever the channel's grants would change`,
+              `this token can't manage ${rename.from}, so it can't rename it`,
             );
           }
+          if (!standing.caller.can("manage", rename.to)) {
+            throw forbidden(
+              `this token can't manage ${rename.to}, so it can't rename there`,
+            );
+          }
+          if (result.patterns.length > 0) {
+            const after = withCans(before, result.then);
+            const refused = checkGrantChange({
+              ...standing,
+              after,
+              revoked: {
+                can: Object.fromEntries(
+                  result.patterns.map((pattern) => [
+                    pattern,
+                    [] as Permission[],
+                  ]),
+                ),
+              },
+            });
+            if (refused !== null) {
+              throw forbidden(
+                lists(identity)
+                  ? `this token can't rename ${rename.from}: its grants would change at ${refused.pattern}, where you can't manage grants`
+                  : `this token can't rename ${rename.from}: it needs manage wherever the channel's grants would change`,
+              );
+            }
+          }
         }
-      }
-      return {
-        changes: result.then.flatMap((change) => {
+        const changes = result.then.flatMap((change) => {
           const id = parseGrantRef(change.id);
           return id === null
             ? []
             : [{ id, can: change.can, by: identity.actorId }];
-        }),
+        });
+        store.applyCansWith(tx.run, changes);
       };
     },
   };

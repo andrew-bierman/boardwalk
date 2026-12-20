@@ -24,7 +24,11 @@ export interface UploadTicketRecord {
 
 export type TicketVerificationResult =
   | { ok: true; ticket: UploadTicketRecord }
-  | { ok: false; code: "upload_not_found" | "unauthorized" | "expired" };
+  | {
+      ok: false;
+      code:
+        "upload_not_found" | "unauthorized" | "expired" | "already_uploaded";
+    };
 
 export interface AttachmentsStoreOptions {
   /** Clock for stored timestamps; defaults to real UTC ISO timestamps. */
@@ -170,6 +174,58 @@ export class AttachmentsStore {
     });
   }
 
+  /**
+   * Atomically publishes an uploaded attachment and deletes its direct-upload
+   * ticket in a single transaction so the ticket cannot overwrite live bytes later.
+   */
+  finalizeUpload(input: {
+    id: string;
+    name: string;
+    type: string;
+    size: number;
+    sha256: string | null;
+    uploadedBy: string | null;
+  }): AttachmentRecord {
+    const createdAt = this.now();
+    return this.storage.transactionSync(() => {
+      const existing = this.storage.sql
+        .exec(
+          "SELECT id, name, type, size, sha256, uploaded_by, created_at FROM attachments WHERE id = ?",
+          input.id,
+        )
+        .toArray()[0];
+      this.storage.sql.exec(
+        "DELETE FROM upload_tickets WHERE id = ?",
+        input.id,
+      );
+      if (existing !== undefined) {
+        return decodeAttachment(existing);
+      }
+      this.storage.sql.exec(
+        `INSERT INTO attachments (id, name, type, size, sha256, uploaded_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        input.id,
+        input.name,
+        input.type,
+        input.size,
+        input.sha256,
+        input.uploadedBy,
+        createdAt,
+      );
+      return {
+        attachment: {
+          id: input.id,
+          name: input.name,
+          type: input.type,
+          size: input.size,
+        },
+        sha256: input.sha256,
+        uploadedBy: input.uploadedBy,
+        createdAt,
+      };
+    });
+  }
+
   /** Reads an attachment's metadata by id, or null if absent. */
   getAttachment(id: string): AttachmentRecord | null {
     const row = this.storage.sql
@@ -228,6 +284,9 @@ export class AttachmentsStore {
     token: string,
     nowMs: number = Date.parse(this.now()),
   ): TicketVerificationResult {
+    if (this.getAttachment(id) !== null) {
+      return { ok: false, code: "already_uploaded" };
+    }
     const ticket = this.getTicket(id);
     if (ticket === null) return { ok: false, code: "upload_not_found" };
     if (!constantTimeEquals(ticket.token, token)) {

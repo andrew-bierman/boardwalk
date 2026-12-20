@@ -11,9 +11,13 @@ import {
 } from "./directory/directory.ts";
 import { DIRECT_UPLOAD_BYTES_MAX } from "./routes/attachments.ts";
 import {
+  BlobChecksumError,
+  blobPrefixForId,
+  BlobSizeError,
   dataKey,
   R2BlobStore,
   readAllBytes,
+  sha256Hex,
   type BlobStore,
   type R2BucketLike,
 } from "./storage/blob.ts";
@@ -144,6 +148,29 @@ async function readJsonBody(
  * - Fail-closed layered authentication (`BOARD_TOKEN` bearer + optional
  *   Cloudflare Access JWT verification).
  */
+function isUploadTicketAnswer(value: unknown): value is UploadTicketAnswer {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  if (record.ok === true) {
+    return (
+      typeof record.id === "string" &&
+      typeof record.name === "string" &&
+      typeof record.type === "string" &&
+      typeof record.size === "number" &&
+      (record.sha256 === null || typeof record.sha256 === "string") &&
+      typeof record.expiresAt === "string"
+    );
+  }
+  return (
+    record.ok === false &&
+    typeof record.status === "number" &&
+    typeof record.code === "string" &&
+    typeof record.message === "string"
+  );
+}
+
 export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
   fetch: (request: Request, env: BoardWorkerEnv) => Promise<Response>;
 } {
@@ -152,7 +179,10 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
     name: string,
   ): BlobStore | undefined => {
     if (options.blobsFor) return options.blobsFor(name);
-    if (env.BOARD_BLOBS) return new R2BlobStore(env.BOARD_BLOBS);
+    if (env.BOARD_BLOBS) {
+      const prefix = blobPrefixForId(env.BOARD.idFromName(name), name);
+      return new R2BlobStore(env.BOARD_BLOBS, prefix);
+    }
     return undefined;
   };
 
@@ -181,16 +211,34 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
     if (options.verifyUploadTicket) {
       return options.verifyUploadTicket(boardName, id, token);
     }
-    const stub = env.BOARD.get(env.BOARD.idFromName(boardName));
-    const response = await stub.fetch(
-      "https://boardwalk-cf.do/__upload-ticket",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ id, token }),
-      },
-    );
-    const decoded = (await response.json()) as UploadTicketAnswer;
+    let decoded: unknown;
+    try {
+      const stub = env.BOARD.get(env.BOARD.idFromName(boardName));
+      const response = await stub.fetch(
+        "https://boardwalk-cf.do/__upload-ticket",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id, token }),
+        },
+      );
+      decoded = await response.json();
+    } catch {
+      return {
+        ok: false,
+        status: 502,
+        code: "do_transport_error",
+        message: "Durable Object upload ticket verification failed",
+      };
+    }
+    if (!isUploadTicketAnswer(decoded)) {
+      return {
+        ok: false,
+        status: 502,
+        code: "do_transport_error",
+        message: "Durable Object returned malformed upload ticket response",
+      };
+    }
     return decoded;
   };
 
@@ -288,9 +336,61 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         { status: 400 },
       );
     }
+    const key = dataKey(verified.id);
+    const putOpts = {
+      maxBytes: verified.size,
+      exactBytes: verified.size,
+      ...(verified.sha256 !== null ? { sha256: verified.sha256 } : {}),
+    };
     if (hasExactLength) {
-      // Stream directly to R2 / BlobStore without buffering when Content-Length matches the ticket.
-      await blobStore.put(dataKey(verified.id), request.body, verified.type);
+      // Stream directly to R2 / BlobStore when Content-Length matches the ticket,
+      // and verify the actual stored size + sha256, deleting on any mismatch.
+      let written: { size: number };
+      try {
+        written = await blobStore.put(
+          key,
+          request.body,
+          verified.type,
+          putOpts,
+        );
+      } catch (error) {
+        await blobStore.delete(key).catch(() => {});
+        if (error instanceof BlobSizeError) {
+          return Response.json(
+            {
+              error: {
+                code: "size_mismatch",
+                message: `upload exceeded declared size ${verified.size} bytes`,
+              },
+            },
+            { status: 400 },
+          );
+        }
+        if (error instanceof BlobChecksumError) {
+          return Response.json(
+            {
+              error: {
+                code: "sha256_mismatch",
+                message: `uploaded bytes do not match declared sha256 for ${verified.id}`,
+              },
+            },
+            { status: 400 },
+          );
+        }
+        throw error;
+      }
+      if (written.size !== verified.size) {
+        await blobStore.delete(key).catch(() => {});
+        return Response.json(
+          {
+            error: {
+              code: "size_mismatch",
+              message: `expected ${verified.size} bytes for ${verified.id}, got ${written.size}`,
+            },
+          },
+          { status: 400 },
+        );
+      }
     } else {
       let bytes: Uint8Array;
       try {
@@ -317,7 +417,49 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
           { status: 400 },
         );
       }
-      await blobStore.put(dataKey(verified.id), bytes, verified.type);
+      if (verified.sha256 !== null) {
+        const actualSha = await sha256Hex(bytes);
+        if (actualSha !== verified.sha256) {
+          return Response.json(
+            {
+              error: {
+                code: "sha256_mismatch",
+                message: `uploaded bytes do not match declared sha256 for ${verified.id}`,
+              },
+            },
+            { status: 400 },
+          );
+        }
+      }
+      try {
+        const written = await blobStore.put(key, bytes, verified.type, putOpts);
+        if (written.size !== verified.size) {
+          await blobStore.delete(key).catch(() => {});
+          return Response.json(
+            {
+              error: {
+                code: "size_mismatch",
+                message: `expected ${verified.size} bytes for ${verified.id}, got ${written.size}`,
+              },
+            },
+            { status: 400 },
+          );
+        }
+      } catch (error) {
+        await blobStore.delete(key).catch(() => {});
+        if (error instanceof BlobChecksumError) {
+          return Response.json(
+            {
+              error: {
+                code: "sha256_mismatch",
+                message: `uploaded bytes do not match declared sha256 for ${verified.id}`,
+              },
+            },
+            { status: 400 },
+          );
+        }
+        throw error;
+      }
     }
     return Response.json({ ok: true, id: verified.id, size: verified.size });
   };
@@ -436,8 +578,12 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
               return Response.json({ board: withBoardUrl(updated, baseUrl) });
             }
             const deleted = await directory.delete(slug);
+            // Best-effort cleanup of board-scoped blobs (e.g. R2 prefix) and DO storage.
+            const deletedBlobs = resolveBlobs(env, deleted.id);
+            if (deletedBlobs?.deleteAll) {
+              await deletedBlobs.deleteAll().catch(() => {});
+            }
             if (!options.transportFor) {
-              // Best-effort purge of the board's Durable Object storage after removing its directory entry.
               try {
                 const stub = env.BOARD.get(env.BOARD.idFromName(deleted.id));
                 await stub.fetch("https://do.internal/__purge", {
@@ -454,8 +600,33 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         }
 
         // Direct upload endpoint for a multi-board tenant: PUT /boards/:slug/uploads/:ticket
+        // Reject non-PUT and missing x-upload-token BEFORE touching D1, and return 404
+        // `upload_not_found` for unknown slugs so unauthenticated callers cannot enumerate boards.
         const boardUploadMatch = DIRECT_UPLOAD_ROUTE.exec(rest);
         if (boardUploadMatch) {
+          const ticketId = boardUploadMatch[1]!;
+          if (request.method !== "PUT") {
+            return Response.json(
+              {
+                error: {
+                  code: "method_not_allowed",
+                  message: `method ${request.method} not allowed on /uploads/${ticketId}`,
+                },
+              },
+              { status: 405, headers: { allow: "PUT" } },
+            );
+          }
+          if (!request.headers.get("x-upload-token")) {
+            return Response.json(
+              {
+                error: {
+                  code: "unauthorized",
+                  message: "missing x-upload-token header",
+                },
+              },
+              { status: 401 },
+            );
+          }
           if (!env.BOARDS_DB) return directoryNotConfigured();
           const directory = createBoardDirectory(env.BOARDS_DB);
           let entry: BoardDirectoryEntry | null;
@@ -468,19 +639,14 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
             return Response.json(
               {
                 error: {
-                  code: "board_not_found",
-                  message: `board not found: ${slug}`,
+                  code: "upload_not_found",
+                  message: `no upload: ${ticketId}`,
                 },
               },
               { status: 404 },
             );
           }
-          return handleDirectUpload(
-            request,
-            env,
-            entry.id,
-            boardUploadMatch[1]!,
-          );
+          return handleDirectUpload(request, env, entry.id, ticketId);
         }
 
         // All other /boards/:slug/* requests route to that board's isolated Durable Object.

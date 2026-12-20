@@ -621,7 +621,11 @@ export function createSyncRoutes(
             read.value.attachments.length,
             store,
           ) ?? [];
-        store.setMessageLinks(String(id), resolvedLinks);
+        const written = store.setMessageLinks(String(id), resolvedLinks);
+        if (!written.ok) {
+          if (written.refusal.code === "not_found") return { message: null };
+          throw storeRefusalToError(written.refusal);
+        }
       }
       // Refresh the actor's card across messages and directory so updated or cleared `person`
       // from react / labels / links / delete imports takes effect immediately.

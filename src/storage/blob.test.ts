@@ -85,6 +85,21 @@ class FakeR2Bucket implements R2BucketLike {
       this.items.delete(key);
     }
   }
+
+  async list(options?: { prefix?: string; cursor?: string }): Promise<{
+    objects: { key: string }[];
+    truncated: boolean;
+    cursor?: string;
+  }> {
+    const prefix = options?.prefix ?? "";
+    const keys = [...this.items.keys()]
+      .filter((key) => key.startsWith(prefix))
+      .sort();
+    return {
+      objects: keys.map((key) => ({ key })),
+      truncated: false,
+    };
+  }
 }
 
 describe("MemoryBlobStore", () => {
@@ -165,5 +180,37 @@ describe("R2BlobStore", () => {
     await store.delete(key);
     expect(await store.head(key)).toBeNull();
     expect(await store.get(key)).toBeNull();
+  });
+
+  test("scopes R2BlobStore keys by prefix and deleteAll cleans only that board's prefix", async () => {
+    const bucket = new FakeR2Bucket();
+    const boardA = new R2BlobStore(bucket, "board-a");
+    const boardB = new R2BlobStore(bucket, "board-b");
+
+    await boardA.put(
+      dataKey("file1"),
+      new TextEncoder().encode("alpha"),
+      "text/plain",
+    );
+    await boardB.put(
+      dataKey("file1"),
+      new TextEncoder().encode("beta"),
+      "text/plain",
+    );
+
+    expect(
+      new TextDecoder().decode(
+        await readAllBytes((await boardA.get(dataKey("file1")))!.data),
+      ),
+    ).toBe("alpha");
+    expect(
+      new TextDecoder().decode(
+        await readAllBytes((await boardB.get(dataKey("file1")))!.data),
+      ),
+    ).toBe("beta");
+
+    await boardA.deleteAll();
+    expect(await boardA.head(dataKey("file1"))).toBeNull();
+    expect(await boardB.head(dataKey("file1"))).not.toBeNull();
   });
 });

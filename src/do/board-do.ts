@@ -21,7 +21,6 @@ import type { Storage } from "../storage/interface.ts";
 
 export interface BoardDoEnv {
   BOARD_BLOBS?: R2Bucket;
-  BOARD_URL?: string;
 }
 
 const INVALID_REQUEST = {
@@ -33,16 +32,21 @@ const INVALID_REQUEST = {
 
 export class BoardBackendDO extends DurableObject<BoardDoEnv> {
   readonly #storage: Storage;
+  readonly #blobs: R2BlobStore | null;
   readonly #backend: BoardBackend;
 
   constructor(ctx: DurableObjectState, env: BoardDoEnv) {
     super(ctx, env);
     this.#storage = storageFromContext(ctx);
-    const blobs = env?.BOARD_BLOBS
-      ? new R2BlobStore(env.BOARD_BLOBS)
-      : undefined;
-    const uploadBaseUrl = env?.BOARD_URL?.trim() || undefined;
-    this.#backend = createDoBackend(ctx, { blobs, uploadBaseUrl });
+    // Scope R2 keys by the Durable Object's unique ID so multi-board tenants stay isolated.
+    // When BOARD_BLOBS is unbound, pass `null` so file operations answer 501 `no_files`
+    // rather than silently buffering attachments into volatile DO memory.
+    this.#blobs = env?.BOARD_BLOBS
+      ? new R2BlobStore(env.BOARD_BLOBS, ctx.id.toString())
+      : null;
+    // Never pass a Worker-wide BOARD_URL here: uploadStart emits a relative `/uploads/:id`
+    // path so `cf()` resolves it against the active single-board or `/boards/:slug` base URL.
+    this.#backend = createDoBackend(ctx, { blobs: this.#blobs });
   }
 
   /** Fires any schedules due at or before now and re-arms the next alarm. */
@@ -56,6 +60,9 @@ export class BoardBackendDO extends DurableObject<BoardDoEnv> {
     if (request.method === "DELETE" && pathname === "/__purge") {
       await this.ctx.storage.deleteAlarm();
       await this.ctx.storage.deleteAll();
+      if (this.#blobs !== null) {
+        await this.#blobs.deleteAll().catch(() => {});
+      }
       return Response.json({ ok: true });
     }
     if (request.method === "POST" && pathname === "/__upload-ticket") {

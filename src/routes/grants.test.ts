@@ -449,4 +449,136 @@ describe("grants routes: principals, OIDC, lockout, explain, and channel rename"
     );
     expect(aliceRes.status).toBe(201);
   });
+
+  test("rejects prototype-polluting OIDC claim keys and trailing-slash Vercel/GitHub issuers", async () => {
+    const backend = createBackend();
+    const signal = new AbortController().signal;
+    const alice = makePersonCaller("alice");
+
+    for (const badIssuer of [
+      "https://token.actions.githubusercontent.com/",
+      "https://oidc.vercel.com/",
+      "https://oidc.vercel.com/my-team/",
+    ]) {
+      await expectHttp(
+        () =>
+          backend.createGrant(
+            alice,
+            {
+              principals: [
+                {
+                  kind: "oidc",
+                  issuer: badIssuer,
+                  claims: { sub: "repo:acme/api" },
+                },
+              ],
+              can: { "ci/": ["read"] },
+            },
+            signal,
+          ),
+        400,
+        "invalid_grant",
+      );
+    }
+
+    for (const badKey of ["__proto__", "constructor", "prototype"]) {
+      const claims = JSON.parse(
+        `{"sub":"repo:acme/api","${badKey}":"evil"}`,
+      ) as Record<string, string>;
+      await expectHttp(
+        () =>
+          backend.createGrant(
+            alice,
+            {
+              principals: [
+                {
+                  kind: "oidc",
+                  issuer: "https://ci.example.org",
+                  claims,
+                },
+              ],
+              can: { "ci/": ["read"] },
+            },
+            signal,
+          ),
+        400,
+        "invalid_grant",
+      );
+
+      await expectHttp(
+        () =>
+          backend.explain(
+            alice,
+            {
+              channel: "ci/build",
+              oidc: "https://ci.example.org",
+              claim: ["sub=repo:acme/api", `${badKey}=evil`],
+            },
+            signal,
+          ),
+        400,
+        "invalid_request",
+      );
+    }
+  });
+
+  test("Cloudflare Access 3-segment principal IDs can be named directly in user grants", async () => {
+    const backend = createBackend();
+    const signal = new AbortController().signal;
+    const alice = makePersonCaller("alice");
+
+    // Lock ops/ to everyone, then grant cf-access user `user-42` explicitly.
+    await backend.createGrants(
+      alice,
+      {
+        grants: [
+          { principals: [{ kind: "everyone" }], can: { "ops/": [] } },
+          {
+            principals: [{ kind: "user", userId: "alice" }],
+            can: { "ops/": "all" },
+          },
+          {
+            principals: [{ kind: "user", userId: "user-42" }],
+            can: { "ops/": ["read", "post"] },
+          },
+        ],
+      },
+      signal,
+    );
+
+    const cfUser: VerifiedCaller = {
+      identity: {
+        principal: {
+          id: "cf-access:user:user-42",
+          kind: "person",
+          handle: "ada",
+          expiresAt: null,
+          access: compileAccess({ "ops/": ["read", "post"] }),
+          facts: { issuer: "host", iss: "", claims: {} },
+        },
+        author: {
+          actor: "cf-access:user:user-42",
+          principal: "cf-access:user:user-42",
+          profile: null,
+        },
+        actor: {
+          id: "cf-access:user:user-42",
+          kind: "person",
+          handle: "ada",
+          name: "ada",
+          avatar: null,
+        },
+      },
+      origin: {},
+    };
+
+    const explained = await backend.explain(
+      cfUser,
+      { channel: "ops/deploys" },
+      signal,
+    );
+    expect(explained.pattern).toBe("ops/");
+    expect(explained.level).toBe("principal");
+    expect(explained.can).toEqual(["read", "post"]);
+  });
 });
