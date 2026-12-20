@@ -150,6 +150,7 @@ export interface ErrorAnswer {
   code: string;
   message: string;
   hint?: string;
+  retryAfter?: number;
 }
 
 /** What the DO answers for one request: the method's output, or the error flat. */
@@ -158,18 +159,51 @@ export type BackendAnswer = { ok: true; output: unknown } | ErrorAnswer;
 const isMethod = (value: unknown): value is Method =>
   typeof value === "string" && METHOD_NAMES.has(value);
 
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * Whether an unknown decoded JSON value has the wire shape of a boundary
+ * request: a plain object with a string `method` and an object `caller`.
+ * Unknown `method` names still pass so the handler answers 501 `not_supported`.
+ */
+export function isBackendRequest(value: unknown): value is BackendRequest {
+  if (!isPlainRecord(value)) return false;
+  if (typeof value.method !== "string") return false;
+  if (!isPlainRecord(value.caller)) return false;
+  if ("identity" in value.caller) {
+    if (
+      !isPlainRecord(value.caller.identity) ||
+      !isPlainRecord(value.caller.identity.principal)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Answers one boundary request against a backend: invokes the named method with
  * the reconstructed caller and a signal, and returns the output as-is, or the
- * thrown HttpError flattened to `{ ok: false, status, code, message, hint? }`.
- * A method that throws anything else is the bug R4 names: it flattens to 500
- * `internal` here rather than escaping the protocol as a foreign object.
+ * thrown HttpError flattened to
+ * `{ ok: false, status, code, message, hint?, retryAfter? }`.
+ * Any other thrown value is a backend bug and flattens to 500 `internal` here
+ * rather than escaping the protocol as a foreign object.
  */
 export async function handleBackendRequest(
   backend: Backend,
   request: BackendRequest,
   signal: AbortSignal = new AbortController().signal,
 ): Promise<BackendAnswer> {
+  if (!isBackendRequest(request)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "invalid_request",
+      message:
+        "the board's Durable Object answers { method, caller, input } JSON",
+    };
+  }
   const handler = isMethod(request.method)
     ? (backend[request.method] as
         | ((
@@ -205,6 +239,7 @@ export async function handleBackendRequest(
         message: error.message,
       };
       if (error.hint !== undefined) answer.hint = error.hint;
+      if (error.retryAfter !== undefined) answer.retryAfter = error.retryAfter;
       return answer;
     }
     const message = error instanceof Error ? error.message : String(error);
