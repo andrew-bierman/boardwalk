@@ -1,14 +1,24 @@
 /**
  * The workerd receipt: proves the real-runtime behaviors the bun:sqlite shim structurally
- * cannot — `board()` serving under workerd, an authenticated request reaching the DO backend,
- * an unauthenticated request failing closed (401), and exact error statuses crossing the
- * Worker→DO boundary. It shells out to the `wrangler dev` CLI (as a Node process — wrangler's
- * programmatic APIs hang or miswire under the Bun runtime) against `templates/worker/`
- * and writes evidence/workerd-0.1.0.json.
+ * cannot — `board()` serving under workerd, shared-token fail-closed auth, channel/message/
+ * thread/task persistence in a real SQLite Durable Object, narrowed `x-board-can` enforcement
+ * across the Worker→DO boundary, and exact error statuses crossing the DO boundary. It shells
+ * out to the `wrangler dev` CLI (as a Node process — wrangler's programmatic APIs hang or
+ * miswire under the Bun runtime) against `templates/worker/` using an ephemeral port,
+ * `--var` secret injection (never touching `.dev.vars`), and a disposable `--persist-to`
+ * scratch directory, then writes `evidence/workerd-0.1.0.json`.
  *
  * Flags: `--json out=<path>` writes the receipt JSON to `path` (default evidence/).
  */
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:net";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -20,7 +30,7 @@ const evidenceDir = here("../evidence/");
 const defaultReceiptPath = join(evidenceDir, "workerd-0.1.0.json");
 const templateDir = here("../templates/worker/");
 const wranglerBin = here("../node_modules/wrangler/bin/wrangler.js");
-const DEV_VARS = "BOARD_TOKEN=receipt-test-token\n";
+const RECEIPT_TOKEN = "receipt-test-token";
 
 const parseOut = (argv: readonly string[]): string => {
   for (const arg of argv) {
@@ -35,6 +45,58 @@ const parseOut = (argv: readonly string[]): string => {
 
 type Check = { name: string; ok: boolean; detail: string };
 
+type MessagePayload = {
+  id?: string;
+  channel?: string;
+  text?: string;
+  re?: string;
+  task?: {
+    state?: string;
+    result?: string;
+  };
+};
+
+type EventPayload = {
+  type?: string;
+  payload?: { channel?: string };
+  message?: { channel?: string };
+};
+
+const eventChannel = (entry: EventPayload): string | undefined =>
+  entry.message?.channel ?? entry.payload?.channel;
+
+/** Allocates a free ephemeral TCP port on 127.0.0.1. */
+const allocateFreePort = (): Promise<number> =>
+  new Promise((resolve, reject) => {
+    const server = createServer();
+    server.unref();
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        server.close();
+        reject(new Error("failed to allocate an ephemeral TCP port"));
+        return;
+      }
+      const { port } = address;
+      server.close((closeError) => {
+        if (closeError) reject(closeError);
+        else resolve(port);
+      });
+    });
+  });
+
+/** Resolves the worker listen port from WORKERD_PORT if set, otherwise an ephemeral port. */
+const resolveWorkerPort = async (): Promise<number> => {
+  const raw = process.env.WORKERD_PORT?.trim();
+  if (!raw) return allocateFreePort();
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+    throw new Error(`invalid WORKERD_PORT: ${raw}`);
+  }
+  return parsed;
+};
+
 /** Waits until wrangler's stdout says Ready (or the deadline passes). */
 const waitUntilReady = async (
   stream: ReadableStream<Uint8Array>,
@@ -45,15 +107,17 @@ const waitUntilReady = async (
   let text = "";
   const deadline = Date.now() + deadlineMs;
   while (Date.now() < deadline) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const chunk = await Promise.race([
       reader.read(),
-      new Promise<"timeout">((resolve) =>
-        setTimeout(
+      new Promise<"timeout">((resolve) => {
+        timer = setTimeout(
           () => resolve("timeout"),
           Math.max(deadline - Date.now(), 250),
-        ),
-      ),
+        );
+      }),
     ]);
+    if (timer !== undefined) clearTimeout(timer);
     if (chunk === "timeout") break;
     if (chunk.done) break;
     text += decoder.decode(chunk.value, { stream: true });
@@ -68,12 +132,48 @@ const waitUntilReady = async (
 
 type Proc = ReturnType<typeof Bun.spawn>;
 
+/** Terminates the spawned wrangler process and waits cleanly for exit. */
+const stopProcess = async (proc: Proc | null): Promise<void> => {
+  if (proc === null) return;
+  proc.kill("SIGTERM");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const exited = await Promise.race([
+    proc.exited.then(() => true),
+    new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), 5_000);
+    }),
+  ]);
+  if (timer !== undefined) clearTimeout(timer);
+  if (!exited) {
+    proc.kill("SIGKILL");
+    await proc.exited;
+  }
+};
+
+const readJson = async <T>(response: Response): Promise<T | null> =>
+  (await response.json().catch(() => null)) as T | null;
+
+/** Removes a directory only if it is empty, preserving concurrent or developer state. */
+const tryRemoveEmptyDir = (dir: string): void => {
+  try {
+    rmdirSync(dir);
+  } catch {
+    // Absent or non-empty (e.g. concurrent receipt run or existing local state).
+  }
+};
+
 const run = async (): Promise<void> => {
   const receiptPath = parseOut(process.argv.slice(2));
   const checks: Check[] = [];
   const startedAt = new Date().toISOString();
-  const port = 18790;
+  const port = await resolveWorkerPort();
+  const inspectorPort = await allocateFreePort();
   const base = `http://127.0.0.1:${port}`;
+  const tempBase =
+    process.env.TMPDIR?.trim() ||
+    join(homedir(), ".cache", "board-cloudflare", "tmp");
+  mkdirSync(tempBase, { recursive: true });
+  const scratchDir = mkdtempSync(join(tempBase, "workerd-receipt-"));
   let proc: Proc | null = null;
 
   const record = (name: string, ok: boolean, detail = ""): void => {
@@ -81,17 +181,50 @@ const run = async (): Promise<void> => {
     console.log(`  ${ok ? "✓" : "✗"} ${name}${detail ? ` — ${detail}` : ""}`);
   };
 
-  // wrangler dev forwards worker vars from .dev.vars (not the shell environment); the
-  // receipt writes a disposable one so the verifier's credential exists in dev.
-  await Bun.write(`${templateDir}.dev.vars`, DEV_VARS);
+  const authHeaders = (
+    extra: Record<string, string> = {},
+  ): Record<string, string> => ({
+    authorization: `Bearer ${RECEIPT_TOKEN}`,
+    ...extra,
+  });
+
+  const jsonHeaders = (
+    extra: Record<string, string> = {},
+  ): Record<string, string> =>
+    authHeaders({ "content-type": "application/json", ...extra });
+
   try {
     proc = Bun.spawn(
-      ["node", wranglerBin, "dev", "--port", String(port), "--ip", "127.0.0.1"],
+      [
+        "node",
+        wranglerBin,
+        "dev",
+        "--config",
+        join(templateDir, "wrangler.jsonc"),
+        "--port",
+        String(port),
+        "--ip",
+        "127.0.0.1",
+        "--inspector-ip",
+        "127.0.0.1",
+        "--inspector-port",
+        String(inspectorPort),
+        "--var",
+        `BOARD_TOKEN:${RECEIPT_TOKEN}`,
+        "--persist-to",
+        join(scratchDir, "state"),
+      ],
       {
-        cwd: templateDir,
+        cwd: scratchDir,
         stdout: "pipe",
         stderr: "pipe",
-        env: { ...process.env, WRANGLER_SEND: "false" },
+        env: {
+          ...process.env,
+          TMPDIR: scratchDir,
+          WRANGLER_CACHE_DIR: join(scratchDir, "cache"),
+          WRANGLER_SEND: "false",
+          WRANGLER_SEND_METRICS: "false",
+        },
       },
     );
     const ready = await waitUntilReady(
@@ -113,10 +246,8 @@ const run = async (): Promise<void> => {
         attempts += 1;
       } while (discovery.status === 503 && attempts < 25);
 
-      // 1. Discovery: board() imports and serves under workerd — the runtime fact.
-      const discoveryBody = (await discovery
-        .json()
-        .catch(() => null)) as Record<string, unknown> | null;
+      // 1. Discovery: board() imports and serves under workerd.
+      const discoveryBody = await readJson<Record<string, unknown>>(discovery);
       record(
         "discovery",
         discovery.status === 200 &&
@@ -125,40 +256,227 @@ const run = async (): Promise<void> => {
         `status ${discovery.status} after ${attempts} polls`,
       );
 
-      // 2. An authenticated request reaches the DO backend: GET /tasks answers 200
-      //    with a tasks array, proving auth passed AND the DO backend served the read.
-      const tasks = await fetch(`${base}/tasks`, {
-        headers: { authorization: "Bearer receipt-test-token" },
-      });
-      const tasksBody = (await tasks.json().catch(() => null)) as {
-        tasks?: unknown;
-      } | null;
-      record(
-        "authenticated request reaches the backend",
-        tasks.status === 200 && Array.isArray(tasksBody?.tasks),
-        `status ${tasks.status}`,
-      );
-
-      // 3. Fail closed: the same request without the token answers 401.
+      // 2. Unauthenticated request fails closed with 401 and WWW-Authenticate: Bearer.
       const unauthed = await fetch(`${base}/tasks`);
+      const unauthedChallenge = unauthed.headers.get("www-authenticate") ?? "";
       record(
-        "unauthenticated request answers 401",
-        unauthed.status === 401,
-        `status ${unauthed.status}`,
+        "unauthenticated request fails closed",
+        unauthed.status === 401 && unauthedChallenge.includes("Bearer"),
+        `status ${unauthed.status} www-authenticate=${unauthedChallenge || "none"}`,
       );
 
-      // 4. Error crossing: a DO refusal crosses the Worker→DO boundary with status and code intact.
+      // 3. Wrong bearer token fails closed with 401.
+      const wrongToken = await fetch(`${base}/tasks`, {
+        headers: { authorization: "Bearer wrong-token" },
+      });
+      record(
+        "wrong bearer token fails closed",
+        wrongToken.status === 401,
+        `status ${wrongToken.status}`,
+      );
+
+      // 4. Channel creation and post persistence in real DO SQLite.
+      const createDev = await fetch(`${base}/channels`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ path: "dev" }),
+      });
+      const postRoot = await fetch(`${base}/messages`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ channel: "dev", text: "hello from workerd" }),
+      });
+      const postRootBody = await readJson<{ message?: MessagePayload }>(
+        postRoot,
+      );
+      const rootId = postRootBody?.message?.id;
+      const listDev = await fetch(`${base}/messages?channel=dev`, {
+        headers: authHeaders(),
+      });
+      const listDevBody = await readJson<{ messages?: MessagePayload[] }>(
+        listDev,
+      );
+      const persistedRoot = listDevBody?.messages?.find(
+        (entry) => entry.id === rootId,
+      );
+      record(
+        "channel creation and post persistence",
+        (createDev.status === 200 || createDev.status === 201) &&
+          postRoot.status === 201 &&
+          typeof rootId === "string" &&
+          listDev.status === 200 &&
+          persistedRoot?.text === "hello from workerd",
+        `channel ${createDev.status}, post ${postRoot.status}, list ${listDev.status}`,
+      );
+
+      // 5. Reply and thread read.
+      let replyOk = false;
+      let replyDetail = "skipped: missing rootId";
+      if (typeof rootId === "string") {
+        const postReply = await fetch(`${base}/messages`, {
+          method: "POST",
+          headers: jsonHeaders(),
+          body: JSON.stringify({ re: rootId, text: "reply from workerd" }),
+        });
+        const postReplyBody = await readJson<{ message?: MessagePayload }>(
+          postReply,
+        );
+        const replyId = postReplyBody?.message?.id;
+        const threadRes = await fetch(
+          `${base}/messages/${encodeURIComponent(rootId)}`,
+          {
+            headers: authHeaders(),
+          },
+        );
+        const threadBody = await readJson<{
+          message?: MessagePayload;
+          replies?: MessagePayload[];
+        }>(threadRes);
+        const matchedReply = threadBody?.replies?.find(
+          (entry) => entry.id === replyId,
+        );
+        replyOk =
+          postReply.status === 201 &&
+          typeof replyId === "string" &&
+          threadRes.status === 200 &&
+          threadBody?.message?.id === rootId &&
+          threadBody?.message?.text === "hello from workerd" &&
+          matchedReply?.text === "reply from workerd";
+        replyDetail = `reply ${postReply.status}, thread ${threadRes.status} (${threadBody?.replies?.length ?? 0} replies)`;
+      }
+      record("reply and thread read", replyOk, replyDetail);
+
+      // 6. Task create, claim, and complete lifecycle with fencing epoch + token.
+      const createTask = await fetch(`${base}/tasks`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ channel: "dev", text: "workerd e2e task" }),
+      });
+      const createTaskBody = await readJson<{ task?: MessagePayload }>(
+        createTask,
+      );
+      const taskId = createTaskBody?.task?.id;
+      let taskOk = false;
+      let taskDetail = `create ${createTask.status}`;
+      if (createTask.status === 201 && typeof taskId === "string") {
+        const claimTask = await fetch(
+          `${base}/tasks/${encodeURIComponent(taskId)}/claim`,
+          {
+            method: "POST",
+            headers: jsonHeaders(),
+            body: "{}",
+          },
+        );
+        const claimBody = await readJson<{
+          task?: MessagePayload;
+          claim?: { epoch?: number; token?: string };
+        }>(claimTask);
+        const epoch = claimBody?.claim?.epoch;
+        const token = claimBody?.claim?.token;
+        taskDetail = `create ${createTask.status}, claim ${claimTask.status}`;
+        if (
+          claimTask.status === 200 &&
+          typeof epoch === "number" &&
+          typeof token === "string" &&
+          token.length > 0
+        ) {
+          const completeTask = await fetch(
+            `${base}/tasks/${encodeURIComponent(taskId)}/complete`,
+            {
+              method: "POST",
+              headers: jsonHeaders(),
+              body: JSON.stringify({
+                epoch,
+                token,
+                result: "completed from workerd",
+              }),
+            },
+          );
+          const completeBody = await readJson<{ task?: MessagePayload }>(
+            completeTask,
+          );
+          taskOk =
+            completeTask.status === 200 &&
+            completeBody?.task?.task?.state === "completed" &&
+            completeBody?.task?.task?.result === "completed from workerd";
+          taskDetail = `create ${createTask.status}, claim ${claimTask.status}, complete ${completeTask.status} state=${completeBody?.task?.task?.state ?? "none"}`;
+        }
+      }
+      record("task create, claim, and complete lifecycle", taskOk, taskDetail);
+
+      // 7. Narrowed x-board-can authorization across the Worker→DO boundary.
+      const createSecret = await fetch(`${base}/channels`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ path: "secret" }),
+      });
+      const secretText = "secret payload from workerd";
+      const postSecret = await fetch(`${base}/messages`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ channel: "secret", text: secretText }),
+      });
+      const postSecretBody = await readJson<{ message?: MessagePayload }>(
+        postSecret,
+      );
+      const secretId = postSecretBody?.message?.id;
+      const narrowedHeaders = authHeaders({ "x-board-can": "dev/=read" });
+      const secretList = await fetch(`${base}/messages?channel=secret`, {
+        headers: narrowedHeaders,
+      });
+      const secretListBody = await readJson<{ messages?: MessagePayload[] }>(
+        secretList,
+      );
+      const secretDirect =
+        typeof secretId === "string"
+          ? await fetch(`${base}/messages/${encodeURIComponent(secretId)}`, {
+              headers: narrowedHeaders,
+            })
+          : null;
+      const narrowedEvents = await fetch(`${base}/events?after=0`, {
+        headers: narrowedHeaders,
+      });
+      const narrowedEventsRaw = await narrowedEvents.text();
+      let narrowedEventsBody: { events?: EventPayload[] } | null = null;
+      try {
+        narrowedEventsBody = JSON.parse(narrowedEventsRaw) as {
+          events?: EventPayload[];
+        };
+      } catch {
+        narrowedEventsBody = null;
+      }
+      const events = narrowedEventsBody?.events ?? [];
+      const devEventCount = events.filter(
+        (entry) => eventChannel(entry) === "dev",
+      ).length;
+      const secretEventCount = events.filter(
+        (entry) => eventChannel(entry) === "secret",
+      ).length;
+      record(
+        "narrowed x-board-can authorization across DO boundary",
+        (createSecret.status === 200 || createSecret.status === 201) &&
+          postSecret.status === 201 &&
+          typeof secretId === "string" &&
+          secretList.status === 200 &&
+          Array.isArray(secretListBody?.messages) &&
+          secretListBody.messages.length === 0 &&
+          secretDirect?.status === 404 &&
+          narrowedEvents.status === 200 &&
+          devEventCount > 0 &&
+          secretEventCount === 0 &&
+          !narrowedEventsRaw.includes(secretText),
+        `secret list=${secretListBody?.messages?.length ?? -1}, direct=${secretDirect?.status ?? 0}, events dev=${devEventCount} secret=${secretEventCount}`,
+      );
+
+      // 8. Error crossing: a DO refusal crosses the Worker→DO boundary with status and code intact.
       const missing = await fetch(`${base}/tasks/nonexistent/claim`, {
         method: "POST",
-        headers: {
-          authorization: "Bearer receipt-test-token",
-          "content-type": "application/json",
-        },
+        headers: jsonHeaders(),
         body: "{}",
       });
-      const missingBody = (await missing.json().catch(() => null)) as {
-        error?: { code?: string };
-      } | null;
+      const missingBody = await readJson<{ error?: { code?: string } }>(
+        missing,
+      );
       record(
         "error status and code cross the DO boundary",
         missing.status === 404 &&
@@ -169,8 +487,10 @@ const run = async (): Promise<void> => {
   } catch (error) {
     record("workerd runtime started", false, String(error));
   } finally {
-    proc?.kill();
-    rmSync(`${templateDir}.dev.vars`, { force: true });
+    await stopProcess(proc);
+    rmSync(scratchDir, { recursive: true, force: true });
+    tryRemoveEmptyDir(join(templateDir, ".wrangler", "tmp"));
+    tryRemoveEmptyDir(join(templateDir, ".wrangler"));
   }
 
   const receipt = {
