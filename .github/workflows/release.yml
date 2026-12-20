@@ -13,9 +13,10 @@ jobs:
   publish:
     if: ${{ toJSON(github.event.repository.private) == 'false' || (github.event_name == 'push' && github.ref_type == 'tag') }}
     runs-on: [self-hosted, linux, x64]
-    env:
-      TMPDIR: ${{ runner.temp }}
+    timeout-minutes: 15
     steps:
+      - name: Configure TMPDIR
+        run: echo "TMPDIR=${RUNNER_TEMP}" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -32,6 +33,12 @@ jobs:
       - run: bun run conformance
       - run: bun run receipt:workerd
       - run: bun run build
+      - name: Verify Worker template dry-run bundle
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: (cd templates/worker && ../../node_modules/.bin/wrangler deploy --dry-run --outdir "$RUNNER_TEMP/worker-dry-run")
+      - name: Verify npm package contents
+        run: bun run scripts/verify-package.ts
       - run: npm publish --provenance
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
