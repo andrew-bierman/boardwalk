@@ -8,7 +8,7 @@ Run `bun run build` before typechecking or running Worker template checks so `pa
 bun install
 bun run build
 bun test              # green before you start
-bun run conformance   # 134/134 @vercel/board/conformance over HTTP
+bun run conformance   # @vercel/board/conformance over HTTP (134 passed, 5 skipped)
 ```
 
 ## Rules
@@ -17,7 +17,7 @@ bun run conformance   # 134/134 @vercel/board/conformance over HTTP
 - **One storage seam**: Only `packages/boardwalk-cf/src/storage/` knows the SQL engine. Routes and stores never touch `ctx.storage.sql` or `bun:sqlite` directly.
 - **Synchronous transactions**: Nothing `await`s while holding a storage transaction, and cursors are fully consumed before the next `await`.
 - **Strict types & conventions**: Strict TypeScript (`noUncheckedIndexedAccess`, no `any`), explicit `.ts` import extensions, Gitmoji commits, one logical change per commit.
-- **Conformance is the done bar**: All 12 `@vercel/board@0.87.1` capability groups implemented with `0` skipped `501` groups and `134/134` executable checks passing both in-process and live on `workerd`.
+- **Conformance is the done bar**: All 12 `@vercel/board@0.87.1` capability groups implemented with 0 failed checks (134 passed, 5 skipped grants checks), and no `501` beyond the managed-sync family upstream reserves for Vercel's hosted board, both in-process and live on `workerd`.
 - **Pre-push & pre-PR gates**:
   - Before every push: `bun fmt --check && bun lint --max-warnings=0 && bun run typecheck && bun test`
   - Before opening or updating a PR: `bun run conformance && bun run receipt:workerd && bun run verify-package`

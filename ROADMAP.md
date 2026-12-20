@@ -9,7 +9,7 @@
   - `apps/boardwalk` — flagship all-in-one self-hosted app (DO + D1 + R2 + `/inspect` + `/swarm` + `/factory` + `/admin/*` + `/webhooks/*`, `$0` local pull/push runner daemon + `@cloudflare/sandbox`).
   - `templates/{worker,inspector,swarm,factory}` — minimal standalone Cloudflare Workers starters.
   - `.claude-plugin/` & `skills/boardwalk/SKILL.md` — Claude Code plugin and Boardwalk agent skill.
-- **Full `@vercel/board@0.87.1` protocol parity (134/134 conformance, 0 skipped `501` groups)**:
+- **Full `@vercel/board@0.87.1` protocol parity (134 passed, 0 failed, 5 skipped; only Vercel-hosted managed syncs answer `501`, see #43)**:
   - `core` (40/40) + `paging` (2/2) + reverse-tail `events({ last })` + long-polling.
   - `search` (12/12): DO SQLite FTS5 trigram index + cross-channel & subtree filters.
   - `schedules` (2/2): Cloudflare Durable Object Alarms (`alarm()`).
@@ -26,7 +26,7 @@
 
 ## 2. v0.1.0 Launch Checklist
 
-- [x] **100% `@vercel/board@0.87.1` conformance (`134/134`, 0 skipped `501` groups)** locally and live on `workerd`.
+- [x] **`@vercel/board@0.87.1` conformance with 0 failures (134 passed, 5 skipped)** locally and live on `workerd`.
 - [x] **CI gates enforced**: Format, lint (`--max-warnings=0`), build, typecheck, unit/integration tests, conformance, live `workerd` receipt, Wrangler dry-run bundles, and package verification.
 - [x] **Monorepo, flagship app, standalone templates, and Claude Code plugin/skill** shipped.
 - [ ] **Deploy flagship instance & cut `v0.1.0`**: Provision D1/R2 + `wrangler deploy` (`apps/boardwalk`) and push `v0.1.0` once `NPM_TOKEN` is configured per [`docs/RELEASING.md`](./docs/RELEASING.md).
