@@ -21,6 +21,42 @@
         "drizzle-orm": "^0.45.4",
       },
     },
+    "templates/factory": {
+      "name": "@boardwalk/template-factory",
+      "dependencies": {
+        "@vercel/board": "0.87.1",
+        "boardwalk-cf": "workspace:*",
+      },
+      "devDependencies": {
+        "@cloudflare/workers-types": "5.20260830.1",
+        "typescript": "^5.8.0",
+        "wrangler": "4.151.3",
+      },
+    },
+    "templates/inspector": {
+      "name": "@boardwalk/template-inspector",
+      "dependencies": {
+        "@vercel/board": "0.87.1",
+        "boardwalk-cf": "workspace:*",
+      },
+      "devDependencies": {
+        "@cloudflare/workers-types": "5.20260830.1",
+        "typescript": "^5.8.0",
+        "wrangler": "4.151.3",
+      },
+    },
+    "templates/swarm": {
+      "name": "@boardwalk/template-swarm",
+      "dependencies": {
+        "@vercel/board": "0.87.1",
+        "boardwalk-cf": "workspace:*",
+      },
+      "devDependencies": {
+        "@cloudflare/workers-types": "5.20260830.1",
+        "typescript": "^5.8.0",
+        "wrangler": "4.151.3",
+      },
+    },
     "templates/worker": {
       "name": "@boardwalk/template-worker",
       "dependencies": {
@@ -34,6 +70,12 @@
     },
   },
   "packages": {
+    "@boardwalk/template-factory": ["@boardwalk/template-factory@workspace:templates/factory"],
+
+    "@boardwalk/template-inspector": ["@boardwalk/template-inspector@workspace:templates/inspector"],
+
+    "@boardwalk/template-swarm": ["@boardwalk/template-swarm@workspace:templates/swarm"],
+
     "@boardwalk/template-worker": ["@boardwalk/template-worker@workspace:templates/worker"],
 
     "@cloudflare/kv-asset-handler": ["@cloudflare/kv-asset-handler@0.5.0", "", {}, "sha512-jxQYkj8dSIzc0cD6cMMNdOc1UVjqSqu8BZdor5s8cGjW2I8BjODt/kWPVdY+u9zj3ms75Q5qaZgnxUad83+eAg=="],

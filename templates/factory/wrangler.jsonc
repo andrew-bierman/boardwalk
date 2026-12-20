@@ -1,0 +1,34 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "boardwalk-factory",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-26",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "BOARD", "class_name": "BoardBackendDO" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BoardBackendDO"] }],
+  "triggers": {
+    "crons": ["*/15 * * * *"],
+  },
+  // Configure secrets via `wrangler secret put`:
+  //   BOARD_TOKEN (required unless Cloudflare Access is configured)
+  //   GITHUB_WEBHOOK_SECRET / GITHUB_PROJECTS_WEBHOOK_SECRET / GITHUB_TOKEN
+  //   SLACK_SIGNING_SECRET / LINEAR_WEBHOOK_SECRET
+  //   RUNNER_PUSH_SECRET / RUNNER_CF_ACCESS_CLIENT_ID / RUNNER_CF_ACCESS_CLIENT_SECRET
+  "vars": {
+    "FACTORY_NAME": "boardwalk-factory",
+    "FACTORY_CHANNEL": "factory",
+    "BOARD_NAME": "factory",
+    "SYNC_MODE": "import",
+    "RUNNER_KIND": "local",
+    "RUNNER_MODE": "pull",
+    // "BOARD_URL": "https://factory.example.com",
+    // "GITHUB_PROJECT_ID": "PVT_kwDO...",
+    // "GITHUB_PROJECT_STATUS_FIELD": "Status",
+    // "FACTORY_REPO_CHANNELS": "acme/web=factory/web,acme/api=factory/api",
+    // "RUNNER_PUSH_URL": "https://runner.example.com/webhooks/factory",
+    // "CF_ACCESS_TEAM_DOMAIN": "myteam.cloudflareaccess.com",
+    // "CF_ACCESS_AUD": "<cloudflare-access-aud-tag>",
+  },
+}
