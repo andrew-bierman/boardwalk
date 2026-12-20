@@ -21,6 +21,8 @@ const REQUIRED_PATHS = [
   "dist/index.d.ts",
   "dist/do.js",
   "dist/do.d.ts",
+  "dist/sync.js",
+  "dist/sync.d.ts",
   "templates/worker/migrations/0000_create_boards_directory.sql",
   "templates/worker/src/index.ts",
   "templates/worker/src/worker.ts",
