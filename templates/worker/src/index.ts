@@ -17,6 +17,7 @@ export { BoardBackendDO };
 export interface Env extends WorkerEnv {
   BOARD: DurableObjectNamespace;
   BOARDS_DB?: D1Database;
+  BOARD_BLOBS?: R2Bucket;
 }
 
 const handler = createWorkerHandler();

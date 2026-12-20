@@ -1,6 +1,7 @@
 import { board, HttpError } from "@vercel/board";
 import { createLayeredAuthenticator } from "./auth/layered.ts";
 import { cf, type CfBinding, type CfTransport } from "./cf.ts";
+import type { UploadTicketAnswer } from "./do/core.ts";
 import {
   createBoardDirectory,
   type BoardDirectoryEntry,
@@ -8,12 +9,22 @@ import {
   type D1DatabaseLike,
   type UpdateBoardInput,
 } from "./directory/directory.ts";
+import { DIRECT_UPLOAD_BYTES_MAX } from "./routes/attachments.ts";
+import {
+  dataKey,
+  R2BlobStore,
+  readAllBytes,
+  type BlobStore,
+  type R2BucketLike,
+} from "./storage/blob.ts";
 
 /** Environment bindings consumed by the Cloudflare multi-board Worker handler. */
 export interface BoardWorkerEnv {
   BOARD: CfBinding;
   /** Optional thin D1 directory binding enabling `/boards` and `/boards/:slug/*`. */
   BOARDS_DB?: D1DatabaseLike;
+  /** Optional R2 bucket binding for durable attachment storage and direct uploads. */
+  BOARD_BLOBS?: R2BucketLike;
   /** Shared bearer token for CLI (`vb`) and agent callers. */
   BOARD_TOKEN?: string;
   /** Default single-board Durable Object name when serving root routes (defaults to `"general"`). */
@@ -29,6 +40,14 @@ export interface BoardWorkerEnv {
 export interface MultiBoardHandlerOptions {
   /** Override DO transport (used by in-process tests; omitted uses real DO stub fetch). */
   transportFor?: (name: string) => CfTransport;
+  /** Override per-board BlobStore (used by in-process tests; omitted wraps `env.BOARD_BLOBS`). */
+  blobsFor?: (name: string) => BlobStore;
+  /** Override upload ticket verification against the board DO (used by in-process tests). */
+  verifyUploadTicket?: (
+    name: string,
+    id: string,
+    token: string,
+  ) => Promise<UploadTicketAnswer>;
   /** Override JWKS fetch for deterministic Cloudflare Access JWT tests. */
   jwksFetch?: typeof globalThis.fetch;
   /** Override clock in ms. */
@@ -37,6 +56,7 @@ export interface MultiBoardHandlerOptions {
 
 const DEFAULT_BOARD_NAME = "general";
 const BOARDS_ITEM_ROUTE = /^\/boards\/([^/]+)(\/.*)?$/;
+const DIRECT_UPLOAD_ROUTE = /^\/uploads\/([A-Za-z0-9_][A-Za-z0-9_-]{0,127})$/;
 
 function resolveBoardName(raw: string | undefined): string {
   const trimmed = raw?.trim();
@@ -127,13 +147,180 @@ async function readJsonBody(
 export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
   fetch: (request: Request, env: BoardWorkerEnv) => Promise<Response>;
 } {
-  const makeBackend = (env: BoardWorkerEnv, name: string) =>
-    cf(env.BOARD, {
+  const resolveBlobs = (
+    env: BoardWorkerEnv,
+    name: string,
+  ): BlobStore | undefined => {
+    if (options.blobsFor) return options.blobsFor(name);
+    if (env.BOARD_BLOBS) return new R2BlobStore(env.BOARD_BLOBS);
+    return undefined;
+  };
+
+  const makeBackend = (
+    env: BoardWorkerEnv,
+    name: string,
+    uploadBaseUrl: string,
+  ) => {
+    const blobs = resolveBlobs(env, name);
+    return cf(env.BOARD, {
       name,
+      uploadBaseUrl,
+      ...(blobs !== undefined ? { blobs } : {}),
       ...(options.transportFor
         ? { transport: options.transportFor(name) }
         : {}),
     });
+  };
+
+  const verifyTicket = async (
+    env: BoardWorkerEnv,
+    boardName: string,
+    id: string,
+    token: string,
+  ): Promise<UploadTicketAnswer> => {
+    if (options.verifyUploadTicket) {
+      return options.verifyUploadTicket(boardName, id, token);
+    }
+    const stub = env.BOARD.get(env.BOARD.idFromName(boardName));
+    const response = await stub.fetch(
+      "https://boardwalk-cf.do/__upload-ticket",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id, token }),
+      },
+    );
+    const decoded = (await response.json()) as UploadTicketAnswer;
+    return decoded;
+  };
+
+  const handleDirectUpload = async (
+    request: Request,
+    env: BoardWorkerEnv,
+    boardName: string,
+    ticketId: string,
+  ): Promise<Response> => {
+    if (request.method !== "PUT") {
+      return Response.json(
+        {
+          error: {
+            code: "method_not_allowed",
+            message: `method ${request.method} not allowed on /uploads/${ticketId}`,
+          },
+        },
+        { status: 405, headers: { allow: "PUT" } },
+      );
+    }
+    const token = request.headers.get("x-upload-token");
+    if (!token) {
+      return Response.json(
+        {
+          error: {
+            code: "unauthorized",
+            message: "missing x-upload-token header",
+          },
+        },
+        { status: 401 },
+      );
+    }
+    const blobStore = resolveBlobs(env, boardName);
+    if (blobStore === undefined) {
+      return Response.json(
+        {
+          error: {
+            code: "no_direct_uploads",
+            message:
+              "direct uploads require a BOARD_BLOBS R2 bucket binding on this Worker",
+          },
+        },
+        { status: 501 },
+      );
+    }
+    const verified = await verifyTicket(env, boardName, ticketId, token);
+    if (!verified.ok) {
+      return Response.json(
+        { error: { code: verified.code, message: verified.message } },
+        { status: verified.status },
+      );
+    }
+    const contentLengthHeader = request.headers.get("content-length");
+    let hasExactLength = false;
+    if (contentLengthHeader !== null) {
+      if (!/^\d+$/.test(contentLengthHeader)) {
+        return Response.json(
+          {
+            error: {
+              code: "invalid_request",
+              message: "invalid content-length header",
+            },
+          },
+          { status: 400 },
+        );
+      }
+      const declared = Number(contentLengthHeader);
+      if (declared > DIRECT_UPLOAD_BYTES_MAX) {
+        return Response.json(
+          {
+            error: {
+              code: "too_large",
+              message: `direct uploads are at most ${DIRECT_UPLOAD_BYTES_MAX / 1024 / 1024} MB`,
+            },
+          },
+          { status: 413 },
+        );
+      }
+      if (declared !== verified.size) {
+        return Response.json(
+          {
+            error: {
+              code: "size_mismatch",
+              message: `expected ${verified.size} bytes for ${verified.id}, got content-length ${declared}`,
+            },
+          },
+          { status: 400 },
+        );
+      }
+      hasExactLength = true;
+    }
+    if (request.body === null) {
+      return Response.json(
+        { error: { code: "invalid_request", message: "the file is empty" } },
+        { status: 400 },
+      );
+    }
+    if (hasExactLength) {
+      // Stream directly to R2 / BlobStore without buffering when Content-Length matches the ticket.
+      await blobStore.put(dataKey(verified.id), request.body, verified.type);
+    } else {
+      let bytes: Uint8Array;
+      try {
+        bytes = await readAllBytes(request.body, verified.size);
+      } catch {
+        return Response.json(
+          {
+            error: {
+              code: "size_mismatch",
+              message: `upload exceeded declared size ${verified.size} bytes`,
+            },
+          },
+          { status: 400 },
+        );
+      }
+      if (bytes.byteLength !== verified.size) {
+        return Response.json(
+          {
+            error: {
+              code: "size_mismatch",
+              message: `expected ${verified.size} bytes for ${verified.id}, got ${bytes.byteLength}`,
+            },
+          },
+          { status: 400 },
+        );
+      }
+      await blobStore.put(dataKey(verified.id), bytes, verified.type);
+    }
+    return Response.json({ ok: true, id: verified.id, size: verified.size });
+  };
 
   return {
     async fetch(request: Request, env: BoardWorkerEnv): Promise<Response> {
@@ -266,6 +453,36 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
           }
         }
 
+        // Direct upload endpoint for a multi-board tenant: PUT /boards/:slug/uploads/:ticket
+        const boardUploadMatch = DIRECT_UPLOAD_ROUTE.exec(rest);
+        if (boardUploadMatch) {
+          if (!env.BOARDS_DB) return directoryNotConfigured();
+          const directory = createBoardDirectory(env.BOARDS_DB);
+          let entry: BoardDirectoryEntry | null;
+          try {
+            entry = await directory.getBySlug(slug);
+          } catch (error) {
+            return jsonError(error);
+          }
+          if (entry === null) {
+            return Response.json(
+              {
+                error: {
+                  code: "board_not_found",
+                  message: `board not found: ${slug}`,
+                },
+              },
+              { status: 404 },
+            );
+          }
+          return handleDirectUpload(
+            request,
+            env,
+            entry.id,
+            boardUploadMatch[1]!,
+          );
+        }
+
         // All other /boards/:slug/* requests route to that board's isolated Durable Object.
         // Authenticate before querying D1 (except unauthenticated discovery on the board root)
         // so unauthenticated callers cannot enumerate slugs or burn D1 reads.
@@ -302,17 +519,28 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         const boardUrl = `${baseUrl}/boards/${entry.slug}`;
 
         const team = board({
-          backend: makeBackend(env, entry.id),
+          backend: makeBackend(env, entry.id, boardUrl),
           authenticate,
           url: boardUrl,
         });
         return team.fetch(forwarded);
       }
 
-      // 3. Single-board backwards compatibility at root (no D1 binding required).
+      // 3. Direct upload endpoint for the root single-board mode: PUT /uploads/:ticket
+      const rootUploadMatch = DIRECT_UPLOAD_ROUTE.exec(pathname);
+      if (rootUploadMatch) {
+        return handleDirectUpload(
+          request,
+          env,
+          resolveBoardName(env.BOARD_NAME),
+          rootUploadMatch[1]!,
+        );
+      }
+
+      // 4. Single-board backwards compatibility at root (no D1 binding required).
       const boardUrl = env.BOARD_URL?.trim();
       const team = board({
-        backend: makeBackend(env, resolveBoardName(env.BOARD_NAME)),
+        backend: makeBackend(env, resolveBoardName(env.BOARD_NAME), baseUrl),
         authenticate,
         ...(boardUrl && boardUrl.length > 0 ? { url: boardUrl } : {}),
       });

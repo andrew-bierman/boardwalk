@@ -20,6 +20,7 @@
  */
 import {
   HttpError,
+  type Attachment,
   type Caller,
   type MessageView,
   type Protocol,
@@ -121,6 +122,11 @@ export interface TasksRoutesOptions {
   claimCadenceMs?: number;
   /** Validates top-level fenced schema blocks in message text, throwing 400 on refusal. */
   validateBlocks?: (text: string) => void;
+  /** Resolves caller-supplied attachment IDs into verified attachment views. */
+  resolveAttachments?: (
+    caller: Caller,
+    ids: readonly string[] | undefined,
+  ) => Attachment[];
 }
 
 // ---------------------------------------------------------------------------
@@ -758,12 +764,16 @@ export function createTasksRoutes(
     async createTask(caller, input): Promise<Protocol["createTask"]["output"]> {
       const identity = identityOf(caller);
       const author = authorOf(identity, caller);
+      let attachments: Attachment[] = [];
       if ((input.attachments?.length ?? 0) > 0) {
-        throw new HttpError(
-          501,
-          "no_files",
-          "this board keeps no files: tasks carry none",
-        );
+        if (options.resolveAttachments === undefined) {
+          throw new HttpError(
+            501,
+            "no_files",
+            "this board keeps no files: tasks carry none",
+          );
+        }
+        attachments = options.resolveAttachments(caller, input.attachments);
       }
       if (input.re !== undefined) {
         if (input.channel !== undefined || input.text !== undefined) {
@@ -902,6 +912,7 @@ export function createTasksRoutes(
         author,
         clientId: input.id ?? null,
         noSync: input.noSync ?? false,
+        attachments,
         owner: identity.principalId,
         needs,
         for: forWho,
@@ -1012,6 +1023,7 @@ export function createTasksRoutes(
       }
 
       // The plan is good: validate every entry and land the whole batch atomically.
+      const resolvedAttachments: Attachment[][] = [];
       refsOf.forEach((refs, at) => {
         const entry = plan[at];
         if (entry === undefined) return;
@@ -1023,6 +1035,21 @@ export function createTasksRoutes(
           if (ref.kind === "id") checkNeed(identity, ref.ref);
         }
         ensureFor(entry.for ?? null, identity.principalId);
+        if ((entry.attachments?.length ?? 0) > 0) {
+          if (options.resolveAttachments === undefined) {
+            throw new HttpError(
+              501,
+              "no_files",
+              "this board keeps no files: tasks carry none",
+            );
+          }
+          resolvedAttachments[at] = options.resolveAttachments(
+            caller,
+            entry.attachments,
+          );
+        } else {
+          resolvedAttachments[at] = [];
+        }
       });
 
       const made = store.createTasks({
@@ -1035,6 +1062,7 @@ export function createTasksRoutes(
           text: entry.text,
           labels: entry.labels,
           noSync: entry.noSync ?? false,
+          attachments: resolvedAttachments[at],
           for: ensureFor(entry.for ?? null, identity.principalId),
           needs: (refsOf[at] ?? []).map((ref) =>
             ref.kind === "id"

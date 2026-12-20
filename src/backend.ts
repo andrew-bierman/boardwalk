@@ -11,10 +11,13 @@ import { BoardStore } from "./store/store.ts";
 import { SchemasStore } from "./store/schemas-store.ts";
 import { InboxStore } from "./store/inbox-store.ts";
 import { ScheduleStore } from "./store/schedule-store.ts";
+import { AttachmentsStore } from "./store/attachments-store.ts";
 import { GrantsStore } from "./store/grants-store.ts";
 import { SyncStore } from "./store/sync-store.ts";
+import { MemoryBlobStore, type BlobStore } from "./storage/blob.ts";
 import type { AlarmScheduler, Storage } from "./storage/interface.ts";
 import { createThreadsRoutes } from "./routes/threads.ts";
+import { createAttachmentsRoutes } from "./routes/attachments.ts";
 import { createEventsRoutes } from "./routes/events.ts";
 import { assertValidBlocks, createSchemasRoutes } from "./routes/schemas.ts";
 import { createInboxRoutes } from "./routes/inbox.ts";
@@ -189,6 +192,10 @@ const IMPLEMENTED: ReadonlySet<Method> = new Set<Method>([
   "updateGrant",
   "explain",
   "revokeGrant",
+  "upload",
+  "attachment",
+  "uploadStart",
+  "uploadFinish",
 ]);
 
 const refusalOf = (method: Method): HttpError => {
@@ -211,6 +218,10 @@ export interface BackendOptions {
   storage?: Storage;
   /** Optional alarm scheduler hook; defaults to `storage.alarm` when present. */
   alarm?: AlarmScheduler;
+  /** Blob store for attachment bytes; omitted builds an in-memory store. */
+  blobs?: BlobStore;
+  /** Optional public base URL used to form direct upload ticket URLs. */
+  uploadBaseUrl?: string;
 }
 
 /** Backend extended with the alarm/schedule firing hook invoked by Durable Object alarms. */
@@ -249,6 +260,8 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
   const storage = options.storage ?? shimStorage(options.file ?? ":memory:");
   const store = new BoardStore(storage);
   const grantsStore = new GrantsStore(storage);
+  const attachmentsStore = new AttachmentsStore(storage);
+  const blobs = options.blobs ?? new MemoryBlobStore();
   const waiters: Waiters = createWaiters();
   store.onCommit((seqs) => waiters.wake(seqs));
   const sync = new SyncStore(storage, {
@@ -283,6 +296,12 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
   const binding = (): BoardBinding | null => bound;
 
   const grantsRoutes = createGrantsRoutes(grantsStore, { binding });
+  const attachmentsRoutes = createAttachmentsRoutes(attachmentsStore, blobs, {
+    binding,
+    ...(options.uploadBaseUrl !== undefined
+      ? { uploadBaseUrl: options.uploadBaseUrl }
+      : {}),
+  });
   const typingTracker = createTypingTracker(store, { binding });
   const schedulesController = createSchedulesRoutes(store, scheduleStore, {
     alarm: options.alarm ?? storage.alarm,
@@ -297,12 +316,20 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
       const prepared = await grantsRoutes.prepareChannelRename(caller, rename);
       return (tx) => grantsStore.applyCansWith(tx.run, prepared.changes);
     },
+    resolveAttachments: attachmentsRoutes.resolveAttachments,
   });
   const events = createEventsRoutes(store, waiters, {});
   const inboxRoutes = createInboxRoutes(store, inboxStore);
-  const tasks = createTasksRoutes(store, { validateBlocks });
+  const tasks = createTasksRoutes(store, {
+    validateBlocks,
+    resolveAttachments: attachmentsRoutes.resolveAttachments,
+  });
   const watchers = createWatchersRoutes(store, sync, waiters, { binding });
-  const syncRoutes = createSyncRoutes(store, sync, { binding });
+  const syncRoutes = createSyncRoutes(store, sync, {
+    binding,
+    resolveAttachments: attachmentsRoutes.resolveAttachments,
+    resolveLinks: attachmentsRoutes.resolveLinks,
+  });
   const schemasRoutes = createSchemasRoutes(schemasStore);
 
   const refused = Object.fromEntries(
@@ -341,6 +368,10 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
     updateGrant: grantsRoutes.updateGrant,
     explain: grantsRoutes.explain,
     revokeGrant: grantsRoutes.revokeGrant,
+    upload: attachmentsRoutes.upload,
+    attachment: attachmentsRoutes.attachment,
+    uploadStart: attachmentsRoutes.uploadStart,
+    uploadFinish: attachmentsRoutes.uploadFinish,
     fireDueSchedules: (nowMs?: number) =>
       schedulesController.fireDueSchedules(nowMs),
   } satisfies BoardBackend;

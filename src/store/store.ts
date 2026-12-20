@@ -1,6 +1,8 @@
 import { asc, desc, eq, gt, lte, sql } from "drizzle-orm";
 import type {
+  Attachment,
   ChannelView,
+  LinkView,
   MessageView,
   TaskClaim,
   TaskView,
@@ -82,6 +84,8 @@ export interface PostInput {
   fromKey?: string | null;
   origin?: JsonValue;
   noSync?: boolean;
+  attachments?: readonly Attachment[];
+  links?: readonly LinkView[];
 }
 
 export interface ReplyInput extends Omit<PostInput, "labels"> {
@@ -109,6 +113,7 @@ export interface CreateTasksItemInput {
   text: string;
   labels?: BoardLabels;
   noSync?: boolean;
+  attachments?: readonly Attachment[];
   needs?: readonly (
     { kind: "id"; ref: string } | { kind: "key"; index: number }
   )[];
@@ -509,10 +514,46 @@ export class BoardStore {
             numeric,
           );
           tx.run("DELETE FROM messages_fts WHERE rowid = ?", numeric);
+          tx.run(
+            "DELETE FROM message_attachments WHERE message_id = ?",
+            numeric,
+          );
+          tx.run("DELETE FROM message_links WHERE message_id = ?", numeric);
+          tx.run(
+            "DELETE FROM message_link_attachments WHERE message_id = ?",
+            numeric,
+          );
           tx.journal("message.deleted", input.actor, {
             id: numeric,
             thread: Number(row.thread),
           });
+          return this.readIn(tx, numeric);
+        },
+      }),
+    );
+  }
+
+  /** Replaces a non-deleted message's external link snapshots and linked file refs. */
+  setMessageLinks(
+    id: string,
+    links: readonly LinkView[],
+  ): StoreResult<MessageView> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    const tooLarge = guardJsonBytes(links);
+    if (tooLarge) return refused(tooLarge);
+    return this.map(
+      this.run({
+        claim: {
+          query: "SELECT id FROM messages WHERE id = ?",
+          args: [numeric],
+        },
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          if (this.isDeleted(tx.rows, numeric)) {
+            return { ok: false, conflict: NOT_FOUND };
+          }
+          this.writeLinksInTx(tx, numeric, links);
           return this.readIn(tx, numeric);
         },
       }),
@@ -890,6 +931,7 @@ export class BoardStore {
                 author: input.author,
                 clientId: null,
                 noSync: item.noSync ?? false,
+                attachments: item.attachments,
                 labels: this.mergeTaskLabel(
                   labelApi.toStoredLabels(item.labels ?? {}),
                   {},
@@ -2637,6 +2679,54 @@ export class BoardStore {
       id,
       input.text.toLowerCase(),
     );
+    if (input.attachments !== undefined && input.attachments.length > 0) {
+      input.attachments.forEach((attachment, position) => {
+        tx.run(
+          "INSERT OR REPLACE INTO message_attachments (message_id, position, attachment_id, data) VALUES (?, ?, ?, ?)",
+          id,
+          position,
+          attachment.id,
+          JSON.stringify(attachment),
+        );
+      });
+    }
+    if (input.links !== undefined && input.links.length > 0) {
+      this.writeLinksInTx(tx, id, input.links);
+    }
+  }
+
+  private writeLinksInTx(
+    tx: Tx,
+    messageId: number,
+    links: readonly LinkView[],
+  ): void {
+    tx.run(
+      "DELETE FROM message_link_attachments WHERE message_id = ?",
+      messageId,
+    );
+    if (links.length === 0) {
+      tx.run("DELETE FROM message_links WHERE message_id = ?", messageId);
+      return;
+    }
+    tx.run(
+      "INSERT INTO message_links (message_id, links) VALUES (?, ?) ON CONFLICT(message_id) DO UPDATE SET links = excluded.links",
+      messageId,
+      JSON.stringify(links),
+    );
+    const seen = new Set<string>();
+    for (const link of links) {
+      for (const file of link.snapshot?.files ?? []) {
+        const attachmentId = file.attachment?.id;
+        if (attachmentId !== undefined && !seen.has(attachmentId)) {
+          seen.add(attachmentId);
+          tx.run(
+            "INSERT OR IGNORE INTO message_link_attachments (message_id, attachment_id) VALUES (?, ?)",
+            messageId,
+            attachmentId,
+          );
+        }
+      }
+    }
   }
 
   private readMessage(
@@ -2649,6 +2739,35 @@ export class BoardStore {
     if (!view.ok) return { ok: false, code: "not_found" };
     let message = view.value;
     if (!message.deleted) {
+      const attachmentRows = read(
+        "SELECT data FROM message_attachments WHERE message_id = ? ORDER BY position ASC",
+        id,
+      );
+      if (attachmentRows.length > 0) {
+        const attachments: Attachment[] = [];
+        for (const attRow of attachmentRows) {
+          try {
+            attachments.push(JSON.parse(String(attRow.data)) as Attachment);
+          } catch {
+            // Skip corrupted attachment metadata rather than poisoning message reads.
+          }
+        }
+        message = { ...message, attachments };
+      }
+      const linkRow = read(
+        "SELECT links FROM message_links WHERE message_id = ?",
+        id,
+      )[0];
+      if (linkRow !== undefined && typeof linkRow.links === "string") {
+        try {
+          const parsedLinks = JSON.parse(linkRow.links) as LinkView[];
+          if (Array.isArray(parsedLinks)) {
+            message = { ...message, links: parsedLinks };
+          }
+        } catch {
+          // Skip corrupted link JSON rather than poisoning message reads.
+        }
+      }
       const task = this.readTask(read, id);
       if (task) {
         message = { ...message, task };

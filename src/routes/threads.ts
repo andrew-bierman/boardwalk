@@ -13,6 +13,7 @@
 import { Buffer } from "node:buffer";
 import {
   HttpError,
+  type Attachment,
   type BoardBinding,
   type Caller,
   type ChannelsPage,
@@ -130,6 +131,11 @@ export interface ThreadsRoutesOptions {
       under: { from: boolean; to: boolean };
     },
   ) => Promise<(tx: Tx) => void>;
+  /** Resolves caller-supplied attachment IDs into verified attachment views. */
+  resolveAttachments?: (
+    caller: Caller,
+    ids: readonly string[] | undefined,
+  ) => Attachment[];
 }
 
 /** The methods of the Backend's method table this module fills. */
@@ -365,14 +371,16 @@ function ensureChannel(path: string): string {
 }
 
 /** A message's text within the protocol bound, and present at all. */
-function ensureText(text: string): void {
+function ensureText(text: string, hasAttachments = false): void {
   if (text.length > MESSAGE_TEXT_MAX) {
     throw badRequest(
       `A message's text is at most ${MESSAGE_TEXT_MAX.toLocaleString("en-US")} characters.`,
       "text_too_long",
     );
   }
-  if (text.trim().length === 0) throw badRequest("a message needs text");
+  if (!hasAttachments && text.trim().length === 0) {
+    throw badRequest("a message needs text");
+  }
 }
 
 /** Clamp a page size to the protocol bounds. */
@@ -984,13 +992,18 @@ export function createThreadsRoutes(
     /** Post or reply: the fences hold while the write lands. */
     async post(caller, input): Promise<Protocol["post"]["output"]> {
       const identity = identityOf(caller);
-      ensureText(input.text);
-      if ((input.attachments?.length ?? 0) > 0) {
-        throw new HttpError(
-          501,
-          "no_files",
-          "this board keeps no files: posts carry none",
-        );
+      const hasAttachments = (input.attachments?.length ?? 0) > 0;
+      ensureText(input.text, hasAttachments);
+      let attachments: Attachment[] = [];
+      if (hasAttachments) {
+        if (options.resolveAttachments === undefined) {
+          throw new HttpError(
+            501,
+            "no_files",
+            "this board keeps no files: posts carry none",
+          );
+        }
+        attachments = options.resolveAttachments(caller, input.attachments);
       }
       const guarded = labelApi.guardCallerLabels(input.labels ?? {});
       if (!guarded.ok) throw labelRefusal(guarded.error);
@@ -1043,6 +1056,7 @@ export function createThreadsRoutes(
           author,
           clientId: input.id ?? null,
           noSync: input.noSync ?? false,
+          attachments,
         });
         if (!written.ok) throw refusalToError(written.refusal);
         options.onPost?.(rootId, identity.actorId);
@@ -1071,6 +1085,7 @@ export function createThreadsRoutes(
         author,
         clientId: input.id ?? null,
         noSync: input.noSync ?? false,
+        attachments,
       });
       if (!written.ok) throw refusalToError(written.refusal);
       options.onPost?.(written.value.id, identity.actorId);
