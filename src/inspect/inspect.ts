@@ -93,13 +93,26 @@ function escapeHtml(value: string): string {
 }
 
 function isRelativeTraversal(path: string): boolean {
+  if (path.startsWith("//")) return true;
   let decoded: string;
   try {
     decoded = decodeURIComponent(path);
   } catch {
     return true;
   }
+  if (decoded.startsWith("//")) return true;
   return /(^|\/)\.\.?(\/|$)|\\/.test(decoded);
+}
+
+const SAFE_LOCAL_PATH = /^\/(?!\/)/;
+
+function assertSafeLocalPath(value: string, label: string): string {
+  if (!SAFE_LOCAL_PATH.test(value)) {
+    throw new RangeError(
+      `${label} must be a same-origin root-relative path starting with "/"`,
+    );
+  }
+  return value;
 }
 
 function isSameOrigin(request: Request): boolean {
@@ -224,13 +237,13 @@ export function parseProfileHeader(value: string): ParsedProfileHeader {
 async function readUpTo(
   request: Request,
   limit: number,
-): Promise<Uint8Array | null> {
+): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; status: 400 | 413 }> {
   const rawLength = request.headers.get("content-length");
   if (rawLength !== null) {
-    if (!/^\d+$/.test(rawLength)) return null;
-    if (Number(rawLength) > limit) return null;
+    if (!/^\d+$/.test(rawLength)) return { ok: false, status: 400 };
+    if (Number(rawLength) > limit) return { ok: false, status: 413 };
   }
-  if (request.body === null) return new Uint8Array(0);
+  if (request.body === null) return { ok: true, bytes: new Uint8Array(0) };
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -240,7 +253,7 @@ async function readUpTo(
     size += value.byteLength;
     if (size > limit) {
       await reader.cancel().catch(() => {});
-      return null;
+      return { ok: false, status: 413 };
     }
     chunks.push(value);
   }
@@ -250,7 +263,7 @@ async function readUpTo(
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return merged;
+  return { ok: true, bytes: merged };
 }
 
 function derivedHumanProfile(
@@ -276,18 +289,29 @@ export function renderInspectHtml(options: {
   profile: string | null;
   boards?: readonly InspectBoardLink[];
 }): string {
-  const base = options.basePath.replace(/\/+$/, "");
+  const base = assertSafeLocalPath(
+    options.basePath.replace(/\/+$/, ""),
+    "basePath",
+  );
+  const adminHealthPath = assertSafeLocalPath(
+    options.adminHealthPath,
+    "adminHealthPath",
+  );
   const switcherHtml =
     options.boards && options.boards.length > 0
       ? `<details class="bw-switcher"><summary class="bw-btn" aria-label="Switch board">Boards ▾</summary><nav class="bw-menu" aria-label="Boards">${options.boards
           .map((item) => {
+            const safePath = assertSafeLocalPath(
+              item.inspectPath,
+              "inspectPath",
+            );
             const label =
               item.title && item.title.trim().length > 0
                 ? `${item.slug} — ${item.title}`
                 : item.slug;
             const activeClass =
               item.slug === options.board ? ' class="bw-active"' : "";
-            return `<a href="${escapeHtml(item.inspectPath)}"${activeClass}>${escapeHtml(label)}</a>`;
+            return `<a href="${escapeHtml(safePath)}"${activeClass}>${escapeHtml(label)}</a>`;
           })
           .join("")}</nav></details>`
       : "";
@@ -410,7 +434,7 @@ export function renderInspectHtml(options: {
   </div>
   <div class="bw-right">
     ${switcherHtml}
-    <a class="bw-link" href="${escapeHtml(options.adminHealthPath)}" target="_blank" rel="noopener noreferrer">Health</a>
+    <a class="bw-link" href="${escapeHtml(adminHealthPath)}" target="_blank" rel="noopener noreferrer">Health</a>
   </div>
 </header>
 <div id="root"></div>
@@ -533,14 +557,16 @@ export function createInspectHandler(
             ? ATTACHMENT_BYTES_MAX
             : INSPECT_BODY_MAX;
         const read = await readUpTo(request, limit);
-        if (read === null) {
-          return jsonError(
-            413,
-            "too_large",
-            `a request to the inspector is at most ${limit} bytes`,
-          );
+        if (!read.ok) {
+          return read.status === 400
+            ? jsonError(400, "invalid_request", "invalid content-length header")
+            : jsonError(
+                413,
+                "too_large",
+                `a request to the inspector is at most ${limit} bytes`,
+              );
         }
-        bodyBytes = read;
+        bodyBytes = read.bytes;
       }
 
       const forwardHeaders = new Headers();
@@ -552,6 +578,7 @@ export function createInspectHandler(
         "cf-access-jwt-assertion",
         "cookie",
         "x-board-can",
+        "x-board-scope",
       ]) {
         const value = request.headers.get(name);
         if (value !== null) forwardHeaders.set(name, value);
@@ -560,7 +587,9 @@ export function createInspectHandler(
         forwardHeaders.set("x-board-profile", effectiveProfileHeader);
       }
 
-      const targetUrl = new URL(`${proxyPath}${url.search}`, request.url);
+      const targetUrl = new URL(request.url);
+      targetUrl.pathname = proxyPath;
+      targetUrl.search = url.search;
       const upstreamRequest = new Request(targetUrl, {
         method: request.method,
         headers: forwardHeaders,
@@ -617,15 +646,17 @@ export function createInspectHandler(
           `Inspector asset /inspect${subpath} is not staged in the ASSETS binding (received ${assetResponse.status}).`,
         );
       }
+      const etag = assetResponse.headers.get("etag");
       return new Response(
         request.method === "HEAD" ? null : assetResponse.body,
         {
           status: 200,
           headers: {
             "content-type": "text/javascript; charset=utf-8",
-            "cache-control": "private, max-age=31536000, immutable",
+            "cache-control": "private, no-cache",
             "x-content-type-options": "nosniff",
             "referrer-policy": "no-referrer",
+            ...(etag !== null ? { etag } : {}),
           },
         },
       );

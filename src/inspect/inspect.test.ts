@@ -18,6 +18,7 @@ import {
   INSPECT_CSP,
   INSPECT_TOKEN,
   parseProfileHeader,
+  renderInspectHtml,
 } from "./inspect.ts";
 
 function createInProcessCluster() {
@@ -77,7 +78,10 @@ function createStaticAssets(files: Record<string, string>) {
       }
       return new Response(body, {
         status: 200,
-        headers: { "content-type": "text/javascript; charset=utf-8" },
+        headers: {
+          "content-type": "text/javascript; charset=utf-8",
+          etag: '"v-test-etag"',
+        },
       });
     },
   };
@@ -743,6 +747,118 @@ describe("built-in /inspect UI and hardened in-process proxy", () => {
       expect(narrowedWrite.status).toBe(403);
     } finally {
       d1.close();
+      cluster.closeAll();
+    }
+  });
+
+  test("blocks protocol-relative //host proxy override, forwards x-board-scope, uses no-cache + etag for unversioned assets, classifies malformed content-length as 400, and validates local HTML paths", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const worker = createBoardWorker({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+      });
+      const env: BoardWorkerEnv = {
+        BOARD: cluster.binding,
+        ASSETS: createStaticAssets({
+          "/inspect/app.js": "export const app = 1;",
+        }),
+        BOARD_TOKEN: "sec-secret",
+        BOARD_URL: "https://boards.example",
+      };
+
+      // Protocol-relative //host paths (raw and percent-encoded) -> 400 bad_path
+      for (const path of [
+        "/inspect/board//evil.example/channels",
+        "/inspect/board/%2f%2fevil.example/channels",
+      ]) {
+        const res = await worker.fetch(
+          new Request(`https://boards.example${path}`, {
+            headers: {
+              authorization: "Bearer sec-secret",
+              "x-inspect-token": INSPECT_TOKEN,
+            },
+          }),
+          env,
+        );
+        expect(res.status).toBe(400);
+        expect(
+          ((await res.json()) as { error: { code: string } }).error.code,
+        ).toBe("bad_path");
+      }
+
+      // Legacy x-board-scope is forwarded to team.fetch (not stripped) and refused with 400 invalid_scope
+      const scopedRes = await worker.fetch(
+        new Request("https://boards.example/inspect/board/channels", {
+          headers: {
+            authorization: "Bearer sec-secret",
+            "x-inspect-token": INSPECT_TOKEN,
+            "x-board-scope": "general=read",
+          },
+        }),
+        env,
+      );
+      expect(scopedRes.status).toBe(400);
+
+      // Unversioned JS assets use private, no-cache and forward etag (never immutable)
+      const assetRes = await worker.fetch(
+        new Request("https://boards.example/inspect/app.js", {
+          headers: { authorization: "Bearer sec-secret" },
+        }),
+        env,
+      );
+      expect(assetRes.status).toBe(200);
+      expect(assetRes.headers.get("cache-control")).toBe("private, no-cache");
+      expect(assetRes.headers.get("etag")).toBe('"v-test-etag"');
+
+      // Malformed content-length returns 400 invalid_request (not 413 too_large)
+      const badLength = await worker.fetch(
+        new Request("https://boards.example/inspect/board/messages", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer sec-secret",
+            "x-inspect-token": INSPECT_TOKEN,
+            origin: "https://boards.example",
+            "x-board-profile": "fixer",
+            "content-type": "application/json",
+            "content-length": "not-a-number",
+          },
+          body: JSON.stringify({ channel: "general", text: "hi" }),
+        }),
+        env,
+      );
+      expect(badLength.status).toBe(400);
+      expect(
+        ((await badLength.json()) as { error: { code: string } }).error.code,
+      ).toBe("invalid_request");
+
+      // renderInspectHtml rejects non-same-origin paths
+      expect(() =>
+        renderInspectHtml({
+          basePath: "https://evil.example/inspect",
+          board: "general",
+          adminHealthPath: "/admin/health",
+          profile: null,
+        }),
+      ).toThrow();
+      expect(() =>
+        renderInspectHtml({
+          basePath: "/inspect",
+          board: "general",
+          adminHealthPath: "//evil.example/admin/health",
+          profile: null,
+        }),
+      ).toThrow();
+      expect(() =>
+        renderInspectHtml({
+          basePath: "/inspect",
+          board: "general",
+          adminHealthPath: "/admin/health",
+          profile: null,
+          boards: [{ slug: "x", inspectPath: "javascript:alert(1)" }],
+        }),
+      ).toThrow();
+    } finally {
       cluster.closeAll();
     }
   });
