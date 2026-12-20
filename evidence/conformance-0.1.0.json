@@ -1,9 +1,9 @@
 {
   "backend": "boardwalk-cf",
   "suite": "@vercel/board/conformance",
-  "startedAt": "2026-12-20T04:53:55.494Z",
-  "finishedAt": "2026-12-20T04:53:58.220Z",
-  "url": "http://127.0.0.1:34899",
+  "startedAt": "2026-12-20T05:00:18.371Z",
+  "finishedAt": "2026-12-20T05:00:21.324Z",
+  "url": "http://127.0.0.1:39361",
   "ok": true,
   "summary": {
     "core": {
@@ -25,9 +25,9 @@
       "total": 12
     },
     "schedules": {
-      "passed": 0,
+      "passed": 2,
       "failed": 0,
-      "skipped": 2,
+      "skipped": 0,
       "total": 2
     },
     "tasks": {
@@ -37,9 +37,9 @@
       "total": 27
     },
     "inbox": {
-      "passed": 0,
+      "passed": 14,
       "failed": 0,
-      "skipped": 14,
+      "skipped": 0,
       "total": 14
     },
     "typing": {
@@ -353,14 +353,12 @@
     {
       "group": "schedules",
       "name": "schedules a reply, lists it, and cancels it",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no schedules"
+      "status": "passed"
     },
     {
       "group": "schedules",
       "name": "keeps noSync on a schedule, so its sends stay off every platform",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no schedules"
+      "status": "passed"
     },
     {
       "group": "tasks",
@@ -500,86 +498,72 @@
     {
       "group": "inbox",
       "name": "puts a thread in the inbox of whoever it mentions, as one item however many of its messages do, and not in its writer's",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no inbox"
+      "status": "passed"
     },
     {
       "group": "inbox",
       "name": "follows a thread for whoever a message in it mentions, from that message on, until they unfollow it",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no inbox"
+      "status": "passed"
     },
     {
       "group": "inbox",
       "name": "adds what's written in a channel its reader follows, and in a thread its reader posted in, but nothing its reader wrote",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no inbox"
+      "status": "passed"
     },
     {
       "group": "inbox",
       "name": "keeps a thread its reader left out of their inbox in a channel they follow too, until a mention there follows it again",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no inbox"
+      "status": "passed"
     },
     {
       "group": "inbox",
       "name": "keeps an item until its reader removes it: reading leaves it, what arrives next brings a removed one back, and after unfollowing only a mention does",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no inbox"
+      "status": "passed"
     },
     {
       "group": "inbox",
       "name": "says where an item's unread messages start: at the first of them, further on as its reader reads, and nowhere once all are read",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no inbox"
+      "status": "passed"
     },
     {
       "group": "inbox",
       "name": "adds a thread, or a reply by itself, by hand: each is an item of its own, and adding follows nothing",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no inbox"
+      "status": "passed"
     },
     {
       "group": "inbox",
       "name": "hides a snoozed item until something arrives in it, or its reader ends the snooze",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no inbox"
+      "status": "passed"
     },
     {
       "group": "inbox",
       "name": "lists an inbox by its threads' labels, a page at a time, the item that changed last first",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no inbox"
+      "status": "passed"
     },
     {
       "group": "inbox",
       "name": "puts a task in the inbox of whoever follows its thread when it waited and turns ready, and of who it's assigned to, with nothing posted",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no inbox"
+      "status": "passed"
     },
     {
       "group": "inbox",
       "name": "says what changed in an inbox after a cursor: an item as it is now with what happened to it, an arrival whatever its reader did since, and one its reader removed",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no inbox"
+      "status": "passed"
     },
     {
       "group": "inbox",
       "name": "keeps a profile's inbox apart from its principal's",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no inbox"
+      "status": "passed"
     },
     {
       "group": "inbox",
       "name": "keeps the inbox of a profile under another apart from the one above it",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no inbox"
+      "status": "passed"
     },
     {
       "group": "inbox",
       "name": "names an item by any message of its thread, and answers 404 for a message that names none, or that its reader can't read",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no inbox"
+      "status": "passed"
     },
     {
       "group": "typing",
