@@ -18,6 +18,7 @@ export interface Env extends WorkerEnv {
   BOARD: DurableObjectNamespace;
   BOARDS_DB?: D1Database;
   BOARD_BLOBS?: R2Bucket;
+  ASSETS?: Fetcher;
 }
 
 const handler = createWorkerHandler();
@@ -25,5 +26,12 @@ const handler = createWorkerHandler();
 export default {
   fetch(request: Request, env: Env): Promise<Response> {
     return handler.fetch(request, env);
+  },
+  scheduled(
+    controller: ScheduledController,
+    env: Env,
+    ctx: ExecutionContext,
+  ): Promise<void> {
+    return handler.scheduled(controller, env, ctx);
   },
 };

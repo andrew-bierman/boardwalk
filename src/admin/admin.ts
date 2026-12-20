@@ -1,0 +1,2134 @@
+import { HttpError } from "@vercel/board";
+import { parseMessageRef } from "../model/messages.ts";
+import { dataKey, type BlobStore } from "../storage/blob.ts";
+import type { SqlRow, SqlValue, Storage } from "../storage/interface.ts";
+import { initSchema, SCHEMA_VERSION } from "../store/schema.ts";
+
+/** Per-Durable-Object SQLite storage limit on paid plans (10 GiB). */
+export const DO_STORAGE_LIMIT_BYTES = 10_737_418_240;
+
+/** Maximum NDJSON import body size accepted by `POST /admin/import` (8 MB). */
+export const ADMIN_IMPORT_BYTES_MAX = 8 * 1024 * 1024;
+
+/** Maximum JSON body size for small admin control payloads (256 KB). */
+const ADMIN_CONTROL_BYTES_MAX = 256 * 1024;
+
+const DEFAULT_INBOX_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_WATCHER_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_DEAD_LETTER_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+const DEAD_LETTER_DDL = [
+  `CREATE TABLE IF NOT EXISTS dead_letters (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    target TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    error TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'pending',
+    last_attempt_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS dead_letters_status_created ON dead_letters (status, created_at)`,
+] as const;
+
+const SCHEMAS_DDL = `CREATE TABLE IF NOT EXISTS schemas (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  description TEXT,
+  schema TEXT NOT NULL,
+  by TEXT NOT NULL,
+  created_at TEXT NOT NULL
+)`;
+
+const GRANTS_DDL = [
+  `CREATE TABLE IF NOT EXISTS grants (
+    id INTEGER PRIMARY KEY,
+    principals TEXT NOT NULL,
+    can TEXT NOT NULL,
+    by TEXT,
+    at TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS grants_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  )`,
+] as const;
+
+const ADMIN_HEADERS = {
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+} as const;
+
+const DEAD_LETTER_RETRY_ROUTE = /^\/dead-letters\/([^/]+)\/retry$/;
+const MESSAGE_REDACT_ROUTE = /^\/messages\/([^/]+)\/redact$/;
+
+export type DeadLetterStatus = "pending" | "retried" | "resolved";
+
+export interface DeadLetterInput {
+  id?: string;
+  source: string;
+  target: string;
+  payload: unknown;
+  error: string;
+  attempts?: number;
+  status?: DeadLetterStatus;
+}
+
+export interface DeadLetterRecord {
+  id: string;
+  source: string;
+  target: string;
+  payload: string;
+  error: string;
+  attempts: number;
+  status: string;
+  lastAttemptAt: string;
+  createdAt: string;
+}
+
+export interface RetentionGcOptions {
+  nowMs?: number;
+  inboxRetentionMs?: number;
+  watcherRetentionMs?: number;
+  deadLetterRetentionMs?: number;
+}
+
+export interface RetentionGcResult {
+  ok: true;
+  pruned: {
+    uploadTickets: number;
+    inboxEvents: number;
+    watcherMatches: number;
+    deadLetters: number;
+  };
+}
+
+export interface AdminHealthResponse {
+  ok: true;
+  board: string;
+  schemaVersion: number;
+  storage: {
+    databaseSizeBytes: number;
+    limitBytes: number;
+    usageRatio: number;
+  };
+  counts: {
+    channels: number;
+    messages: number;
+    activeMessages: number;
+    tasks: number;
+    watchers: number;
+    schedules: number;
+    grants: number;
+    schemas: number;
+    attachments: number;
+    deadLettersPending: number;
+    journalHead: number;
+  };
+  bindings: {
+    d1: boolean;
+    r2: boolean;
+    assets: boolean;
+  };
+}
+
+export interface AdminImportResult {
+  ok: true;
+  imported: {
+    channels: number;
+    messages: number;
+    tasks: number;
+    schemas: number;
+    grants: number;
+  };
+  skipped: number;
+}
+
+export interface AdminHandlerOptions {
+  /** Logical board name/slug reported by `/admin/health`. */
+  board?: string;
+  /** Authenticated admin actor recorded in audit journal entries (e.g. redaction). */
+  actor?: string;
+  /** Per-board blob store for best-effort R2 deletion on message redaction. */
+  blobs?: BlobStore | null;
+  /** Worker-level binding availability reported by `/admin/health`. */
+  bindings?: {
+    d1?: boolean;
+    r2?: boolean;
+    assets?: boolean;
+  };
+  /** Clock override in milliseconds since epoch. */
+  now?: () => number;
+  /** Optional hook invoked by `POST /admin/dead-letters/:id/retry` outside the SQL transaction. */
+  onRetry?: (deadLetter: DeadLetterRecord) => Promise<void> | void;
+}
+
+interface ParsedChannelImport {
+  type: "channel";
+  data: {
+    path: string;
+    messages: number;
+    threads: number;
+    last_index: number;
+  };
+}
+
+interface ParsedMessageAttachmentImport {
+  position: number;
+  attachment_id: string;
+  data: string;
+}
+
+interface ParsedMessageImport {
+  type: "message";
+  data: {
+    id: number;
+    channel: string;
+    thread: number;
+    parent: number | null;
+    after: number | null;
+    client: string | null;
+    author: string;
+    text: string;
+    labels: string;
+    reactions: string;
+    origin: string | null;
+    from_key: string | null;
+    no_sync: number;
+    version: number;
+    revision: number;
+    deleted: number;
+    edited_at: string | null;
+    created_at: string;
+    attachments: ParsedMessageAttachmentImport[];
+    links: string | null;
+    link_attachments: string[];
+  };
+}
+
+interface ParsedTaskImport {
+  type: "task";
+  data: {
+    message_id: number;
+    state: string;
+    epoch: number;
+    claim_token: string | null;
+    claim_until: string | null;
+    claim_holder: string | null;
+    assignee: string | null;
+    needs_human: number;
+    data: string;
+    needs: number[];
+  };
+}
+
+interface ParsedSchemaImport {
+  type: "schema";
+  data: {
+    id: string;
+    name: string;
+    version: number;
+    description: string | null;
+    schema: string;
+    by: string;
+    created_at: string;
+  };
+}
+
+interface ParsedGrantImport {
+  type: "grant";
+  data: {
+    id: number;
+    principals: string;
+    can: string;
+    by: string | null;
+    at: string | null;
+  };
+}
+
+type ParsedImportRecord =
+  | ParsedChannelImport
+  | ParsedMessageImport
+  | ParsedTaskImport
+  | ParsedSchemaImport
+  | ParsedGrantImport;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function jsonResponse(
+  body: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>,
+): Response {
+  return Response.json(body, {
+    status,
+    headers: { ...ADMIN_HEADERS, ...extraHeaders },
+  });
+}
+
+function errorResponse(
+  status: number,
+  code: string,
+  message: string,
+  extraHeaders?: Record<string, string>,
+): Response {
+  return jsonResponse({ error: { code, message } }, status, extraHeaders);
+}
+
+function tableExists(storage: Storage, name: string): boolean {
+  return (
+    storage.sql
+      .exec(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        name,
+      )
+      .toArray().length > 0
+  );
+}
+
+function countRows(
+  storage: Storage,
+  table: string,
+  whereClause?: string,
+  ...args: SqlValue[]
+): number {
+  if (!tableExists(storage, table)) return 0;
+  const query = whereClause
+    ? `SELECT COUNT(*) AS n FROM ${table} WHERE ${whereClause}`
+    : `SELECT COUNT(*) AS n FROM ${table}`;
+  const row = storage.sql.exec(query, ...args).toArray()[0];
+  return Number(row?.n ?? 0);
+}
+
+function decodeDeadLetter(row: SqlRow): DeadLetterRecord {
+  return {
+    id: String(row.id),
+    source: String(row.source),
+    target: String(row.target),
+    payload: String(row.payload),
+    error: String(row.error),
+    attempts: Number(row.attempts),
+    status: String(row.status),
+    lastAttemptAt: String(row.last_attempt_at),
+    createdAt: String(row.created_at),
+  };
+}
+
+function ensureDeadLettersTable(storage: Storage): void {
+  for (const ddl of DEAD_LETTER_DDL) {
+    storage.sql.exec(ddl);
+  }
+}
+
+/**
+ * Records a dead-letter entry in the board's SQLite store synchronously inside a
+ * transaction. Usable by sync, schedule, and watcher failure paths as well as
+ * `POST /admin/dead-letters`.
+ */
+export function recordDeadLetter(
+  storage: Storage,
+  entry: DeadLetterInput,
+  options: { now?: () => number } = {},
+): DeadLetterRecord {
+  const source = entry.source.trim();
+  const target = entry.target.trim();
+  const error = entry.error.trim();
+  if (source.length === 0) {
+    throw new HttpError(
+      400,
+      "invalid_request",
+      "dead letter source is required",
+    );
+  }
+  if (target.length === 0) {
+    throw new HttpError(
+      400,
+      "invalid_request",
+      "dead letter target is required",
+    );
+  }
+  if (error.length === 0) {
+    throw new HttpError(
+      400,
+      "invalid_request",
+      "dead letter error is required",
+    );
+  }
+  const attempts = entry.attempts ?? 1;
+  if (!Number.isSafeInteger(attempts) || attempts < 1) {
+    throw new HttpError(
+      400,
+      "invalid_request",
+      "dead letter attempts must be a positive integer",
+    );
+  }
+  const status = entry.status ?? "pending";
+  if (status !== "pending" && status !== "retried" && status !== "resolved") {
+    throw new HttpError(
+      400,
+      "invalid_request",
+      "dead letter status must be pending, retried, or resolved",
+    );
+  }
+  const payload =
+    typeof entry.payload === "string"
+      ? entry.payload
+      : JSON.stringify(entry.payload ?? null);
+  const id =
+    entry.id !== undefined && entry.id.trim().length > 0
+      ? entry.id.trim()
+      : crypto.randomUUID();
+  const nowIso = new Date((options.now ?? Date.now)()).toISOString();
+
+  return storage.transactionSync(() => {
+    ensureDeadLettersTable(storage);
+    storage.sql.exec(
+      `INSERT INTO dead_letters (id, source, target, payload, error, attempts, status, last_attempt_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      source,
+      target,
+      payload,
+      error,
+      attempts,
+      status,
+      nowIso,
+      nowIso,
+    );
+    return {
+      id,
+      source,
+      target,
+      payload,
+      error,
+      attempts,
+      status,
+      lastAttemptAt: nowIso,
+      createdAt: nowIso,
+    };
+  });
+}
+
+function validateRetentionMs(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new HttpError(
+      400,
+      "invalid_request",
+      `${field} must be a non-negative number`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Prunes expired upload tickets, old acknowledged inbox events, old acknowledged
+ * watcher matches, and old completed/retried dead letters inside one synchronous
+ * storage transaction.
+ */
+export function runRetentionGc(
+  storage: Storage,
+  options: RetentionGcOptions = {},
+): RetentionGcResult {
+  const nowMs = options.nowMs ?? Date.now();
+  const inboxRetentionMs =
+    options.inboxRetentionMs !== undefined
+      ? validateRetentionMs(options.inboxRetentionMs, "inboxRetentionMs")
+      : DEFAULT_INBOX_RETENTION_MS;
+  const watcherRetentionMs =
+    options.watcherRetentionMs !== undefined
+      ? validateRetentionMs(options.watcherRetentionMs, "watcherRetentionMs")
+      : DEFAULT_WATCHER_RETENTION_MS;
+  const deadLetterRetentionMs =
+    options.deadLetterRetentionMs !== undefined
+      ? validateRetentionMs(
+          options.deadLetterRetentionMs,
+          "deadLetterRetentionMs",
+        )
+      : DEFAULT_DEAD_LETTER_RETENTION_MS;
+
+  const nowIso = new Date(nowMs).toISOString();
+  const inboxCutoffIso = new Date(nowMs - inboxRetentionMs).toISOString();
+  const watcherCutoffIso = new Date(nowMs - watcherRetentionMs).toISOString();
+  const deadLetterCutoffIso = new Date(
+    nowMs - deadLetterRetentionMs,
+  ).toISOString();
+
+  return storage.transactionSync(() => {
+    let uploadTickets = 0;
+    if (tableExists(storage, "upload_tickets")) {
+      uploadTickets = countRows(
+        storage,
+        "upload_tickets",
+        "expires_at <= ?",
+        nowIso,
+      );
+      if (uploadTickets > 0) {
+        storage.sql.exec(
+          "DELETE FROM upload_tickets WHERE expires_at <= ?",
+          nowIso,
+        );
+      }
+    }
+
+    let inboxEvents = 0;
+    if (tableExists(storage, "inbox_events")) {
+      inboxEvents = countRows(
+        storage,
+        "inbox_events",
+        "acked = 1 AND created_at <= ?",
+        inboxCutoffIso,
+      );
+      if (inboxEvents > 0) {
+        storage.sql.exec(
+          "DELETE FROM inbox_events WHERE acked = 1 AND created_at <= ?",
+          inboxCutoffIso,
+        );
+      }
+    }
+
+    let watcherMatches = 0;
+    if (tableExists(storage, "watcher_matches")) {
+      watcherMatches = countRows(
+        storage,
+        "watcher_matches",
+        "acked = 1 AND created_at <= ?",
+        watcherCutoffIso,
+      );
+      if (watcherMatches > 0) {
+        storage.sql.exec(
+          "DELETE FROM watcher_matches WHERE acked = 1 AND created_at <= ?",
+          watcherCutoffIso,
+        );
+      }
+    }
+
+    let deadLetters = 0;
+    if (tableExists(storage, "dead_letters")) {
+      deadLetters = countRows(
+        storage,
+        "dead_letters",
+        "status IN ('retried', 'completed', 'resolved') AND last_attempt_at <= ?",
+        deadLetterCutoffIso,
+      );
+      if (deadLetters > 0) {
+        storage.sql.exec(
+          "DELETE FROM dead_letters WHERE status IN ('retried', 'completed', 'resolved') AND last_attempt_at <= ?",
+          deadLetterCutoffIso,
+        );
+      }
+    }
+
+    return {
+      ok: true as const,
+      pruned: {
+        uploadTickets,
+        inboxEvents,
+        watcherMatches,
+        deadLetters,
+      },
+    };
+  });
+}
+
+async function readBoundedText(
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; text: string } | { ok: false; status: number }> {
+  const rawLength = request.headers.get("content-length");
+  if (rawLength !== null) {
+    if (!/^\d+$/.test(rawLength)) return { ok: false, status: 400 };
+    if (Number(rawLength) > maxBytes) return { ok: false, status: 413 };
+  }
+  if (request.body === null) return { ok: true, text: "" };
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      return { ok: false, status: 413 };
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder().decode(merged) };
+}
+
+async function readOptionalJsonObject(
+  request: Request,
+): Promise<Record<string, unknown>> {
+  const read = await readBoundedText(request, ADMIN_CONTROL_BYTES_MAX);
+  if (!read.ok) {
+    throw new HttpError(
+      read.status,
+      read.status === 413 ? "too_large" : "invalid_request",
+      read.status === 413
+        ? "request body exceeds maximum size"
+        : "invalid content-length header",
+    );
+  }
+  const trimmed = read.text.trim();
+  if (trimmed.length === 0) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed) as unknown;
+  } catch {
+    throw new HttpError(
+      400,
+      "invalid_request",
+      "request body must be valid JSON",
+    );
+  }
+  if (!isPlainRecord(parsed)) {
+    throw new HttpError(
+      400,
+      "invalid_request",
+      "request body must be a JSON object",
+    );
+  }
+  return parsed;
+}
+
+function asNonEmptyString(value: unknown, field: string, line: number): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new HttpError(
+      400,
+      "invalid_ndjson",
+      `line ${line}: ${field} must be a non-empty string`,
+    );
+  }
+  return value;
+}
+
+function asNullableString(
+  value: unknown,
+  field: string,
+  line: number,
+): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new HttpError(
+      400,
+      "invalid_ndjson",
+      `line ${line}: ${field} must be a string or null`,
+    );
+  }
+  return value;
+}
+
+function asPositiveInt(value: unknown, field: string, line: number): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    throw new HttpError(
+      400,
+      "invalid_ndjson",
+      `line ${line}: ${field} must be a positive integer`,
+    );
+  }
+  return value;
+}
+
+function asNonNegativeInt(
+  value: unknown,
+  field: string,
+  line: number,
+  defaultValue?: number,
+): number {
+  if (value === undefined && defaultValue !== undefined) return defaultValue;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new HttpError(
+      400,
+      "invalid_ndjson",
+      `line ${line}: ${field} must be a non-negative integer`,
+    );
+  }
+  return value;
+}
+
+function asNullablePositiveInt(
+  value: unknown,
+  field: string,
+  line: number,
+): number | null {
+  if (value === undefined || value === null) return null;
+  return asPositiveInt(value, field, line);
+}
+
+function asBit(value: unknown, field: string, line: number): number {
+  if (value === undefined || value === 0 || value === false) return 0;
+  if (value === 1 || value === true) return 1;
+  throw new HttpError(
+    400,
+    "invalid_ndjson",
+    `line ${line}: ${field} must be 0, 1, or boolean`,
+  );
+}
+
+function asJsonString(
+  value: unknown,
+  field: string,
+  line: number,
+  expectKind: "object" | "array" | "any",
+): string {
+  let raw: string;
+  let parsed: unknown;
+  if (typeof value === "string") {
+    raw = value;
+    try {
+      parsed = JSON.parse(value) as unknown;
+    } catch {
+      throw new HttpError(
+        400,
+        "invalid_ndjson",
+        `line ${line}: ${field} must be valid JSON`,
+      );
+    }
+  } else if (value !== undefined) {
+    parsed = value;
+    raw = JSON.stringify(value);
+  } else {
+    throw new HttpError(
+      400,
+      "invalid_ndjson",
+      `line ${line}: ${field} is required`,
+    );
+  }
+  if (expectKind === "object" && !isPlainRecord(parsed)) {
+    throw new HttpError(
+      400,
+      "invalid_ndjson",
+      `line ${line}: ${field} must be a JSON object`,
+    );
+  }
+  if (expectKind === "array" && !Array.isArray(parsed)) {
+    throw new HttpError(
+      400,
+      "invalid_ndjson",
+      `line ${line}: ${field} must be a JSON array`,
+    );
+  }
+  return raw;
+}
+
+function parseImportLine(
+  rawLine: string,
+  lineNumber: number,
+): ParsedImportRecord {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawLine) as unknown;
+  } catch {
+    throw new HttpError(
+      400,
+      "invalid_ndjson",
+      `line ${lineNumber}: malformed JSON`,
+    );
+  }
+  if (!isPlainRecord(parsed) || typeof parsed.type !== "string") {
+    throw new HttpError(
+      400,
+      "invalid_ndjson",
+      `line ${lineNumber}: record must be an object with a string type`,
+    );
+  }
+  if (!isPlainRecord(parsed.data)) {
+    throw new HttpError(
+      400,
+      "invalid_ndjson",
+      `line ${lineNumber}: record data must be an object`,
+    );
+  }
+  const d = parsed.data;
+
+  switch (parsed.type) {
+    case "channel":
+      return {
+        type: "channel",
+        data: {
+          path: asNonEmptyString(d.path, "data.path", lineNumber),
+          messages: asNonNegativeInt(
+            d.messages,
+            "data.messages",
+            lineNumber,
+            0,
+          ),
+          threads: asNonNegativeInt(d.threads, "data.threads", lineNumber, 0),
+          last_index: asNonNegativeInt(
+            d.last_index,
+            "data.last_index",
+            lineNumber,
+            0,
+          ),
+        },
+      };
+    case "message": {
+      const deleted = asBit(d.deleted, "data.deleted", lineNumber);
+      if (typeof d.text !== "string") {
+        throw new HttpError(
+          400,
+          "invalid_ndjson",
+          `line ${lineNumber}: data.text must be a string`,
+        );
+      }
+      const attachments: ParsedMessageAttachmentImport[] = [];
+      if (d.attachments !== undefined) {
+        if (!Array.isArray(d.attachments)) {
+          throw new HttpError(
+            400,
+            "invalid_ndjson",
+            `line ${lineNumber}: data.attachments must be an array`,
+          );
+        }
+        for (const item of d.attachments) {
+          if (!isPlainRecord(item)) {
+            throw new HttpError(
+              400,
+              "invalid_ndjson",
+              `line ${lineNumber}: data.attachments entries must be objects`,
+            );
+          }
+          attachments.push({
+            position: asNonNegativeInt(
+              item.position,
+              "data.attachments[].position",
+              lineNumber,
+              attachments.length,
+            ),
+            attachment_id: asNonEmptyString(
+              item.attachment_id,
+              "data.attachments[].attachment_id",
+              lineNumber,
+            ),
+            data: asJsonString(
+              item.data,
+              "data.attachments[].data",
+              lineNumber,
+              "object",
+            ),
+          });
+        }
+      }
+      const linkAttachments: string[] = [];
+      if (d.link_attachments !== undefined) {
+        if (!Array.isArray(d.link_attachments)) {
+          throw new HttpError(
+            400,
+            "invalid_ndjson",
+            `line ${lineNumber}: data.link_attachments must be an array`,
+          );
+        }
+        for (const item of d.link_attachments) {
+          linkAttachments.push(
+            asNonEmptyString(item, "data.link_attachments[]", lineNumber),
+          );
+        }
+      }
+      const links =
+        d.links === undefined || d.links === null
+          ? null
+          : asJsonString(d.links, "data.links", lineNumber, "any");
+
+      return {
+        type: "message",
+        data: {
+          id: asPositiveInt(d.id, "data.id", lineNumber),
+          channel: asNonEmptyString(d.channel, "data.channel", lineNumber),
+          thread: asPositiveInt(d.thread, "data.thread", lineNumber),
+          parent: asNullablePositiveInt(d.parent, "data.parent", lineNumber),
+          after: asNullablePositiveInt(d.after, "data.after", lineNumber),
+          client: asNullableString(d.client, "data.client", lineNumber),
+          author: asJsonString(d.author, "data.author", lineNumber, "object"),
+          text: deleted === 1 ? "" : d.text,
+          labels:
+            deleted === 1
+              ? "{}"
+              : asJsonString(
+                  d.labels ?? "{}",
+                  "data.labels",
+                  lineNumber,
+                  "object",
+                ),
+          reactions:
+            deleted === 1
+              ? "{}"
+              : asJsonString(
+                  d.reactions ?? "{}",
+                  "data.reactions",
+                  lineNumber,
+                  "object",
+                ),
+          origin: asNullableString(d.origin, "data.origin", lineNumber),
+          from_key: asNullableString(d.from_key, "data.from_key", lineNumber),
+          no_sync: asBit(d.no_sync, "data.no_sync", lineNumber),
+          version: asPositiveInt(d.version ?? 1, "data.version", lineNumber),
+          revision: asPositiveInt(d.revision ?? 1, "data.revision", lineNumber),
+          deleted,
+          edited_at: asNullableString(
+            d.edited_at,
+            "data.edited_at",
+            lineNumber,
+          ),
+          created_at: asNonEmptyString(
+            d.created_at,
+            "data.created_at",
+            lineNumber,
+          ),
+          attachments: deleted === 1 ? [] : attachments,
+          links: deleted === 1 ? null : links,
+          link_attachments: deleted === 1 ? [] : linkAttachments,
+        },
+      };
+    }
+    case "task": {
+      const needs: number[] = [];
+      if (d.needs !== undefined) {
+        if (!Array.isArray(d.needs)) {
+          throw new HttpError(
+            400,
+            "invalid_ndjson",
+            `line ${lineNumber}: data.needs must be an array`,
+          );
+        }
+        for (const item of d.needs) {
+          needs.push(asPositiveInt(item, "data.needs[]", lineNumber));
+        }
+      }
+      return {
+        type: "task",
+        data: {
+          message_id: asPositiveInt(
+            d.message_id,
+            "data.message_id",
+            lineNumber,
+          ),
+          state: asNonEmptyString(d.state, "data.state", lineNumber),
+          epoch: asNonNegativeInt(d.epoch, "data.epoch", lineNumber, 0),
+          claim_token: asNullableString(
+            d.claim_token,
+            "data.claim_token",
+            lineNumber,
+          ),
+          claim_until: asNullableString(
+            d.claim_until,
+            "data.claim_until",
+            lineNumber,
+          ),
+          claim_holder: asNullableString(
+            d.claim_holder,
+            "data.claim_holder",
+            lineNumber,
+          ),
+          assignee: asNullableString(d.assignee, "data.assignee", lineNumber),
+          needs_human: asBit(d.needs_human, "data.needs_human", lineNumber),
+          data: asJsonString(d.data ?? "{}", "data.data", lineNumber, "object"),
+          needs,
+        },
+      };
+    }
+    case "schema":
+      return {
+        type: "schema",
+        data: {
+          id: asNonEmptyString(d.id, "data.id", lineNumber),
+          name: asNonEmptyString(d.name, "data.name", lineNumber),
+          version: asPositiveInt(d.version, "data.version", lineNumber),
+          description: asNullableString(
+            d.description,
+            "data.description",
+            lineNumber,
+          ),
+          schema: asJsonString(d.schema, "data.schema", lineNumber, "object"),
+          by: asNonEmptyString(d.by, "data.by", lineNumber),
+          created_at: asNonEmptyString(
+            d.created_at,
+            "data.created_at",
+            lineNumber,
+          ),
+        },
+      };
+    case "grant":
+      return {
+        type: "grant",
+        data: {
+          id: asPositiveInt(d.id, "data.id", lineNumber),
+          principals: asJsonString(
+            d.principals,
+            "data.principals",
+            lineNumber,
+            "array",
+          ),
+          can: asJsonString(d.can, "data.can", lineNumber, "object"),
+          by: asNullableString(d.by, "data.by", lineNumber),
+          at: asNullableString(d.at, "data.at", lineNumber),
+        },
+      };
+    default:
+      throw new HttpError(
+        400,
+        "invalid_ndjson",
+        `line ${lineNumber}: unsupported record type ${JSON.stringify(parsed.type)}`,
+      );
+  }
+}
+
+function handleHealth(
+  storage: Storage,
+  options: AdminHandlerOptions,
+): Response {
+  initSchema(storage);
+  const snapshot = storage.transactionSync(() => {
+    const versionRow = storage.sql
+      .exec("SELECT value FROM meta WHERE key = 'schema_version'")
+      .toArray()[0];
+    const parsedVersion = Number(versionRow?.value ?? SCHEMA_VERSION);
+    const schemaVersion =
+      Number.isSafeInteger(parsedVersion) && parsedVersion > 0
+        ? parsedVersion
+        : SCHEMA_VERSION;
+
+    const rawDbSize = storage.sql.databaseSize?.() ?? 0;
+    const databaseSizeBytes =
+      typeof rawDbSize === "number" &&
+      Number.isFinite(rawDbSize) &&
+      rawDbSize >= 0
+        ? rawDbSize
+        : 0;
+
+    const headRow = tableExists(storage, "journal")
+      ? storage.sql
+          .exec("SELECT COALESCE(MAX(seq), 0) AS head FROM journal")
+          .toArray()[0]
+      : undefined;
+
+    return {
+      ok: true as const,
+      board: options.board ?? "general",
+      schemaVersion,
+      storage: {
+        databaseSizeBytes,
+        limitBytes: DO_STORAGE_LIMIT_BYTES,
+        usageRatio: databaseSizeBytes / DO_STORAGE_LIMIT_BYTES,
+      },
+      counts: {
+        channels: countRows(storage, "channels"),
+        messages: countRows(storage, "messages"),
+        activeMessages: countRows(storage, "messages", "deleted = 0"),
+        tasks: countRows(storage, "task_state"),
+        watchers: countRows(storage, "watchers"),
+        schedules: countRows(storage, "schedules"),
+        grants: countRows(storage, "grants"),
+        schemas: countRows(storage, "schemas"),
+        attachments: countRows(storage, "attachments"),
+        deadLettersPending: countRows(
+          storage,
+          "dead_letters",
+          "status = 'pending'",
+        ),
+        journalHead: Number(headRow?.head ?? 0),
+      },
+      bindings: {
+        d1: Boolean(options.bindings?.d1),
+        r2: Boolean(
+          options.bindings?.r2 ??
+          (options.blobs !== undefined && options.blobs !== null),
+        ),
+        assets: Boolean(options.bindings?.assets),
+      },
+    } satisfies AdminHealthResponse;
+  });
+
+  return jsonResponse(snapshot);
+}
+
+function handleListDeadLetters(storage: Storage, url: URL): Response {
+  initSchema(storage);
+  const rawStatus = url.searchParams.get("status") ?? "pending";
+  if (
+    rawStatus !== "pending" &&
+    rawStatus !== "retried" &&
+    rawStatus !== "resolved" &&
+    rawStatus !== "all"
+  ) {
+    return errorResponse(
+      400,
+      "invalid_request",
+      "status must be pending, retried, resolved, or all",
+    );
+  }
+  const rawLimit = url.searchParams.get("limit");
+  let limit = 50;
+  if (rawLimit !== null) {
+    if (!/^\d+$/.test(rawLimit)) {
+      return errorResponse(
+        400,
+        "invalid_request",
+        "limit must be an integer between 1 and 500",
+      );
+    }
+    limit = Number(rawLimit);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+      return errorResponse(
+        400,
+        "invalid_request",
+        "limit must be an integer between 1 and 500",
+      );
+    }
+  }
+
+  const rows =
+    rawStatus === "all"
+      ? storage.sql
+          .exec(
+            `SELECT id, source, target, payload, error, attempts, status, last_attempt_at, created_at
+             FROM dead_letters
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?`,
+            limit,
+          )
+          .toArray()
+      : storage.sql
+          .exec(
+            `SELECT id, source, target, payload, error, attempts, status, last_attempt_at, created_at
+             FROM dead_letters
+             WHERE status = ?
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?`,
+            rawStatus,
+            limit,
+          )
+          .toArray();
+
+  return jsonResponse({
+    ok: true,
+    deadLetters: rows.map(decodeDeadLetter),
+  });
+}
+
+async function handleCreateDeadLetter(
+  storage: Storage,
+  request: Request,
+  options: AdminHandlerOptions,
+): Promise<Response> {
+  initSchema(storage);
+  const body = await readOptionalJsonObject(request);
+  if (typeof body.source !== "string" || typeof body.target !== "string") {
+    return errorResponse(
+      400,
+      "invalid_request",
+      "dead letter requires string source, target, and error",
+    );
+  }
+  if (typeof body.error !== "string") {
+    return errorResponse(
+      400,
+      "invalid_request",
+      "dead letter requires string source, target, and error",
+    );
+  }
+  if (body.id !== undefined && typeof body.id !== "string") {
+    return errorResponse(
+      400,
+      "invalid_request",
+      "dead letter id must be a string",
+    );
+  }
+  if (body.attempts !== undefined && typeof body.attempts !== "number") {
+    return errorResponse(
+      400,
+      "invalid_request",
+      "dead letter attempts must be a positive integer",
+    );
+  }
+  if (body.status !== undefined && typeof body.status !== "string") {
+    return errorResponse(
+      400,
+      "invalid_request",
+      "dead letter status must be a string",
+    );
+  }
+
+  const deadLetter = recordDeadLetter(
+    storage,
+    {
+      ...(body.id !== undefined ? { id: body.id } : {}),
+      source: body.source,
+      target: body.target,
+      payload: body.payload ?? null,
+      error: body.error,
+      ...(body.attempts !== undefined ? { attempts: body.attempts } : {}),
+      ...(body.status !== undefined
+        ? { status: body.status as DeadLetterStatus }
+        : {}),
+    },
+    { now: options.now },
+  );
+  return jsonResponse({ ok: true, deadLetter }, 201);
+}
+
+async function handleRetryDeadLetter(
+  storage: Storage,
+  rawId: string,
+  options: AdminHandlerOptions,
+): Promise<Response> {
+  initSchema(storage);
+  let id: string;
+  try {
+    id = decodeURIComponent(rawId);
+  } catch {
+    return errorResponse(400, "invalid_request", "invalid dead letter id");
+  }
+  const nowIso = new Date((options.now ?? Date.now)()).toISOString();
+
+  if (options.onRetry === undefined) {
+    const updated = storage.transactionSync(() => {
+      const existing = storage.sql
+        .exec(
+          `SELECT id, source, target, payload, error, attempts, status, last_attempt_at, created_at
+           FROM dead_letters WHERE id = ?`,
+          id,
+        )
+        .toArray()[0];
+      if (existing === undefined) return null;
+      const nextAttempts = Number(existing.attempts) + 1;
+      storage.sql.exec(
+        `UPDATE dead_letters
+         SET attempts = ?, status = 'retried', last_attempt_at = ?
+         WHERE id = ?`,
+        nextAttempts,
+        nowIso,
+        id,
+      );
+      const row = storage.sql
+        .exec(
+          `SELECT id, source, target, payload, error, attempts, status, last_attempt_at, created_at
+           FROM dead_letters WHERE id = ?`,
+          id,
+        )
+        .toArray()[0];
+      return row === undefined ? null : decodeDeadLetter(row);
+    });
+    if (updated === null) {
+      return errorResponse(
+        404,
+        "dead_letter_not_found",
+        `no dead letter: ${id}`,
+      );
+    }
+    return jsonResponse({ ok: true, deadLetter: updated });
+  }
+
+  // With an async onRetry hook: bump attempts synchronously, invoke hook OUTSIDE
+  // transactionSync, then commit the resulting status synchronously.
+  const attempting = storage.transactionSync(() => {
+    const existing = storage.sql
+      .exec(
+        `SELECT id, source, target, payload, error, attempts, status, last_attempt_at, created_at
+         FROM dead_letters WHERE id = ?`,
+        id,
+      )
+      .toArray()[0];
+    if (existing === undefined) return null;
+    const nextAttempts = Number(existing.attempts) + 1;
+    storage.sql.exec(
+      `UPDATE dead_letters SET attempts = ?, last_attempt_at = ? WHERE id = ?`,
+      nextAttempts,
+      nowIso,
+      id,
+    );
+    const row = storage.sql
+      .exec(
+        `SELECT id, source, target, payload, error, attempts, status, last_attempt_at, created_at
+         FROM dead_letters WHERE id = ?`,
+        id,
+      )
+      .toArray()[0];
+    return row === undefined ? null : decodeDeadLetter(row);
+  });
+  if (attempting === null) {
+    return errorResponse(404, "dead_letter_not_found", `no dead letter: ${id}`);
+  }
+
+  try {
+    await options.onRetry(attempting);
+  } catch (err) {
+    const failureNote =
+      err instanceof HttpError ? err.message : "retry handler failed";
+    const failed = storage.transactionSync(() => {
+      storage.sql.exec(
+        `UPDATE dead_letters SET status = 'pending', error = ?, last_attempt_at = ? WHERE id = ?`,
+        failureNote,
+        new Date((options.now ?? Date.now)()).toISOString(),
+        id,
+      );
+      const row = storage.sql
+        .exec(
+          `SELECT id, source, target, payload, error, attempts, status, last_attempt_at, created_at
+           FROM dead_letters WHERE id = ?`,
+          id,
+        )
+        .toArray()[0];
+      return row === undefined ? attempting : decodeDeadLetter(row);
+    });
+    return jsonResponse(
+      {
+        ok: false,
+        error: { code: "retry_failed", message: "dead letter retry failed" },
+        deadLetter: failed,
+      },
+      502,
+    );
+  }
+
+  const completed = storage.transactionSync(() => {
+    storage.sql.exec(
+      `UPDATE dead_letters SET status = 'retried', last_attempt_at = ? WHERE id = ?`,
+      new Date((options.now ?? Date.now)()).toISOString(),
+      id,
+    );
+    const row = storage.sql
+      .exec(
+        `SELECT id, source, target, payload, error, attempts, status, last_attempt_at, created_at
+         FROM dead_letters WHERE id = ?`,
+        id,
+      )
+      .toArray()[0];
+    return row === undefined ? attempting : decodeDeadLetter(row);
+  });
+  return jsonResponse({ ok: true, deadLetter: completed });
+}
+
+function handleExport(storage: Storage): Response {
+  initSchema(storage);
+  const lines = storage.transactionSync(() => {
+    const out: string[] = [];
+
+    const channelRows = storage.sql
+      .exec(
+        "SELECT path, messages, threads, last_index FROM channels ORDER BY path ASC",
+      )
+      .toArray();
+    for (const row of channelRows) {
+      out.push(
+        JSON.stringify({
+          type: "channel",
+          data: {
+            path: String(row.path),
+            messages: Number(row.messages),
+            threads: Number(row.threads),
+            last_index: Number(row.last_index),
+          },
+        }),
+      );
+    }
+
+    const attachmentsByMsg = new Map<
+      number,
+      Array<{ position: number; attachment_id: string; data: string }>
+    >();
+    if (tableExists(storage, "message_attachments")) {
+      const attRows = storage.sql
+        .exec(
+          `SELECT message_id, position, attachment_id, data
+           FROM message_attachments
+           ORDER BY message_id ASC, position ASC`,
+        )
+        .toArray();
+      for (const row of attRows) {
+        const msgId = Number(row.message_id);
+        let list = attachmentsByMsg.get(msgId);
+        if (list === undefined) {
+          list = [];
+          attachmentsByMsg.set(msgId, list);
+        }
+        list.push({
+          position: Number(row.position),
+          attachment_id: String(row.attachment_id),
+          data: String(row.data),
+        });
+      }
+    }
+
+    const linksByMsg = new Map<number, string>();
+    if (tableExists(storage, "message_links")) {
+      const linkRows = storage.sql
+        .exec("SELECT message_id, links FROM message_links")
+        .toArray();
+      for (const row of linkRows) {
+        linksByMsg.set(Number(row.message_id), String(row.links));
+      }
+    }
+
+    const linkAttsByMsg = new Map<number, string[]>();
+    if (tableExists(storage, "message_link_attachments")) {
+      const linkAttRows = storage.sql
+        .exec(
+          "SELECT message_id, attachment_id FROM message_link_attachments ORDER BY message_id ASC, attachment_id ASC",
+        )
+        .toArray();
+      for (const row of linkAttRows) {
+        const msgId = Number(row.message_id);
+        let list = linkAttsByMsg.get(msgId);
+        if (list === undefined) {
+          list = [];
+          linkAttsByMsg.set(msgId, list);
+        }
+        list.push(String(row.attachment_id));
+      }
+    }
+
+    const messageRows = storage.sql
+      .exec(
+        `SELECT id, channel, thread, parent, after, client, author, text, labels, reactions,
+                origin, from_key, no_sync, version, revision, deleted, edited_at, created_at
+         FROM messages
+         ORDER BY id ASC`,
+      )
+      .toArray();
+    for (const row of messageRows) {
+      const id = Number(row.id);
+      const deleted = Number(row.deleted) === 1;
+      const attachments = deleted ? [] : (attachmentsByMsg.get(id) ?? []);
+      const links = deleted ? null : (linksByMsg.get(id) ?? null);
+      const linkAttachments = deleted ? [] : (linkAttsByMsg.get(id) ?? []);
+      out.push(
+        JSON.stringify({
+          type: "message",
+          data: {
+            id,
+            channel: String(row.channel),
+            thread: Number(row.thread),
+            parent: row.parent === null ? null : Number(row.parent),
+            after: row.after === null ? null : Number(row.after),
+            client: row.client === null ? null : String(row.client),
+            author: String(row.author),
+            text: deleted ? "" : String(row.text),
+            labels: deleted ? "{}" : String(row.labels),
+            reactions: deleted ? "{}" : String(row.reactions),
+            origin: row.origin === null ? null : String(row.origin),
+            from_key: row.from_key === null ? null : String(row.from_key),
+            no_sync: Number(row.no_sync),
+            version: Number(row.version),
+            revision: Number(row.revision),
+            deleted: deleted ? 1 : 0,
+            edited_at: row.edited_at === null ? null : String(row.edited_at),
+            created_at: String(row.created_at),
+            ...(attachments.length > 0 ? { attachments } : {}),
+            ...(links !== null ? { links } : {}),
+            ...(linkAttachments.length > 0
+              ? { link_attachments: linkAttachments }
+              : {}),
+          },
+        }),
+      );
+    }
+
+    const needsByTask = new Map<number, number[]>();
+    if (tableExists(storage, "task_needs")) {
+      const needRows = storage.sql
+        .exec(
+          "SELECT message_id, needs_id FROM task_needs ORDER BY message_id ASC, needs_id ASC",
+        )
+        .toArray();
+      for (const row of needRows) {
+        const msgId = Number(row.message_id);
+        let list = needsByTask.get(msgId);
+        if (list === undefined) {
+          list = [];
+          needsByTask.set(msgId, list);
+        }
+        list.push(Number(row.needs_id));
+      }
+    }
+
+    const taskRows = storage.sql
+      .exec(
+        `SELECT message_id, state, epoch, claim_token, claim_until, claim_holder,
+                assignee, needs_human, data
+         FROM task_state
+         ORDER BY message_id ASC`,
+      )
+      .toArray();
+    for (const row of taskRows) {
+      const messageId = Number(row.message_id);
+      const needs = needsByTask.get(messageId) ?? [];
+      out.push(
+        JSON.stringify({
+          type: "task",
+          data: {
+            message_id: messageId,
+            state: String(row.state),
+            epoch: Number(row.epoch),
+            claim_token:
+              row.claim_token === null ? null : String(row.claim_token),
+            claim_until:
+              row.claim_until === null ? null : String(row.claim_until),
+            claim_holder:
+              row.claim_holder === null ? null : String(row.claim_holder),
+            assignee: row.assignee === null ? null : String(row.assignee),
+            needs_human: Number(row.needs_human),
+            data: String(row.data),
+            ...(needs.length > 0 ? { needs } : {}),
+          },
+        }),
+      );
+    }
+
+    if (tableExists(storage, "schemas")) {
+      const schemaRows = storage.sql
+        .exec(
+          `SELECT id, name, version, description, schema, by, created_at
+           FROM schemas
+           ORDER BY name ASC, version ASC`,
+        )
+        .toArray();
+      for (const row of schemaRows) {
+        out.push(
+          JSON.stringify({
+            type: "schema",
+            data: {
+              id: String(row.id),
+              name: String(row.name),
+              version: Number(row.version),
+              description:
+                row.description === null ? null : String(row.description),
+              schema: String(row.schema),
+              by: String(row.by),
+              created_at: String(row.created_at),
+            },
+          }),
+        );
+      }
+    }
+
+    if (tableExists(storage, "grants")) {
+      const grantRows = storage.sql
+        .exec("SELECT id, principals, can, by, at FROM grants ORDER BY id ASC")
+        .toArray();
+      for (const row of grantRows) {
+        out.push(
+          JSON.stringify({
+            type: "grant",
+            data: {
+              id: Number(row.id),
+              principals: String(row.principals),
+              can: String(row.can),
+              by: row.by === null ? null : String(row.by),
+              at: row.at === null ? null : String(row.at),
+            },
+          }),
+        );
+      }
+    }
+
+    return out;
+  });
+
+  const payload = lines.length > 0 ? `${lines.join("\n")}\n` : "";
+  return new Response(payload, {
+    status: 200,
+    headers: {
+      ...ADMIN_HEADERS,
+      "content-type": "application/x-ndjson; charset=utf-8",
+    },
+  });
+}
+
+async function handleImport(
+  storage: Storage,
+  request: Request,
+): Promise<Response> {
+  const rawContentType = request.headers.get("content-type");
+  if (rawContentType !== null && rawContentType.trim().length > 0) {
+    const mime = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
+    if (
+      mime !== "application/x-ndjson" &&
+      mime !== "application/ndjson" &&
+      mime !== "text/plain"
+    ) {
+      return errorResponse(
+        415,
+        "unsupported_media_type",
+        "import requires application/x-ndjson or text/plain",
+      );
+    }
+  }
+
+  const read = await readBoundedText(request, ADMIN_IMPORT_BYTES_MAX);
+  if (!read.ok) {
+    return errorResponse(
+      read.status,
+      read.status === 413 ? "too_large" : "invalid_request",
+      read.status === 413
+        ? `import body exceeds ${ADMIN_IMPORT_BYTES_MAX / 1024 / 1024} MB limit`
+        : "invalid content-length header",
+    );
+  }
+
+  // Validate every non-empty NDJSON line before mutating storage.
+  const records: ParsedImportRecord[] = [];
+  const rawLines = read.text.split(/\r?\n/);
+  for (let i = 0; i < rawLines.length; i++) {
+    const trimmed = rawLines[i]!.trim();
+    if (trimmed.length === 0) continue;
+    records.push(parseImportLine(trimmed, i + 1));
+  }
+
+  initSchema(storage);
+
+  const result = storage.transactionSync((): AdminImportResult => {
+    const imported = {
+      channels: 0,
+      messages: 0,
+      tasks: 0,
+      schemas: 0,
+      grants: 0,
+    };
+    let skipped = 0;
+    let maxMessageId = 0;
+    let maxGrantId = 0;
+    let hasSchemas = false;
+    let hasGrants = false;
+
+    for (const rec of records) {
+      if (rec.type === "schema") hasSchemas = true;
+      if (rec.type === "grant") hasGrants = true;
+    }
+    if (hasSchemas) {
+      storage.sql.exec(SCHEMAS_DDL);
+    }
+    if (hasGrants) {
+      for (const ddl of GRANTS_DDL) {
+        storage.sql.exec(ddl);
+      }
+    }
+
+    for (const record of records) {
+      switch (record.type) {
+        case "channel": {
+          const exists =
+            storage.sql
+              .exec("SELECT 1 FROM channels WHERE path = ?", record.data.path)
+              .toArray().length > 0;
+          if (exists) {
+            skipped += 1;
+            break;
+          }
+          storage.sql.exec(
+            `INSERT INTO channels (path, messages, threads, last_index)
+             VALUES (?, ?, ?, ?)`,
+            record.data.path,
+            record.data.messages,
+            record.data.threads,
+            record.data.last_index,
+          );
+          imported.channels += 1;
+          break;
+        }
+        case "message": {
+          const d = record.data;
+          if (d.id > maxMessageId) maxMessageId = d.id;
+          const exists =
+            storage.sql
+              .exec("SELECT 1 FROM messages WHERE id = ?", d.id)
+              .toArray().length > 0;
+          if (exists) {
+            skipped += 1;
+            break;
+          }
+          storage.sql.exec(
+            `INSERT INTO messages
+              (id, channel, thread, parent, after, client, author, text, labels, reactions,
+               origin, from_key, no_sync, version, revision, deleted, edited_at, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            d.id,
+            d.channel,
+            d.thread,
+            d.parent,
+            d.after,
+            d.client,
+            d.author,
+            d.text,
+            d.labels,
+            d.reactions,
+            d.origin,
+            d.from_key,
+            d.no_sync,
+            d.version,
+            d.revision,
+            d.deleted,
+            d.edited_at,
+            d.created_at,
+          );
+          if (d.deleted === 0) {
+            storage.sql.exec(
+              "INSERT INTO messages_fts (rowid, text) VALUES (?, ?)",
+              d.id,
+              d.text.toLowerCase(),
+            );
+            for (const att of d.attachments) {
+              storage.sql.exec(
+                `INSERT OR IGNORE INTO message_attachments (message_id, position, attachment_id, data)
+                 VALUES (?, ?, ?, ?)`,
+                d.id,
+                att.position,
+                att.attachment_id,
+                att.data,
+              );
+            }
+            if (d.links !== null) {
+              storage.sql.exec(
+                `INSERT OR IGNORE INTO message_links (message_id, links)
+                 VALUES (?, ?)`,
+                d.id,
+                d.links,
+              );
+            }
+            for (const linkAttId of d.link_attachments) {
+              storage.sql.exec(
+                `INSERT OR IGNORE INTO message_link_attachments (message_id, attachment_id)
+                 VALUES (?, ?)`,
+                d.id,
+                linkAttId,
+              );
+            }
+          }
+          imported.messages += 1;
+          break;
+        }
+        case "task": {
+          const d = record.data;
+          const exists =
+            storage.sql
+              .exec(
+                "SELECT 1 FROM task_state WHERE message_id = ?",
+                d.message_id,
+              )
+              .toArray().length > 0;
+          if (exists) {
+            skipped += 1;
+            break;
+          }
+          storage.sql.exec(
+            `INSERT INTO task_state
+              (message_id, state, epoch, claim_token, claim_until, claim_holder,
+               assignee, needs_human, data)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            d.message_id,
+            d.state,
+            d.epoch,
+            d.claim_token,
+            d.claim_until,
+            d.claim_holder,
+            d.assignee,
+            d.needs_human,
+            d.data,
+          );
+          for (const needsId of d.needs) {
+            storage.sql.exec(
+              "INSERT OR IGNORE INTO task_needs (message_id, needs_id) VALUES (?, ?)",
+              d.message_id,
+              needsId,
+            );
+          }
+          imported.tasks += 1;
+          break;
+        }
+        case "schema": {
+          const d = record.data;
+          const exists =
+            storage.sql
+              .exec("SELECT 1 FROM schemas WHERE id = ?", d.id)
+              .toArray().length > 0;
+          if (exists) {
+            skipped += 1;
+            break;
+          }
+          storage.sql.exec(
+            `INSERT INTO schemas (id, name, version, description, schema, by, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            d.id,
+            d.name,
+            d.version,
+            d.description,
+            d.schema,
+            d.by,
+            d.created_at,
+          );
+          imported.schemas += 1;
+          break;
+        }
+        case "grant": {
+          const d = record.data;
+          if (d.id > maxGrantId) maxGrantId = d.id;
+          const exists =
+            storage.sql
+              .exec("SELECT 1 FROM grants WHERE id = ?", d.id)
+              .toArray().length > 0;
+          if (exists) {
+            skipped += 1;
+            break;
+          }
+          storage.sql.exec(
+            `INSERT INTO grants (id, principals, can, by, at)
+             VALUES (?, ?, ?, ?, ?)`,
+            d.id,
+            d.principals,
+            d.can,
+            d.by,
+            d.at,
+          );
+          imported.grants += 1;
+          break;
+        }
+      }
+    }
+
+    // Advance ID counters so future allocations never collide with imported IDs.
+    if (maxMessageId > 0) {
+      const currentRow = storage.sql
+        .exec("SELECT value FROM counters WHERE key = 'message'")
+        .toArray()[0];
+      const current = Number(currentRow?.value ?? 0);
+      if (maxMessageId > current) {
+        storage.sql.exec(
+          `INSERT INTO counters (key, value) VALUES ('message', ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          maxMessageId,
+        );
+      }
+    }
+    if (maxGrantId > 0) {
+      const nextRow = storage.sql
+        .exec("SELECT value FROM grants_meta WHERE key = 'next_id'")
+        .toArray()[0];
+      const currentNext = Number(nextRow?.value ?? 1);
+      const requiredNext = maxGrantId + 1;
+      if (nextRow === undefined || requiredNext > currentNext) {
+        storage.sql.exec(
+          `INSERT INTO grants_meta (key, value) VALUES ('next_id', ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          String(Math.max(currentNext, requiredNext)),
+        );
+      }
+    }
+
+    return { ok: true, imported, skipped };
+  });
+
+  return jsonResponse(result);
+}
+
+async function handleRedactMessage(
+  storage: Storage,
+  rawId: string,
+  request: Request,
+  options: AdminHandlerOptions,
+): Promise<Response> {
+  initSchema(storage);
+  let decodedId: string;
+  try {
+    decodedId = decodeURIComponent(rawId);
+  } catch {
+    return errorResponse(404, "message_not_found", `no message: ${rawId}`);
+  }
+  const numericId = parseMessageRef(decodedId);
+  if (numericId === null) {
+    return errorResponse(404, "message_not_found", `no message: ${decodedId}`);
+  }
+
+  const body = await readOptionalJsonObject(request);
+  if (body.reason !== undefined && typeof body.reason !== "string") {
+    return errorResponse(
+      400,
+      "invalid_request",
+      "redact reason must be a string",
+    );
+  }
+  const reason =
+    typeof body.reason === "string" && body.reason.trim().length > 0
+      ? body.reason.trim()
+      : null;
+
+  const nowIso = new Date((options.now ?? Date.now)()).toISOString();
+  const actor = options.actor ?? "admin";
+
+  const redacted = storage.transactionSync(() => {
+    const existing = storage.sql
+      .exec("SELECT id, thread FROM messages WHERE id = ?", numericId)
+      .toArray()[0];
+    if (existing === undefined) return null;
+
+    const attachmentIds = new Set<string>();
+    if (tableExists(storage, "message_attachments")) {
+      for (const row of storage.sql
+        .exec(
+          "SELECT attachment_id FROM message_attachments WHERE message_id = ?",
+          numericId,
+        )
+        .toArray()) {
+        attachmentIds.add(String(row.attachment_id));
+      }
+    }
+    if (tableExists(storage, "message_link_attachments")) {
+      for (const row of storage.sql
+        .exec(
+          "SELECT attachment_id FROM message_link_attachments WHERE message_id = ?",
+          numericId,
+        )
+        .toArray()) {
+        attachmentIds.add(String(row.attachment_id));
+      }
+    }
+
+    storage.sql.exec(
+      `UPDATE messages
+       SET text = '', labels = '{}', reactions = '{}', deleted = 1,
+           version = version + 1, revision = revision + 1
+       WHERE id = ?`,
+      numericId,
+    );
+    storage.sql.exec("DELETE FROM messages_fts WHERE rowid = ?", numericId);
+    storage.sql.exec(
+      "DELETE FROM message_attachments WHERE message_id = ?",
+      numericId,
+    );
+    storage.sql.exec(
+      "DELETE FROM message_links WHERE message_id = ?",
+      numericId,
+    );
+    storage.sql.exec(
+      "DELETE FROM message_link_attachments WHERE message_id = ?",
+      numericId,
+    );
+
+    // Only delete R2 blobs that are no longer referenced by any other message.
+    const orphanAttachmentIds: string[] = [];
+    for (const attId of attachmentIds) {
+      const stillInDirect =
+        storage.sql
+          .exec(
+            "SELECT 1 FROM message_attachments WHERE attachment_id = ? LIMIT 1",
+            attId,
+          )
+          .toArray().length > 0;
+      const stillInLinks =
+        storage.sql
+          .exec(
+            "SELECT 1 FROM message_link_attachments WHERE attachment_id = ? LIMIT 1",
+            attId,
+          )
+          .toArray().length > 0;
+      if (!stillInDirect && !stillInLinks) {
+        orphanAttachmentIds.push(attId);
+      }
+    }
+
+    // Allocate journal sequence and append audit entry atomically.
+    storage.sql.exec(
+      "INSERT OR IGNORE INTO counters (key, value) VALUES ('journal', 0)",
+    );
+    storage.sql.exec(
+      "UPDATE counters SET value = value + 1 WHERE key = 'journal'",
+    );
+    const seqRow = storage.sql
+      .exec("SELECT value FROM counters WHERE key = 'journal'")
+      .toArray()[0];
+    const seq = Number(seqRow?.value ?? 1);
+    storage.sql.exec(
+      `INSERT INTO journal (seq, type, actor, payload, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      seq,
+      "message.redacted",
+      actor,
+      JSON.stringify({
+        id: numericId,
+        thread: Number(existing.thread),
+        reason,
+      }),
+      nowIso,
+    );
+
+    return { orphanAttachmentIds };
+  });
+
+  if (redacted === null) {
+    return errorResponse(404, "message_not_found", `no message: ${decodedId}`);
+  }
+
+  // Best-effort R2 blob cleanup OUTSIDE the synchronous storage transaction.
+  if (options.blobs !== undefined && options.blobs !== null) {
+    for (const attId of redacted.orphanAttachmentIds) {
+      await options.blobs.delete(dataKey(attId)).catch(() => {});
+    }
+  }
+
+  return jsonResponse({
+    ok: true,
+    id: String(numericId),
+    redacted: true,
+  });
+}
+
+async function handleGc(
+  storage: Storage,
+  request: Request,
+  options: AdminHandlerOptions,
+): Promise<Response> {
+  const body = await readOptionalJsonObject(request);
+  const gcOptions: RetentionGcOptions = {
+    ...(options.now ? { nowMs: options.now() } : {}),
+    ...(body.inboxRetentionMs !== undefined
+      ? { inboxRetentionMs: body.inboxRetentionMs as number }
+      : {}),
+    ...(body.watcherRetentionMs !== undefined
+      ? { watcherRetentionMs: body.watcherRetentionMs as number }
+      : {}),
+    ...(body.deadLetterRetentionMs !== undefined
+      ? { deadLetterRetentionMs: body.deadLetterRetentionMs as number }
+      : {}),
+  };
+  const result = runRetentionGc(storage, gcOptions);
+  return jsonResponse(result);
+}
+
+function normalizeAdminPath(pathname: string): string {
+  if (pathname === "/__admin" || pathname === "/__admin/") return "/";
+  if (pathname.startsWith("/__admin/"))
+    return pathname.slice("/__admin".length);
+  if (pathname === "/admin" || pathname === "/admin/") return "/";
+  if (pathname.startsWith("/admin/")) return pathname.slice("/admin".length);
+  return pathname;
+}
+
+/**
+ * Durable Object core handler for `/admin/*` (and internal `/__admin/*`)
+ * operational endpoints: health, dead letters, NDJSON export/import,
+ * irreversible message redaction, and retention garbage collection.
+ */
+export async function handleAdminRequest(
+  storage: Storage,
+  request: Request,
+  options: AdminHandlerOptions = {},
+): Promise<Response> {
+  try {
+    const url = new URL(request.url);
+    const subpath = normalizeAdminPath(url.pathname);
+    const method = request.method;
+
+    if (subpath === "/health") {
+      if (method !== "GET" && method !== "HEAD") {
+        return errorResponse(
+          405,
+          "method_not_allowed",
+          `method ${method} not allowed on /admin/health`,
+          { allow: "GET, HEAD" },
+        );
+      }
+      const res = handleHealth(storage, options);
+      return method === "HEAD"
+        ? new Response(null, { status: res.status, headers: res.headers })
+        : res;
+    }
+
+    if (subpath === "/dead-letters") {
+      if (method === "GET") return handleListDeadLetters(storage, url);
+      if (method === "POST") {
+        return await handleCreateDeadLetter(storage, request, options);
+      }
+      return errorResponse(
+        405,
+        "method_not_allowed",
+        `method ${method} not allowed on /admin/dead-letters`,
+        { allow: "GET, POST" },
+      );
+    }
+
+    const retryMatch = DEAD_LETTER_RETRY_ROUTE.exec(subpath);
+    if (retryMatch) {
+      if (method !== "POST") {
+        return errorResponse(
+          405,
+          "method_not_allowed",
+          `method ${method} not allowed on /admin/dead-letters/:id/retry`,
+          { allow: "POST" },
+        );
+      }
+      return await handleRetryDeadLetter(storage, retryMatch[1]!, options);
+    }
+
+    if (subpath === "/export") {
+      if (method !== "GET" && method !== "HEAD") {
+        return errorResponse(
+          405,
+          "method_not_allowed",
+          `method ${method} not allowed on /admin/export`,
+          { allow: "GET, HEAD" },
+        );
+      }
+      const res = handleExport(storage);
+      return method === "HEAD"
+        ? new Response(null, { status: res.status, headers: res.headers })
+        : res;
+    }
+
+    if (subpath === "/import") {
+      if (method !== "POST") {
+        return errorResponse(
+          405,
+          "method_not_allowed",
+          `method ${method} not allowed on /admin/import`,
+          { allow: "POST" },
+        );
+      }
+      return await handleImport(storage, request);
+    }
+
+    const redactMatch = MESSAGE_REDACT_ROUTE.exec(subpath);
+    if (redactMatch) {
+      if (method !== "POST") {
+        return errorResponse(
+          405,
+          "method_not_allowed",
+          `method ${method} not allowed on /admin/messages/:id/redact`,
+          { allow: "POST" },
+        );
+      }
+      return await handleRedactMessage(
+        storage,
+        redactMatch[1]!,
+        request,
+        options,
+      );
+    }
+
+    if (subpath === "/gc") {
+      if (method !== "POST") {
+        return errorResponse(
+          405,
+          "method_not_allowed",
+          `method ${method} not allowed on /admin/gc`,
+          { allow: "POST" },
+        );
+      }
+      return await handleGc(storage, request, options);
+    }
+
+    return errorResponse(404, "not_found", "unknown admin endpoint");
+  } catch (error) {
+    if (error instanceof HttpError) {
+      return errorResponse(error.status, error.code, error.message);
+    }
+    return errorResponse(500, "internal", "internal admin error");
+  }
+}

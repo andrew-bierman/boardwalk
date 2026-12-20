@@ -1,0 +1,1098 @@
+import { describe, expect, test } from "bun:test";
+import { createBackend } from "../backend.ts";
+import type { CfBinding, CfTransport } from "../cf.ts";
+import { applyDirectoryMigrations } from "../directory/directory.ts";
+import {
+  handleBackendRequest,
+  serializeCaller,
+  type BackendAnswer,
+  type BackendRequest,
+} from "../do/core.ts";
+import { createBoardWorker, type BoardWorkerEnv } from "../multi-board.ts";
+import { dataKey, MemoryBlobStore } from "../storage/blob.ts";
+import { ShimD1Database } from "../storage/d1-shim.ts";
+import { ShimStorage } from "../storage/shim.ts";
+import { AttachmentsStore } from "../store/attachments-store.ts";
+import {
+  ADMIN_IMPORT_BYTES_MAX,
+  DO_STORAGE_LIMIT_BYTES,
+  handleAdminRequest,
+  recordDeadLetter,
+  runRetentionGc,
+  type AdminHealthResponse,
+  type AdminImportResult,
+  type DeadLetterRecord,
+  type RetentionGcResult,
+} from "./admin.ts";
+
+interface BoardInstance {
+  storage: ShimStorage;
+  blobs: MemoryBlobStore;
+  backend: ReturnType<typeof createBackend>;
+}
+
+function createInProcessCluster(options: { now?: () => number } = {}) {
+  const boards = new Map<string, BoardInstance>();
+  const getBoard = (name: string): BoardInstance => {
+    let instance = boards.get(name);
+    if (!instance) {
+      const storage = new ShimStorage(":memory:");
+      const blobs = new MemoryBlobStore();
+      const backend = createBackend({ storage, blobs });
+      instance = { storage, blobs, backend };
+      boards.set(name, instance);
+    }
+    return instance;
+  };
+  const binding: CfBinding = {
+    idFromName(name: string) {
+      return name;
+    },
+    get() {
+      throw new Error("transportFor/adminFor handle calls in-process");
+    },
+  };
+  const transportFor = (name: string): CfTransport => {
+    const target = getBoard(name).backend;
+    return async (method, caller, input, signal) => {
+      const request = JSON.parse(
+        JSON.stringify({ method, caller: serializeCaller(caller), input }),
+      ) as BackendRequest;
+      const answer = await handleBackendRequest(target, request, signal);
+      return JSON.parse(JSON.stringify(answer)) as BackendAnswer;
+    };
+  };
+  const blobsFor = (name: string) => getBoard(name).blobs;
+  const adminFor = (name: string) => async (request: Request) => {
+    const instance = getBoard(name);
+    const boardName = request.headers.get("x-boardwalk-board") ?? name;
+    const actor = request.headers.get("x-boardwalk-actor") ?? undefined;
+    const rawBindings = request.headers.get("x-boardwalk-bindings");
+    let bindings: { d1?: boolean; r2?: boolean; assets?: boolean } = {
+      r2: true,
+    };
+    if (rawBindings) {
+      bindings = JSON.parse(rawBindings) as {
+        d1?: boolean;
+        r2?: boolean;
+        assets?: boolean;
+      };
+    }
+    return handleAdminRequest(instance.storage, request, {
+      board: boardName,
+      actor,
+      blobs: instance.blobs,
+      bindings,
+      now: options.now,
+    });
+  };
+  const closeAll = () => {
+    for (const instance of boards.values()) {
+      instance.storage.close();
+    }
+  };
+  return {
+    binding,
+    boards,
+    getBoard,
+    transportFor,
+    blobsFor,
+    adminFor,
+    closeAll,
+  };
+}
+
+describe("admin ops surface (/admin/* and /boards/:slug/admin/*)", () => {
+  test("fails closed on unauthenticated callers, narrowed x-board-can callers, and non-manage callers", async () => {
+    const cluster = createInProcessCluster();
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      await applyDirectoryMigrations(d1);
+      const worker = createBoardWorker({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+      });
+      const env: BoardWorkerEnv = {
+        BOARD: cluster.binding,
+        BOARDS_DB: d1,
+        BOARD_TOKEN: "admin-secret",
+        BOARD_URL: "https://boards.example",
+      };
+      const auth = {
+        authorization: "Bearer admin-secret",
+        "content-type": "application/json",
+      };
+
+      // Create a multi-board entry
+      const created = await worker.fetch(
+        new Request("https://boards.example/boards", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ slug: "ops", title: "Ops" }),
+        }),
+        env,
+      );
+      expect(created.status).toBe(201);
+
+      // Unauthenticated requests fail closed with 401 (both single-board and multi-board)
+      const unauthRoot = await worker.fetch(
+        new Request("https://boards.example/admin/health"),
+        env,
+      );
+      expect(unauthRoot.status).toBe(401);
+
+      const unauthMultiMissing = await worker.fetch(
+        new Request("https://boards.example/boards/nonexistent/admin/health"),
+        env,
+      );
+      expect(unauthMultiMissing.status).toBe(401);
+
+      const unauthMultiExisting = await worker.fetch(
+        new Request("https://boards.example/boards/ops/admin/health"),
+        env,
+      );
+      expect(unauthMultiExisting.status).toBe(401);
+
+      // Narrowed x-board-can callers are refused with 403 forbidden (even with *=all)
+      for (const canHeader of ["*=read", "general=manage", "*=all", ""]) {
+        const narrowedRoot = await worker.fetch(
+          new Request("https://boards.example/admin/health", {
+            headers: {
+              authorization: "Bearer admin-secret",
+              "x-board-can": canHeader,
+            },
+          }),
+          env,
+        );
+        expect(narrowedRoot.status).toBe(403);
+        const body = (await narrowedRoot.json()) as {
+          error: { code: string };
+        };
+        expect(body.error.code).toBe("forbidden");
+
+        const narrowedMulti = await worker.fetch(
+          new Request("https://boards.example/boards/ops/admin/health", {
+            headers: {
+              authorization: "Bearer admin-secret",
+              "x-board-can": canHeader,
+            },
+          }),
+          env,
+        );
+        expect(narrowedMulti.status).toBe(403);
+      }
+
+      // Non-admin caller whose board grant removes manage on * is refused with 403 forbidden
+      const restrictedStorage = cluster.getBoard("general").storage;
+      // Ensure grants table is initialized, then narrow g1 (all-users) to read+post only
+      const initialHealth = await worker.fetch(
+        new Request("https://boards.example/admin/health", {
+          headers: { authorization: "Bearer admin-secret" },
+        }),
+        env,
+      );
+      expect(initialHealth.status).toBe(200);
+
+      restrictedStorage.sql.exec(
+        "UPDATE grants SET can = ? WHERE id = 1",
+        JSON.stringify({ "*": ["read", "post"] }),
+      );
+      const nonManage = await worker.fetch(
+        new Request("https://boards.example/admin/health", {
+          headers: { authorization: "Bearer admin-secret" },
+        }),
+        env,
+      );
+      expect(nonManage.status).toBe(403);
+      expect(
+        ((await nonManage.json()) as { error: { code: string } }).error.code,
+      ).toBe("forbidden");
+    } finally {
+      d1.close();
+      cluster.closeAll();
+    }
+  });
+
+  test("GET /admin/health reports storage usage, live counts, and binding flags on single-board and multi-board routes", async () => {
+    const cluster = createInProcessCluster();
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      await applyDirectoryMigrations(d1);
+      const worker = createBoardWorker({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+      });
+      const env: BoardWorkerEnv = {
+        BOARD: cluster.binding,
+        BOARDS_DB: d1,
+        ASSETS: {
+          fetch: async () => new Response("ok"),
+        },
+        BOARD_TOKEN: "health-secret",
+        BOARD_URL: "https://boards.example",
+      };
+      const auth = {
+        authorization: "Bearer health-secret",
+        "content-type": "application/json",
+      };
+
+      const created = await worker.fetch(
+        new Request("https://boards.example/boards", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ slug: "alpha", title: "Alpha" }),
+        }),
+        env,
+      );
+      expect(created.status).toBe(201);
+      const { board: alphaBoard } = (await created.json()) as {
+        board: { id: string; slug: string };
+      };
+
+      // Post two messages and delete one, plus a task, schema, and dead letter
+      const m1 = await worker.fetch(
+        new Request("https://boards.example/boards/alpha/messages", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ channel: "general", text: "live message" }),
+        }),
+        env,
+      );
+      expect(m1.status).toBe(201);
+
+      const m2 = await worker.fetch(
+        new Request("https://boards.example/boards/alpha/messages", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ channel: "general", text: "to delete" }),
+        }),
+        env,
+      );
+      expect(m2.status).toBe(201);
+      const m2Body = (await m2.json()) as { message: { id: string } };
+
+      const del = await worker.fetch(
+        new Request(
+          `https://boards.example/boards/alpha/messages/${m2Body.message.id}/delete`,
+          {
+            method: "POST",
+            headers: auth,
+            body: "{}",
+          },
+        ),
+        env,
+      );
+      expect(del.status).toBe(200);
+
+      const taskRes = await worker.fetch(
+        new Request("https://boards.example/boards/alpha/tasks", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ channel: "work", text: "build admin" }),
+        }),
+        env,
+      );
+      expect(taskRes.status).toBe(201);
+
+      const schemaRes = await worker.fetch(
+        new Request("https://boards.example/boards/alpha/schemas", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            name: "deploy",
+            version: 1,
+            schema: { type: "object" },
+          }),
+        }),
+        env,
+      );
+      expect(schemaRes.status).toBe(200);
+
+      recordDeadLetter(cluster.getBoard(alphaBoard.id).storage, {
+        source: "sync.slack",
+        target: "slack:C123",
+        payload: { msg: 1 },
+        error: "timeout",
+      });
+
+      const healthRes = await worker.fetch(
+        new Request("https://boards.example/boards/alpha/admin/health", {
+          headers: { authorization: "Bearer health-secret" },
+        }),
+        env,
+      );
+      expect(healthRes.status).toBe(200);
+      const health = (await healthRes.json()) as AdminHealthResponse;
+
+      expect(health.ok).toBe(true);
+      expect(health.board).toBe("alpha");
+      expect(health.schemaVersion).toBe(3);
+      expect(health.storage.databaseSizeBytes).toBeGreaterThan(0);
+      expect(health.storage.limitBytes).toBe(DO_STORAGE_LIMIT_BYTES);
+      expect(health.storage.usageRatio).toBeCloseTo(
+        health.storage.databaseSizeBytes / DO_STORAGE_LIMIT_BYTES,
+        12,
+      );
+      expect(health.counts.channels).toBe(2);
+      expect(health.counts.messages).toBe(3);
+      expect(health.counts.activeMessages).toBe(2);
+      expect(health.counts.tasks).toBe(1);
+      expect(health.counts.schemas).toBe(1);
+      expect(health.counts.grants).toBeGreaterThanOrEqual(3);
+      expect(health.counts.deadLettersPending).toBe(1);
+      expect(health.counts.journalHead).toBeGreaterThanOrEqual(4);
+      expect(health.bindings).toEqual({ d1: true, r2: true, assets: true });
+    } finally {
+      d1.close();
+      cluster.closeAll();
+    }
+  });
+
+  test("dead-letter endpoints record, list with status/limit filters, and retry with optional onRetry hook", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      let nowMs = Date.parse("2026-06-01T00:00:00.000Z");
+      const now = () => nowMs;
+
+      const createRes = await handleAdminRequest(
+        storage,
+        new Request("https://do.internal/__admin/dead-letters", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            id: "dl-1",
+            source: "schedule",
+            target: "general",
+            payload: { scheduleId: "s1" },
+            error: "channel locked",
+          }),
+        }),
+        { now },
+      );
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()) as {
+        ok: true;
+        deadLetter: DeadLetterRecord;
+      };
+      expect(created.deadLetter.id).toBe("dl-1");
+      expect(created.deadLetter.attempts).toBe(1);
+      expect(created.deadLetter.status).toBe("pending");
+
+      nowMs += 1000;
+      recordDeadLetter(
+        storage,
+        {
+          id: "dl-2",
+          source: "sync.github",
+          target: "repo/issues#4",
+          payload: '{"event":"comment"}',
+          error: "rate limited",
+        },
+        { now },
+      );
+
+      const listPending = await handleAdminRequest(
+        storage,
+        new Request(
+          "https://do.internal/__admin/dead-letters?status=pending&limit=1",
+        ),
+        { now },
+      );
+      expect(listPending.status).toBe(200);
+      const pendingBody = (await listPending.json()) as {
+        deadLetters: DeadLetterRecord[];
+      };
+      expect(pendingBody.deadLetters).toHaveLength(1);
+      expect(pendingBody.deadLetters[0]!.id).toBe("dl-2");
+
+      // Missing ID returns 404 dead_letter_not_found
+      const missingRetry = await handleAdminRequest(
+        storage,
+        new Request("https://do.internal/__admin/dead-letters/nope/retry", {
+          method: "POST",
+        }),
+        { now },
+      );
+      expect(missingRetry.status).toBe(404);
+      expect(
+        ((await missingRetry.json()) as { error: { code: string } }).error.code,
+      ).toBe("dead_letter_not_found");
+
+      // Failing async onRetry hook runs outside transactionSync and keeps status pending without leaking stack
+      nowMs += 1000;
+      const failedRetry = await handleAdminRequest(
+        storage,
+        new Request("https://do.internal/__admin/dead-letters/dl-1/retry", {
+          method: "POST",
+        }),
+        {
+          now,
+          onRetry: async () => {
+            await Promise.resolve();
+            throw new Error("secret upstream SQL stack detail");
+          },
+        },
+      );
+      expect(failedRetry.status).toBe(502);
+      const failedBody = (await failedRetry.json()) as {
+        ok: false;
+        error: { code: string; message: string };
+        deadLetter: DeadLetterRecord;
+      };
+      expect(failedBody.error.code).toBe("retry_failed");
+      expect(failedBody.error.message).not.toContain("SQL");
+      expect(failedBody.deadLetter.attempts).toBe(2);
+      expect(failedBody.deadLetter.status).toBe("pending");
+
+      // Succeeding async onRetry hook marks status retried and increments attempts
+      const retriedIds: string[] = [];
+      nowMs += 1000;
+      const okRetry = await handleAdminRequest(
+        storage,
+        new Request("https://do.internal/__admin/dead-letters/dl-1/retry", {
+          method: "POST",
+        }),
+        {
+          now,
+          onRetry: async (dl) => {
+            await Promise.resolve();
+            retriedIds.push(dl.id);
+          },
+        },
+      );
+      expect(okRetry.status).toBe(200);
+      const okBody = (await okRetry.json()) as {
+        ok: true;
+        deadLetter: DeadLetterRecord;
+      };
+      expect(retriedIds).toEqual(["dl-1"]);
+      expect(okBody.deadLetter.attempts).toBe(3);
+      expect(okBody.deadLetter.status).toBe("retried");
+
+      // Default retry without hook also transitions status to retried
+      const defaultRetry = await handleAdminRequest(
+        storage,
+        new Request("https://do.internal/__admin/dead-letters/dl-2/retry", {
+          method: "POST",
+        }),
+        { now },
+      );
+      expect(defaultRetry.status).toBe(200);
+      expect(
+        ((await defaultRetry.json()) as { deadLetter: DeadLetterRecord })
+          .deadLetter,
+      ).toMatchObject({ id: "dl-2", attempts: 2, status: "retried" });
+
+      const listAll = await handleAdminRequest(
+        storage,
+        new Request("https://do.internal/__admin/dead-letters?status=all"),
+      );
+      expect(
+        ((await listAll.json()) as { deadLetters: DeadLetterRecord[] })
+          .deadLetters,
+      ).toHaveLength(2);
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("NDJSON export redacts deleted messages and import atomically restores FTS, tasks, schemas, grants, and counters idempotently", async () => {
+    const sourceCluster = createInProcessCluster();
+    const targetCluster = createInProcessCluster();
+    try {
+      const sourceWorker = createBoardWorker({
+        transportFor: sourceCluster.transportFor,
+        blobsFor: sourceCluster.blobsFor,
+        adminFor: sourceCluster.adminFor,
+      });
+      const targetWorker = createBoardWorker({
+        transportFor: targetCluster.transportFor,
+        blobsFor: targetCluster.blobsFor,
+        adminFor: targetCluster.adminFor,
+      });
+      const sourceEnv: BoardWorkerEnv = {
+        BOARD: sourceCluster.binding,
+        BOARD_TOKEN: "export-secret",
+        BOARD_URL: "https://src.example",
+      };
+      const targetEnv: BoardWorkerEnv = {
+        BOARD: targetCluster.binding,
+        BOARD_TOKEN: "export-secret",
+        BOARD_URL: "https://dst.example",
+      };
+      const auth = {
+        authorization: "Bearer export-secret",
+        "content-type": "application/json",
+      };
+
+      // Populate source board: live message, deleted message with secret text & label, task, custom schema, custom grant
+      const livePost = await sourceWorker.fetch(
+        new Request("https://src.example/messages", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            channel: "engineering",
+            text: "boardwalk searchable lighthouse beacon",
+            labels: { priority: "high" },
+          }),
+        }),
+        sourceEnv,
+      );
+      expect(livePost.status).toBe(201);
+
+      const secretPost = await sourceWorker.fetch(
+        new Request("https://src.example/messages", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            channel: "engineering",
+            text: "TOP-SECRET-SSN-999-99-9999",
+            labels: { pii: "true" },
+          }),
+        }),
+        sourceEnv,
+      );
+      expect(secretPost.status).toBe(201);
+      const secretMsg = (await secretPost.json()) as {
+        message: { id: string };
+      };
+
+      const delRes = await sourceWorker.fetch(
+        new Request(
+          `https://src.example/messages/${secretMsg.message.id}/delete`,
+          {
+            method: "POST",
+            headers: auth,
+            body: "{}",
+          },
+        ),
+        sourceEnv,
+      );
+      expect(delRes.status).toBe(200);
+
+      const taskRes = await sourceWorker.fetch(
+        new Request("https://src.example/tasks", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            channel: "engineering",
+            text: "ship ndjson restore",
+          }),
+        }),
+        sourceEnv,
+      );
+      expect(taskRes.status).toBe(201);
+
+      const schemaRes = await sourceWorker.fetch(
+        new Request("https://src.example/schemas", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            name: "release",
+            version: 1,
+            schema: { type: "object", properties: { tag: { type: "string" } } },
+          }),
+        }),
+        sourceEnv,
+      );
+      expect(schemaRes.status).toBe(200);
+
+      const grantRes = await sourceWorker.fetch(
+        new Request("https://src.example/grants", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            principals: [{ kind: "github", repository: "acme/boardwalk" }],
+            can: { engineering: ["read"] },
+          }),
+        }),
+        sourceEnv,
+      );
+      expect(grantRes.status).toBe(200);
+
+      // Export NDJSON from source board
+      const exportRes = await sourceWorker.fetch(
+        new Request("https://src.example/admin/export", {
+          headers: { authorization: "Bearer export-secret" },
+        }),
+        sourceEnv,
+      );
+      expect(exportRes.status).toBe(200);
+      expect(exportRes.headers.get("content-type")).toBe(
+        "application/x-ndjson; charset=utf-8",
+      );
+      const ndjson = await exportRes.text();
+
+      // Deleted message content and labels must NOT appear in export
+      expect(ndjson).not.toContain("TOP-SECRET-SSN");
+      expect(ndjson).not.toContain('"pii"');
+      expect(ndjson).toContain("lighthouse beacon");
+
+      const lines = ndjson.trim().split("\n");
+      const types = lines.map(
+        (line) => (JSON.parse(line) as { type: string }).type,
+      );
+      expect(types).toContain("channel");
+      expect(types).toContain("message");
+      expect(types).toContain("task");
+      expect(types).toContain("schema");
+      expect(types).toContain("grant");
+
+      // Invalid NDJSON is rejected atomically with 400 and writes zero rows
+      const badImport = await targetWorker.fetch(
+        new Request("https://dst.example/admin/import", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer export-secret",
+            "content-type": "application/x-ndjson",
+          },
+          body: `${lines[0]}\n{not valid json\n`,
+        }),
+        targetEnv,
+      );
+      expect(badImport.status).toBe(400);
+      expect(
+        targetCluster
+          .getBoard("general")
+          .storage.sql.exec("SELECT COUNT(*) AS n FROM channels")
+          .toArray()[0]?.n,
+      ).toBe(0);
+
+      // Oversized import is rejected with 413
+      const tooLarge = await handleAdminRequest(
+        targetCluster.getBoard("general").storage,
+        new Request("https://do.internal/__admin/import", {
+          method: "POST",
+          headers: {
+            "content-type": "application/x-ndjson",
+            "content-length": String(ADMIN_IMPORT_BYTES_MAX + 1),
+          },
+          body: "",
+        }),
+      );
+      expect(tooLarge.status).toBe(413);
+
+      // Valid import into target board succeeds
+      const importRes = await targetWorker.fetch(
+        new Request("https://dst.example/admin/import", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer export-secret",
+            "content-type": "application/x-ndjson",
+          },
+          body: ndjson,
+        }),
+        targetEnv,
+      );
+      expect(importRes.status).toBe(200);
+      const importBody = (await importRes.json()) as AdminImportResult;
+      expect(importBody.ok).toBe(true);
+      expect(importBody.imported.channels).toBe(1);
+      expect(importBody.imported.messages).toBe(3);
+      expect(importBody.imported.tasks).toBe(1);
+      expect(importBody.imported.schemas).toBe(1);
+      // Target board already initialized default grants g1..g3 during /me check, so only custom g4 is newly imported
+      expect(importBody.imported.grants).toBe(1);
+      expect(importBody.skipped).toBe(3);
+
+      // Re-importing the exact same NDJSON is completely idempotent
+      const reimportRes = await targetWorker.fetch(
+        new Request("https://dst.example/admin/import", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer export-secret",
+            "content-type": "application/x-ndjson",
+          },
+          body: ndjson,
+        }),
+        targetEnv,
+      );
+      expect(reimportRes.status).toBe(200);
+      const reimportBody = (await reimportRes.json()) as AdminImportResult;
+      expect(reimportBody.imported).toEqual({
+        channels: 0,
+        messages: 0,
+        tasks: 0,
+        schemas: 0,
+        grants: 0,
+      });
+      expect(reimportBody.skipped).toBe(lines.length);
+
+      // Full-text search works on imported messages (messages_fts populated!)
+      const searchRes = await targetWorker.fetch(
+        new Request(
+          "https://dst.example/threads?channel=engineering&text=lighthouse",
+          {
+            headers: { authorization: "Bearer export-secret" },
+          },
+        ),
+        targetEnv,
+      );
+      expect(searchRes.status).toBe(200);
+      const searchBody = (await searchRes.json()) as {
+        threads: Array<{ message: { text: string } }>;
+      };
+      expect(searchBody.threads.map((t) => t.message.text)).toContain(
+        "boardwalk searchable lighthouse beacon",
+      );
+
+      // Counters were advanced so new messages and grants never collide with imported IDs
+      const afterPost = await targetWorker.fetch(
+        new Request("https://dst.example/messages", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            channel: "engineering",
+            text: "after import",
+          }),
+        }),
+        targetEnv,
+      );
+      expect(afterPost.status).toBe(201);
+      const afterMsg = (await afterPost.json()) as { message: { id: string } };
+      expect(Number(afterMsg.message.id)).toBeGreaterThan(3);
+
+      const afterGrant = await targetWorker.fetch(
+        new Request("https://dst.example/grants", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            principals: [{ kind: "github", repository: "acme/docs" }],
+            can: { public: ["read"] },
+          }),
+        }),
+        targetEnv,
+      );
+      expect(afterGrant.status).toBe(200);
+    } finally {
+      sourceCluster.closeAll();
+      targetCluster.closeAll();
+    }
+  });
+
+  test("POST /admin/messages/:id/redact irreversibly scrubs message, removes FTS/attachments/R2 blobs, and appends audit journal", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const worker = createBoardWorker({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+      });
+      const env: BoardWorkerEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "redact-secret",
+        BOARD_URL: "https://boards.example",
+      };
+      const auth = {
+        authorization: "Bearer redact-secret",
+        "content-type": "application/json",
+      };
+
+      // Upload an attachment and post a message referencing it
+      const uploadRes = await worker.fetch(
+        new Request("https://boards.example/attachments", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer redact-secret",
+            "content-type": "text/plain",
+            "x-board-filename": "sensitive.txt",
+          },
+          body: "private customer payload",
+        }),
+        env,
+      );
+      expect(uploadRes.status).toBe(201);
+      const uploaded = (await uploadRes.json()) as {
+        attachment: { id: string };
+      };
+
+      const postRes = await worker.fetch(
+        new Request("https://boards.example/messages", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            channel: "support",
+            text: "Customer API key: sk_live_secret_token",
+            labels: { ticket: "T-123" },
+            attachments: [uploaded.attachment.id],
+          }),
+        }),
+        env,
+      );
+      expect(postRes.status).toBe(201);
+      const posted = (
+        (await postRes.json()) as { message: { id: string; thread: string } }
+      ).message;
+
+      // Verify blob exists before redaction
+      const blobs = cluster.getBoard("general").blobs;
+      expect(await blobs.head(dataKey(uploaded.attachment.id))).not.toBeNull();
+
+      // Missing message returns 404 message_not_found
+      const missingRes = await worker.fetch(
+        new Request("https://boards.example/admin/messages/9999/redact", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ reason: "nope" }),
+        }),
+        env,
+      );
+      expect(missingRes.status).toBe(404);
+      expect(
+        ((await missingRes.json()) as { error: { code: string } }).error.code,
+      ).toBe("message_not_found");
+
+      // Redact the posted message
+      const redactRes = await worker.fetch(
+        new Request(
+          `https://boards.example/admin/messages/${posted.id}/redact`,
+          {
+            method: "POST",
+            headers: auth,
+            body: JSON.stringify({ reason: "gdpr erasure request" }),
+          },
+        ),
+        env,
+      );
+      expect(redactRes.status).toBe(200);
+      expect(await redactRes.json()).toEqual({
+        ok: true,
+        id: posted.id,
+        redacted: true,
+      });
+
+      // Verify SQLite row is irreversibly scrubbed
+      const storage = cluster.getBoard("general").storage;
+      const row = storage.sql
+        .exec(
+          "SELECT text, labels, reactions, deleted, version, revision FROM messages WHERE id = ?",
+          Number(posted.id),
+        )
+        .toArray()[0];
+      expect(row).toEqual({
+        text: "",
+        labels: "{}",
+        reactions: "{}",
+        deleted: 1,
+        version: 2,
+        revision: 2,
+      });
+
+      // Verify FTS and attachment links are removed
+      expect(
+        storage.sql
+          .exec(
+            "SELECT COUNT(*) AS n FROM messages_fts WHERE rowid = ?",
+            Number(posted.id),
+          )
+          .toArray()[0]?.n,
+      ).toBe(0);
+      expect(
+        storage.sql
+          .exec(
+            "SELECT COUNT(*) AS n FROM message_attachments WHERE message_id = ?",
+            Number(posted.id),
+          )
+          .toArray()[0]?.n,
+      ).toBe(0);
+
+      // Verify R2 blob was deleted best-effort
+      expect(await blobs.head(dataKey(uploaded.attachment.id))).toBeNull();
+
+      // Verify audit journal entry was appended
+      const auditRow = storage.sql
+        .exec(
+          "SELECT type, actor, payload FROM journal WHERE type = 'message.redacted' ORDER BY seq DESC LIMIT 1",
+        )
+        .toArray()[0];
+      expect(auditRow).toBeDefined();
+      expect(auditRow?.type).toBe("message.redacted");
+      expect(auditRow?.actor).toBe("vercel:user:operator");
+      expect(JSON.parse(String(auditRow?.payload))).toEqual({
+        id: Number(posted.id),
+        thread: Number(posted.thread),
+        reason: "gdpr erasure request",
+      });
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("runRetentionGc and Worker scheduled() cron prune expired/old rows across default and D1 boards", async () => {
+    const baseMs = Date.parse("2026-07-01T00:00:00.000Z");
+    const dayMs = 24 * 60 * 60 * 1000;
+    const cluster = createInProcessCluster({ now: () => baseMs });
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      await applyDirectoryMigrations(d1);
+      const worker = createBoardWorker({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+        now: () => baseMs,
+      });
+      const env: BoardWorkerEnv = {
+        BOARD: cluster.binding,
+        BOARDS_DB: d1,
+        BOARD_TOKEN: "gc-secret",
+        BOARD_URL: "https://boards.example",
+      };
+
+      // Register a second board in D1
+      const created = await worker.fetch(
+        new Request("https://boards.example/boards", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer gc-secret",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ slug: "beta", title: "Beta" }),
+        }),
+        env,
+      );
+      expect(created.status).toBe(201);
+      const { board: betaBoard } = (await created.json()) as {
+        board: { id: string };
+      };
+
+      const seedBoardForGc = (name: string) => {
+        const storage = cluster.getBoard(name).storage;
+        const attachments = new AttachmentsStore(storage, {
+          now: () => new Date(baseMs - 10 * dayMs).toISOString(),
+        });
+        // 1 expired ticket, 1 active ticket
+        attachments.createTicket({
+          id: "t-expired",
+          token: "tok-1",
+          name: "old.bin",
+          type: "application/octet-stream",
+          size: 10,
+          sha256: null,
+          uploadedBy: "u1",
+          expiresAt: new Date(baseMs - 1000).toISOString(),
+        });
+        attachments.createTicket({
+          id: "t-valid",
+          token: "tok-2",
+          name: "new.bin",
+          type: "application/octet-stream",
+          size: 10,
+          sha256: null,
+          uploadedBy: "u1",
+          expiresAt: new Date(baseMs + 60_000).toISOString(),
+        });
+
+        // 1 old acked inbox event, 1 recent acked, 1 old unacked
+        storage.sql.exec(
+          `INSERT INTO inbox_events
+             (id, owner, key, dedupe, thread, arrival, event, raw, lease_until, acked, attempt, created_at)
+           VALUES
+             ('ib-old-ack', 'o', 'k', 'd1', 't', 1, '{}', NULL, NULL, 1, 1, ?),
+             ('ib-new-ack', 'o', 'k', 'd2', 't', 2, '{}', NULL, NULL, 1, 1, ?),
+             ('ib-old-open', 'o', 'k', 'd3', 't', 3, '{}', NULL, NULL, 0, 0, ?)`,
+          new Date(baseMs - 8 * dayMs).toISOString(),
+          new Date(baseMs - 2 * dayMs).toISOString(),
+          new Date(baseMs - 20 * dayMs).toISOString(),
+        );
+
+        // 1 old acked watcher match, 1 recent acked, 1 old unacked
+        storage.sql.exec(
+          `INSERT INTO watcher_matches (watcher, seq, lease_until, acked, created_at)
+           VALUES
+             ('w1', 1, NULL, 1, ?),
+             ('w1', 2, NULL, 1, ?),
+             ('w1', 3, NULL, 0, ?)`,
+          new Date(baseMs - 9 * dayMs).toISOString(),
+          new Date(baseMs - 1 * dayMs).toISOString(),
+          new Date(baseMs - 15 * dayMs).toISOString(),
+        );
+
+        // 1 old retried dead letter, 1 old pending dead letter, 1 recent retried dead letter
+        storage.sql.exec(
+          `INSERT INTO dead_letters
+             (id, source, target, payload, error, attempts, status, last_attempt_at, created_at)
+           VALUES
+             ('dl-old-retried', 'sync', 't', '{}', 'err', 2, 'retried', ?, ?),
+             ('dl-old-pending', 'sync', 't', '{}', 'err', 1, 'pending', ?, ?),
+             ('dl-new-retried', 'sync', 't', '{}', 'err', 2, 'retried', ?, ?)`,
+          new Date(baseMs - 31 * dayMs).toISOString(),
+          new Date(baseMs - 35 * dayMs).toISOString(),
+          new Date(baseMs - 40 * dayMs).toISOString(),
+          new Date(baseMs - 40 * dayMs).toISOString(),
+          new Date(baseMs - 5 * dayMs).toISOString(),
+          new Date(baseMs - 35 * dayMs).toISOString(),
+        );
+      };
+
+      // Verify direct POST /admin/gc on default board first
+      seedBoardForGc("general");
+      const gcRes = await worker.fetch(
+        new Request("https://boards.example/admin/gc", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer gc-secret",
+            "content-type": "application/json",
+          },
+          body: "{}",
+        }),
+        env,
+      );
+      expect(gcRes.status).toBe(200);
+      const gcBody = (await gcRes.json()) as RetentionGcResult;
+      expect(gcBody).toEqual({
+        ok: true,
+        pruned: {
+          uploadTickets: 1,
+          inboxEvents: 1,
+          watcherMatches: 1,
+          deadLetters: 1,
+        },
+      });
+
+      // Re-seed both default and D1-registered beta board and trigger scheduled() cron
+      const directResult = runRetentionGc(cluster.getBoard("general").storage, {
+        nowMs: baseMs,
+      });
+      expect(directResult.pruned).toEqual({
+        uploadTickets: 0,
+        inboxEvents: 0,
+        watcherMatches: 0,
+        deadLetters: 0,
+      });
+
+      seedBoardForGc(betaBoard.id);
+      await worker.scheduled({ cron: "0 3 * * *", scheduledTime: baseMs }, env);
+
+      const betaStorage = cluster.getBoard(betaBoard.id).storage;
+      expect(
+        betaStorage.sql
+          .exec("SELECT id FROM upload_tickets")
+          .toArray()
+          .map((r) => r.id),
+      ).toEqual(["t-valid"]);
+      expect(
+        betaStorage.sql
+          .exec("SELECT id FROM inbox_events ORDER BY id")
+          .toArray()
+          .map((r) => r.id),
+      ).toEqual(["ib-new-ack", "ib-old-open"]);
+      expect(
+        betaStorage.sql
+          .exec("SELECT seq FROM watcher_matches ORDER BY seq")
+          .toArray()
+          .map((r) => r.seq),
+      ).toEqual([2, 3]);
+      expect(
+        betaStorage.sql
+          .exec("SELECT id FROM dead_letters ORDER BY id")
+          .toArray()
+          .map((r) => r.id),
+      ).toEqual(["dl-new-retried", "dl-old-pending"]);
+    } finally {
+      d1.close();
+      cluster.closeAll();
+    }
+  });
+});

@@ -1,4 +1,6 @@
 import { board, HttpError } from "@vercel/board";
+import { compileAccess, type AccessSummary } from "@vercel/board/access";
+import { ADMIN_IMPORT_BYTES_MAX } from "./admin/admin.ts";
 import { createLayeredAuthenticator } from "./auth/layered.ts";
 import { cf, type CfBinding, type CfTransport } from "./cf.ts";
 import type { UploadTicketAnswer } from "./do/core.ts";
@@ -22,6 +24,24 @@ import {
   type R2BucketLike,
 } from "./storage/blob.ts";
 
+/** Minimal structural slice of Cloudflare's `Fetcher` for Workers Static Assets. */
+export interface AssetsFetcherLike {
+  fetch(request: Request | string): Promise<Response>;
+}
+
+/** Minimal structural slice of Cloudflare's `ScheduledController`. */
+export interface ScheduledControllerLike {
+  readonly cron?: string;
+  readonly scheduledTime?: number;
+  noRetry?(): void;
+}
+
+/** Minimal structural slice of Cloudflare's `ExecutionContext`. */
+export interface ExecutionContextLike {
+  waitUntil(promise: Promise<unknown>): void;
+  passThroughOnException?(): void;
+}
+
 /** Environment bindings consumed by the Cloudflare multi-board Worker handler. */
 export interface BoardWorkerEnv {
   BOARD: CfBinding;
@@ -29,6 +49,8 @@ export interface BoardWorkerEnv {
   BOARDS_DB?: D1DatabaseLike;
   /** Optional R2 bucket binding for durable attachment storage and direct uploads. */
   BOARD_BLOBS?: R2BucketLike;
+  /** Optional Workers Static Assets binding serving `/inspect/*` UI assets. */
+  ASSETS?: AssetsFetcherLike;
   /** Shared bearer token for CLI (`vb`) and agent callers. */
   BOARD_TOKEN?: string;
   /** Default single-board Durable Object name when serving root routes (defaults to `"general"`). */
@@ -46,6 +68,8 @@ export interface MultiBoardHandlerOptions {
   transportFor?: (name: string) => CfTransport;
   /** Override per-board BlobStore (used by in-process tests; omitted wraps `env.BOARD_BLOBS`). */
   blobsFor?: (name: string) => BlobStore;
+  /** Override DO admin endpoint handler (used by in-process tests; omitted uses real DO stub fetch). */
+  adminFor?: (name: string) => (request: Request) => Promise<Response>;
   /** Override upload ticket verification against the board DO (used by in-process tests). */
   verifyUploadTicket?: (
     name: string,
@@ -173,6 +197,11 @@ function isUploadTicketAnswer(value: unknown): value is UploadTicketAnswer {
 
 export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
   fetch: (request: Request, env: BoardWorkerEnv) => Promise<Response>;
+  scheduled: (
+    controller: ScheduledControllerLike,
+    env: BoardWorkerEnv,
+    ctx?: ExecutionContextLike,
+  ) => Promise<void>;
 } {
   const resolveBlobs = (
     env: BoardWorkerEnv,
@@ -464,6 +493,104 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
     return Response.json({ ok: true, id: verified.id, size: verified.size });
   };
 
+  const dispatchAdmin = async (
+    request: Request,
+    env: BoardWorkerEnv,
+    doName: string,
+    displayBoard: string,
+    adminSubpath: string,
+    search: string,
+    actor: string,
+  ): Promise<Response> => {
+    const internalUrl = `https://boardwalk-cf.do/__admin${adminSubpath}${search}`;
+    const headers: Record<string, string> = {
+      "x-boardwalk-board": displayBoard,
+      "x-boardwalk-actor": actor,
+      "x-boardwalk-bindings": JSON.stringify({
+        d1: Boolean(env.BOARDS_DB),
+        r2: Boolean(env.BOARD_BLOBS ?? options.blobsFor),
+        assets: Boolean(env.ASSETS),
+      }),
+    };
+    const contentType = request.headers.get("content-type");
+    if (contentType !== null) headers["content-type"] = contentType;
+
+    let bodyText: string | undefined;
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      const rawLength = request.headers.get("content-length");
+      if (rawLength !== null) {
+        if (!/^\d+$/.test(rawLength)) {
+          return Response.json(
+            {
+              error: {
+                code: "invalid_request",
+                message: "invalid content-length header",
+              },
+            },
+            { status: 400 },
+          );
+        }
+        if (Number(rawLength) > ADMIN_IMPORT_BYTES_MAX) {
+          return Response.json(
+            {
+              error: {
+                code: "too_large",
+                message: `request body exceeds ${ADMIN_IMPORT_BYTES_MAX / 1024 / 1024} MB limit`,
+              },
+            },
+            { status: 413 },
+          );
+        }
+      }
+      if (request.body !== null) {
+        let bytes: Uint8Array;
+        try {
+          bytes = await readAllBytes(request.body, ADMIN_IMPORT_BYTES_MAX);
+        } catch {
+          return Response.json(
+            {
+              error: {
+                code: "too_large",
+                message: `request body exceeds ${ADMIN_IMPORT_BYTES_MAX / 1024 / 1024} MB limit`,
+              },
+            },
+            { status: 413 },
+          );
+        }
+        bodyText = new TextDecoder().decode(bytes);
+      }
+    }
+
+    if (options.adminFor) {
+      return options.adminFor(doName)(
+        new Request(internalUrl, {
+          method: request.method,
+          headers,
+          ...(bodyText !== undefined ? { body: bodyText } : {}),
+        }),
+      );
+    }
+    try {
+      const stub = env.BOARD.get(env.BOARD.idFromName(doName));
+      return await stub.fetch(internalUrl, {
+        method: request.method,
+        headers,
+        ...(bodyText !== undefined ? { body: bodyText } : {}),
+      });
+    } catch {
+      return Response.json(
+        { error: { code: "internal", message: "internal admin error" } },
+        {
+          status: 500,
+          headers: {
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          },
+        },
+      );
+    }
+  };
+
   return {
     async fetch(request: Request, env: BoardWorkerEnv): Promise<Response> {
       const parsed = new URL(request.url);
@@ -482,6 +609,149 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
           headers: request.headers,
         });
         return result instanceof Response ? result : null;
+      };
+
+      const authorizeAdmin = async (
+        doName: string,
+        boardUrl: string,
+      ): Promise<
+        { ok: true; actor: string } | { ok: false; response: Response }
+      > => {
+        const authResult = await authenticate({
+          audience: baseUrl,
+          headers: request.headers,
+        });
+        if (authResult instanceof Response) {
+          return { ok: false, response: authResult };
+        }
+        if (request.headers.get("x-board-can") !== null) {
+          return {
+            ok: false,
+            response: Response.json(
+              {
+                error: {
+                  code: "forbidden",
+                  message:
+                    "narrowed x-board-can tokens cannot access admin endpoints",
+                },
+              },
+              {
+                status: 403,
+                headers: {
+                  "cache-control": "no-store",
+                  "x-content-type-options": "nosniff",
+                },
+              },
+            ),
+          };
+        }
+        const meHeaders = new Headers();
+        for (const name of [
+          "authorization",
+          "cf-access-jwt-assertion",
+          "cookie",
+        ]) {
+          const val = request.headers.get(name);
+          if (val !== null) meHeaders.set(name, val);
+        }
+        const team = board({
+          backend: makeBackend(env, doName, boardUrl),
+          authenticate,
+          url: boardUrl,
+        });
+        const meResponse = await team.fetch(
+          new Request(new URL("/me", request.url), {
+            method: "GET",
+            headers: meHeaders,
+          }),
+        );
+        if (meResponse.status === 401) {
+          return { ok: false, response: meResponse };
+        }
+        if (!meResponse.ok) {
+          return {
+            ok: false,
+            response: Response.json(
+              {
+                error: {
+                  code: "forbidden",
+                  message: "admin endpoints require manage permission on *",
+                },
+              },
+              {
+                status: 403,
+                headers: {
+                  "cache-control": "no-store",
+                  "x-content-type-options": "nosniff",
+                },
+              },
+            ),
+          };
+        }
+        let meBody: { actor?: unknown; can?: unknown };
+        try {
+          meBody = (await meResponse.json()) as {
+            actor?: unknown;
+            can?: unknown;
+          };
+        } catch {
+          return {
+            ok: false,
+            response: Response.json(
+              {
+                error: {
+                  code: "forbidden",
+                  message: "admin endpoints require manage permission on *",
+                },
+              },
+              {
+                status: 403,
+                headers: {
+                  "cache-control": "no-store",
+                  "x-content-type-options": "nosniff",
+                },
+              },
+            ),
+          };
+        }
+        let allowed = false;
+        try {
+          if (
+            typeof meBody.can === "object" &&
+            meBody.can !== null &&
+            !Array.isArray(meBody.can)
+          ) {
+            const compiled = compileAccess(meBody.can as AccessSummary);
+            allowed = compiled.everywhere("manage");
+          }
+        } catch {
+          allowed = false;
+        }
+        if (!allowed) {
+          return {
+            ok: false,
+            response: Response.json(
+              {
+                error: {
+                  code: "forbidden",
+                  message: "admin endpoints require manage permission on *",
+                },
+              },
+              {
+                status: 403,
+                headers: {
+                  "cache-control": "no-store",
+                  "x-content-type-options": "nosniff",
+                },
+              },
+            ),
+          };
+        }
+        const actor =
+          typeof meBody.actor === "string" && meBody.actor.length > 0
+            ? meBody.actor
+            : authResult.id;
+        return { ok: true, actor };
       };
 
       const pathname = parsed.pathname;
@@ -649,6 +919,62 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
           return handleDirectUpload(request, env, entry.id, ticketId);
         }
 
+        // Admin ops endpoints for a multi-board tenant: /boards/:slug/admin(/*)
+        if (rest === "/admin" || rest.startsWith("/admin/")) {
+          const denied = await requireAuth();
+          if (denied) return denied;
+          if (request.headers.get("x-board-can") !== null) {
+            return Response.json(
+              {
+                error: {
+                  code: "forbidden",
+                  message:
+                    "narrowed x-board-can tokens cannot access admin endpoints",
+                },
+              },
+              {
+                status: 403,
+                headers: {
+                  "cache-control": "no-store",
+                  "x-content-type-options": "nosniff",
+                },
+              },
+            );
+          }
+          if (!env.BOARDS_DB) return directoryNotConfigured();
+          const directory = createBoardDirectory(env.BOARDS_DB);
+          let entry: BoardDirectoryEntry | null;
+          try {
+            entry = await directory.getBySlug(slug);
+          } catch (error) {
+            return jsonError(error);
+          }
+          if (entry === null) {
+            return Response.json(
+              {
+                error: {
+                  code: "board_not_found",
+                  message: `board not found: ${slug}`,
+                },
+              },
+              { status: 404 },
+            );
+          }
+          const boardUrl = `${baseUrl}/boards/${entry.slug}`;
+          const authz = await authorizeAdmin(entry.id, boardUrl);
+          if (!authz.ok) return authz.response;
+          const adminSubpath = rest.slice("/admin".length) || "/";
+          return dispatchAdmin(
+            request,
+            env,
+            entry.id,
+            entry.slug,
+            adminSubpath,
+            parsed.search,
+            authz.actor,
+          );
+        }
+
         // All other /boards/:slug/* requests route to that board's isolated Durable Object.
         // Authenticate before querying D1 (except unauthenticated discovery on the board root)
         // so unauthenticated callers cannot enumerate slugs or burn D1 reads.
@@ -692,7 +1018,24 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         return team.fetch(forwarded);
       }
 
-      // 3. Direct upload endpoint for the root single-board mode: PUT /uploads/:ticket
+      // 3. Admin ops endpoints for single-board mode: /admin(/*)
+      if (pathname === "/admin" || pathname.startsWith("/admin/")) {
+        const boardName = resolveBoardName(env.BOARD_NAME);
+        const authz = await authorizeAdmin(boardName, baseUrl);
+        if (!authz.ok) return authz.response;
+        const adminSubpath = pathname.slice("/admin".length) || "/";
+        return dispatchAdmin(
+          request,
+          env,
+          boardName,
+          boardName,
+          adminSubpath,
+          parsed.search,
+          authz.actor,
+        );
+      }
+
+      // 4. Direct upload endpoint for the root single-board mode: PUT /uploads/:ticket
       const rootUploadMatch = DIRECT_UPLOAD_ROUTE.exec(pathname);
       if (rootUploadMatch) {
         return handleDirectUpload(
@@ -703,7 +1046,7 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         );
       }
 
-      // 4. Single-board backwards compatibility at root (no D1 binding required).
+      // 5. Single-board backwards compatibility at root (no D1 binding required).
       const boardUrl = env.BOARD_URL?.trim();
       const team = board({
         backend: makeBackend(env, resolveBoardName(env.BOARD_NAME), baseUrl),
@@ -711,6 +1054,45 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         ...(boardUrl && boardUrl.length > 0 ? { url: boardUrl } : {}),
       });
       return team.fetch(request);
+    },
+
+    async scheduled(
+      _controller: ScheduledControllerLike,
+      env: BoardWorkerEnv,
+      _ctx?: ExecutionContextLike,
+    ): Promise<void> {
+      const boardNames = new Set<string>([resolveBoardName(env.BOARD_NAME)]);
+      if (env.BOARDS_DB) {
+        const directory = createBoardDirectory(env.BOARDS_DB);
+        let after: string | undefined;
+        for (;;) {
+          const page = await directory.list({ limit: 100, after });
+          for (const entry of page.boards) {
+            boardNames.add(entry.id);
+          }
+          if (page.next === null) break;
+          after = page.next;
+        }
+      }
+      const gcUrl = "https://boardwalk-cf.do/__admin/gc";
+      for (const name of boardNames) {
+        const headers = {
+          "content-type": "application/json",
+          "x-boardwalk-board": name,
+        };
+        try {
+          if (options.adminFor) {
+            await options.adminFor(name)(
+              new Request(gcUrl, { method: "POST", headers, body: "{}" }),
+            );
+          } else {
+            const stub = env.BOARD.get(env.BOARD.idFromName(name));
+            await stub.fetch(gcUrl, { method: "POST", headers, body: "{}" });
+          }
+        } catch {
+          // Continue pruning other boards if one DO is transiently unavailable.
+        }
+      }
     },
   };
 }
