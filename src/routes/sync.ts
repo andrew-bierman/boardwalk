@@ -13,9 +13,9 @@
 import {
   HttpError,
   type BoardBinding,
-  type InboxEntry,
-  type InboxItem,
+  type LeasedSourceEvent,
   type ProtocolMethods,
+  type SourceEvent,
   type SourceJoin,
   type SourceRead,
   type SyncCopiesView,
@@ -23,7 +23,6 @@ import {
   type SyncThreadView,
   type SyncedView,
   type ThreadView,
-  type TypingResult,
 } from "@vercel/board";
 import { createHash } from "node:crypto";
 import { messageRef, parseMessageRef } from "../model/messages.ts";
@@ -106,7 +105,13 @@ function viaOf(identity: RouteIdentity): {
 /** A platform user's display card, as an imported message's author carries it. */
 function externalCard(
   identity: RouteIdentity,
-  author: { id: string; handle: string; name: string; avatar: string | null },
+  author: {
+    id: string;
+    handle: string;
+    name: string;
+    avatar: string | null;
+    person?: string | null;
+  },
   platform: string,
 ): {
   kind: "external";
@@ -115,6 +120,7 @@ function externalCard(
   avatar: string | null;
   via: { name: string; environment: string | null };
   platform: string;
+  person?: string;
 } {
   return {
     kind: "external",
@@ -123,6 +129,9 @@ function externalCard(
     avatar: author.avatar,
     via: viaOf(identity),
     platform,
+    ...(typeof author.person === "string" && author.person.length > 0
+      ? { person: author.person }
+      : {}),
   };
 }
 
@@ -217,6 +226,14 @@ function storeRefusalToError(refusal: StoreRefusal): HttpError {
         "already_a_task",
         "that thread is a task already",
       );
+    case "channel_not_found":
+      return notFound("channel_not_found", `no channel ${refusal.path}`);
+    case "channel_exists":
+      return new HttpError(
+        409,
+        "channel_exists",
+        `${refusal.path} is a channel already`,
+      );
   }
 }
 
@@ -270,7 +287,6 @@ export type SyncRoutes = Pick<
   | "inboxNext"
   | "inboxAck"
   | "inbox"
-  | "typing"
   | "readSource"
   | "joinSource"
   | "synced"
@@ -472,18 +488,18 @@ export function createSyncRoutes(
                 noSync: body.noSync,
               });
         if (!written.ok) throw storeRefusalToError(written.refusal);
+        store.refreshActor(authorBlob);
         if (body.mentioned && body.mentioned.length > 0) {
-          store.recordMentionedActors(
-            channel,
-            body.mentioned.map((user) => ({
-              by: {
-                actor: `${identity.principalId}+${user.id}`,
-                principal: identity.principalId,
-                profile: user.id,
-              },
-              view: externalCard(identity, user, entry.platform),
-            })),
-          );
+          const mentionedBlobs = body.mentioned.map((user) => ({
+            by: {
+              actor: `${identity.principalId}+${user.id}`,
+              principal: identity.principalId,
+              profile: user.id,
+            },
+            view: externalCard(identity, user, entry.platform),
+          }));
+          store.recordMentionedActors(channel, mentionedBlobs);
+          for (const blob of mentionedBlobs) store.refreshActor(blob);
         }
         if (origin !== null && origin.message !== undefined) {
           sync.recordImport({
@@ -532,18 +548,20 @@ export function createSyncRoutes(
           ...(revision !== undefined ? { revision } : {}),
           actor: actorId,
         });
+        if (written.ok) {
+          store.refreshActor(authorBlob);
+        }
         if (written.ok && body.mentioned && body.mentioned.length > 0) {
-          store.recordMentionedActors(
-            read.value.channel,
-            body.mentioned.map((user) => ({
-              by: {
-                actor: `${identity.principalId}+${user.id}`,
-                principal: identity.principalId,
-                profile: user.id,
-              },
-              view: externalCard(identity, user, entry.platform),
-            })),
-          );
+          const mentionedBlobs = body.mentioned.map((user) => ({
+            by: {
+              actor: `${identity.principalId}+${user.id}`,
+              principal: identity.principalId,
+              profile: user.id,
+            },
+            view: externalCard(identity, user, entry.platform),
+          }));
+          store.recordMentionedActors(read.value.channel, mentionedBlobs);
+          for (const blob of mentionedBlobs) store.refreshActor(blob);
         }
         return { message: written.ok ? String(id) : null };
       }
@@ -552,6 +570,9 @@ export function createSyncRoutes(
           ...(revision !== undefined ? { revision } : {}),
           actor: actorId,
         });
+        if (written.ok || written.refusal.code === "not_found") {
+          store.refreshActor(authorBlob);
+        }
         return {
           message:
             written.ok || written.refusal.code === "not_found"
@@ -559,8 +580,9 @@ export function createSyncRoutes(
               : null,
         };
       }
-      // react / labels / links keep nothing here: the records this board keeps
-      // are threads, finds, receipts, and the inbox. Answer the message it names.
+      // Refresh the actor's card across messages and directory so updated or cleared `person`
+      // from react / labels / links / delete imports takes effect immediately.
+      store.refreshActor(authorBlob);
       return { message: String(id) };
     },
 
@@ -729,7 +751,7 @@ export function createSyncRoutes(
     },
 
     /** The caller's next inbox events, leased, one platform thread at a time and in order. */
-    async inboxNext(caller, body): Promise<{ items: InboxItem[] }> {
+    async inboxNext(caller, body): Promise<{ items: LeasedSourceEvent[] }> {
       const identity = identityOf(caller);
       needSync(identity, "pull from an inbox", true);
       const anywhere = identity.access.anywhere("sync");
@@ -745,7 +767,7 @@ export function createSyncRoutes(
           thread: item.thread,
           lease: item.lease,
           attempt: item.attempt,
-          event: item.event as InboxItem["event"],
+          event: item.event as LeasedSourceEvent["event"],
           raw: item.raw,
         })),
       };
@@ -776,7 +798,7 @@ export function createSyncRoutes(
     },
 
     /** Raw platform events, newest first, for debugging sync. */
-    async inbox(caller, body): Promise<{ events: InboxEntry[] }> {
+    async inbox(caller, body): Promise<{ events: SourceEvent[] }> {
       const identity = identityOf(caller);
       needSync(identity, "read an inbox", true);
       const rows = sync.listInbox(identity.principalId, body.key, {
@@ -789,24 +811,10 @@ export function createSyncRoutes(
           channel: row.channel,
           createdAt: row.createdAt,
           sync: body.key,
-          event: row.event as InboxEntry["event"],
+          event: row.event as SourceEvent["event"],
           raw: row.raw,
         })),
       };
-    },
-
-    /** Typing in the platform threads the message's thread is synced to. */
-    async typing(caller, body): Promise<TypingResult> {
-      const identity = identityOf(caller);
-      const read = store.getMessage(body.id);
-      if (!read.ok || !identity.access.readable(read.value.channel)) {
-        throw notFound("message_not_found", `message not found: ${body.id}`);
-      }
-      if (!identity.access.can("post", read.value.channel)) {
-        throw forbidden(`this token can't post in ${read.value.channel}`);
-      }
-      // Nothing delivers to a platform here, so nothing shows typing.
-      return { targets: [] };
     },
 
     /** A platform channel or thread, read with sync entry key's app. */

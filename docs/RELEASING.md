@@ -1,6 +1,6 @@
-# Releasing `board-cloudflare`
+# Releasing `boardwalk-cf`
 
-Runbook for cutting and verifying a `0.x` release (such as `v0.1.0`) of `board-cloudflare` to npm with provenance.
+Runbook for cutting and verifying a `0.x` release (such as `v0.1.0`) of `boardwalk-cf` (Boardwalk) to npm with provenance.
 
 ## 1. Prerequisites
 
@@ -21,7 +21,7 @@ git status -sb
 
 Use a fresh checkout of the release candidate with Node.js 22.18 or newer,
 npm, and the Bun version pinned in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
-(currently 1.4.4). `bun run receipt:workerd` allocates free ephemeral loopback
+(currently 1.5.0). `bun run receipt:workerd` allocates free ephemeral loopback
 ports (or uses `WORKERD_PORT` when set), injects its test `BOARD_TOKEN` via
 `--var`, and persists state to a disposable scratch directory under `TMPDIR`,
 so it never writes or deletes `templates/worker/.dev.vars`.
@@ -89,7 +89,7 @@ Verify the repository secret is configured before pushing a tag:
 gh secret list
 ```
 
-Confirm `NPM_TOKEN` is listed and holds a valid npm automation token with publish access to `board-cloudflare`.
+Confirm `NPM_TOKEN` is listed and holds a valid npm automation token with publish access to `boardwalk-cf`.
 
 ### Cloudflare credentials (for Worker deployment / live verification)
 
@@ -127,7 +127,7 @@ Once prerequisites, local verification, and credentials are confirmed:
 4. Verify the published package on npm and the GitHub Release:
 
    ```bash
-   npm view board-cloudflare@0.1.0
+   npm view boardwalk-cf@0.1.0
    gh release view v0.1.0
    ```
 
@@ -171,7 +171,7 @@ If headless automation lacks permission to merge PRs, push tags to `origin`, or 
 5. **Verify publication**:
 
    ```bash
-   npm view board-cloudflare@0.1.0
+   npm view boardwalk-cf@0.1.0
    ```
 
 ## 6. Historical release verification

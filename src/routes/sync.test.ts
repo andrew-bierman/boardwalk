@@ -7,6 +7,7 @@ import { SyncStore } from "../store/sync-store.ts";
 import { ShimStorage } from "../storage/shim.ts";
 import { createWatchersRoutes, type WatchersRoutes } from "./watchers.ts";
 import { createSyncRoutes, type SyncRoutes } from "./sync.ts";
+import { createTypingTracker, type TypingRoutes } from "./typing.ts";
 
 // ── callers ───────────────────────────────────────────────────────────────
 
@@ -127,8 +128,8 @@ interface Fixture {
     ): ReturnType<SyncRoutes["inbox"]>;
     typing(
       caller: VerifiedCaller,
-      body: Parameters<SyncRoutes["typing"]>[1],
-    ): ReturnType<SyncRoutes["typing"]>;
+      body: Parameters<TypingRoutes["typing"]>[1],
+    ): ReturnType<TypingRoutes["typing"]>;
     readSource(
       caller: VerifiedCaller,
       body: Parameters<SyncRoutes["readSource"]>[1],
@@ -156,7 +157,10 @@ const clock = (): string =>
 const signal = (): AbortSignal => new AbortController().signal;
 
 /** The sync routes with the call's signal bound, so tests name what they pass. */
-function boundSync(routes: SyncRoutes): Fixture["routes"] {
+function boundSync(
+  routes: SyncRoutes,
+  typingRoutes: TypingRoutes,
+): Fixture["routes"] {
   return {
     syncImport: (caller, body) => routes.syncImport(caller, body, signal()),
     syncReceipt: (caller, body) => routes.syncReceipt(caller, body, signal()),
@@ -167,7 +171,7 @@ function boundSync(routes: SyncRoutes): Fixture["routes"] {
     inboxNext: (caller, body) => routes.inboxNext(caller, body, signal()),
     inboxAck: (caller, body) => routes.inboxAck(caller, body, signal()),
     inbox: (caller, body) => routes.inbox(caller, body, signal()),
-    typing: (caller, body) => routes.typing(caller, body, signal()),
+    typing: (caller, body) => typingRoutes.typing(caller, body, signal()),
     readSource: (caller, body) => routes.readSource(caller, body, signal()),
     joinSource: (caller, body) => routes.joinSource(caller, body, signal()),
     synced: (caller, body) => routes.synced(caller, body, signal()),
@@ -199,7 +203,10 @@ function makeFixture(): Fixture {
     watchers: {
       register: (caller, body) => watchers.register(caller, body, signal()),
     },
-    routes: boundSync(createSyncRoutes(store, sync)),
+    routes: boundSync(
+      createSyncRoutes(store, sync),
+      createTypingTracker(store).routes,
+    ),
     caller: adaCaller(),
   };
 }

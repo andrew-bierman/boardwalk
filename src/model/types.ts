@@ -37,6 +37,10 @@ export interface TaskRecord {
   by: string;
   /** The one actor that claims it, or null when anyone who may does. */
   for: string | null;
+  /** Who last set `for` (null when unassigned). */
+  assignedBy?: BoardAuthor | null;
+  /** Who last set `needs` (null when unset). */
+  needsBy?: BoardAuthor | null;
   /** The hold a person or a root edit puts on it, null when none. */
   blocked: { kind: string | null; reason: string } | null;
   /** What it came to, once completed. */
@@ -100,7 +104,9 @@ export type StoreRefusal =
   | Conflict
   | { code: "invalid_needs" }
   | { code: "invalid_cursor" }
-  | { code: "already_a_task" };
+  | { code: "already_a_task" }
+  | { code: "channel_not_found"; path: string }
+  | { code: "channel_exists"; path: string };
 
 export type StoreResult<T> =
   { ok: true; value: T } | { ok: false; refusal: StoreRefusal };

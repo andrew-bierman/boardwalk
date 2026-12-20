@@ -75,9 +75,9 @@ const authenticate = (request: CallerRequest) => {
     });
   }
   return {
-    id: "vercel:user:conformance",
+    id: "vercel:user:conformance-runner",
     kind: "person" as const,
-    handle: "conformance",
+    handle: "conformance-runner",
   };
 };
 
@@ -90,7 +90,7 @@ const defaultReceiptPath = join(evidenceDir, "conformance-0.1.0.json");
 
 const usage = (arg: string): never => {
   console.error(
-    `board-cloudflare conformance: unknown argument ${JSON.stringify(arg)}; use --json or --json out=<path>`,
+    `boardwalk-cf conformance: unknown argument ${JSON.stringify(arg)}; use --json or --json out=<path>`,
   );
   process.exit(2);
   throw new Error("unreachable");
@@ -132,7 +132,7 @@ const parseArgs = (
 const receiptOf = (out: string): string => {
   if (out === "") {
     console.error(
-      "board-cloudflare conformance: --json needs a path: --json out=<path>",
+      "boardwalk-cf conformance: --json needs a path: --json out=<path>",
     );
     process.exit(2);
   }
@@ -259,7 +259,7 @@ const run = async (): Promise<void> => {
   const finishedAt = new Date().toISOString();
 
   const receipt = {
-    backend: "board-cloudflare",
+    backend: "boardwalk-cf",
     suite: "@vercel/board/conformance",
     startedAt,
     finishedAt,
@@ -272,7 +272,7 @@ const run = async (): Promise<void> => {
   mkdirSync(dirname(receiptPath), { recursive: true });
   writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`);
 
-  console.log(`board-cloudflare conformance run`);
+  console.log(`boardwalk-cf conformance run`);
   console.log(`  board url: ${report.url}`);
   for (const [group, counts] of Object.entries(receipt.summary)) {
     console.log(
@@ -294,7 +294,7 @@ const run = async (): Promise<void> => {
 
 run().catch((error: unknown) => {
   console.error(
-    "board-cloudflare conformance run failed before a report could be written:",
+    "boardwalk-cf conformance run failed before a report could be written:",
     error,
   );
   process.exit(1);

@@ -1,8 +1,8 @@
 {
-  "backend": "board-cloudflare",
+  "backend": "boardwalk-cf",
   "suite": "scripts/receipt-workerd.ts",
-  "startedAt": "2026-12-20T03:49:52.277Z",
-  "finishedAt": "2026-12-20T03:50:12.904Z",
+  "startedAt": "2026-12-20T04:17:48.065Z",
+  "finishedAt": "2026-12-20T04:19:03.783Z",
   "ok": true,
   "checks": [
     {
@@ -68,7 +68,7 @@
     {
       "name": "live @vercel/board/conformance over workerd /boards/:slug",
       "ok": true,
-      "detail": "passed=65 failed=0 skipped=26"
+      "detail": "passed=87 failed=0 skipped=52"
     }
   ]
 }

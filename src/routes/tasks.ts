@@ -37,6 +37,13 @@ import {
   parseMessageRef,
   redactTombstone,
 } from "../model/messages.ts";
+import {
+  actorParts,
+  canClaimAssigned,
+  isOrUnder,
+  matchesActorFilter,
+  wroteAsActor,
+} from "../model/profiles.ts";
 import type { AuthorBlob, LabelRefusal, StoreRefusal } from "../model/types.ts";
 import { createWaiters, type Waiters } from "../events/waiters.ts";
 import type { BoardStore, CreateTaskInput } from "../store/store.ts";
@@ -189,6 +196,17 @@ function refusalToError(refusal: StoreRefusal): HttpError {
       return invalidNeeds("that's not a task this board can wait for");
     case "already_a_task":
       return conflictError("already_a_task", "that thread is a task already");
+    case "channel_not_found":
+      return new HttpError(
+        404,
+        "channel_not_found",
+        `no channel ${refusal.path}`,
+      );
+    case "channel_exists":
+      return conflictError(
+        "channel_exists",
+        `${refusal.path} is a channel already`,
+      );
     case "task_claimed": {
       const who = refusal.holder === null ? "" : `, held by ${refusal.holder}`;
       return conflictError("task_claimed", `someone holds the task${who}`);
@@ -298,10 +316,7 @@ function wroteAs(
   identity: RouteIdentity,
   by: { actor: string; principal: string },
 ): boolean {
-  return (
-    by.principal === identity.principalId &&
-    (identity.actorId === identity.principalId || by.actor === identity.actorId)
-  );
+  return wroteAsActor(identity, by);
 }
 
 /** Hold a read to the channels the caller can read: out of sight is not-found. */
@@ -404,7 +419,7 @@ function ensureTaskOwner(
 ): void {
   const owns =
     task.owner === identity.principalId &&
-    (identity.profile === null || task.by === identity.actorId);
+    (identity.profile === null || isOrUnder(identity.actorId, task.by));
   if (!owns && !identity.access.can("manage", channel)) throw taskNotOwned();
 }
 
@@ -427,7 +442,7 @@ function claimRefusalOf(task: TaskView, actorId: string): HttpError | null {
     case "ready":
       break;
   }
-  if (task.for !== null && task.for !== actorId) {
+  if (task.for !== null && !canClaimAssigned(actorId, task.for)) {
     return conflictError(
       "task_assigned",
       "the task is assigned to another actor",
@@ -605,6 +620,14 @@ export function createTasksRoutes(
               wanted === "all" || wanted === "open" ? undefined : wanted,
             );
 
+      const knownHandles = new Map<string, string>();
+      if (query.by !== undefined || query.for !== undefined) {
+        for (const entry of store.seenActors()) {
+          if (entry.author.view !== null) {
+            knownHandles.set(entry.author.by.actor, entry.author.view.handle);
+          }
+        }
+      }
       const candidates: MessageView[] = [];
       for (const message of pool) {
         const root = viewOf(message);
@@ -639,8 +662,10 @@ export function createTasksRoutes(
           if (!hit) continue;
         }
         if (query.by !== undefined) {
-          const matched =
-            root.by.actor === query.by || root.author?.handle === query.by;
+          const matched = matchesActorFilter(query.by, {
+            id: root.by.actor,
+            handle: root.author?.handle ?? knownHandles.get(root.by.actor),
+          });
           if (!matched) continue;
         }
         if (query.owner !== undefined) {
@@ -651,11 +676,27 @@ export function createTasksRoutes(
           if (!matched) continue;
         }
         if (query.for !== undefined) {
+          let forHandle: string | undefined;
+          if (task.for !== null) {
+            forHandle =
+              (root.by.actor === task.for ? root.author?.handle : undefined) ??
+              knownHandles.get(task.for);
+            if (forHandle === undefined) {
+              const parts = actorParts(task.for);
+              if (parts.profile !== null) {
+                const principalHandle = knownHandles.get(parts.principal);
+                if (principalHandle !== undefined) {
+                  forHandle = `${principalHandle}/${parts.profile}`;
+                }
+              }
+            }
+          }
           const matched =
-            task.for === query.for ||
-            (task.for !== null &&
-              root.by.actor === task.for &&
-              root.author?.handle === query.for);
+            task.for !== null &&
+            matchesActorFilter(query.for, {
+              id: task.for,
+              handle: forHandle,
+            });
           if (!matched) continue;
         }
         if (query.needs !== undefined && !task.needs.includes(query.needs)) {
@@ -729,6 +770,13 @@ export function createTasksRoutes(
         const target = store.getMessage(input.re);
         if (!target.ok) throw messageNotFound(input.re);
         ensureReadable(identity, target.value.channel, input.re);
+        ensurePermission(identity, "label", target.value.channel);
+        if (target.value.re !== null) {
+          throw badRequest("only a thread's root can become a task");
+        }
+        if (target.value.deleted) {
+          throw badRequest("message was deleted", "message_deleted");
+        }
         if (target.value.task !== undefined) {
           throw conflictError(
             "already_a_task",
@@ -743,6 +791,16 @@ export function createTasksRoutes(
           target.value.id,
         );
         const forWho = ensureFor(input.for ?? null, identity.principalId);
+        if (
+          claiming &&
+          forWho !== null &&
+          !canClaimAssigned(identity.actorId, forWho)
+        ) {
+          throw conflictError(
+            "task_assigned",
+            "the task is assigned to another actor",
+          );
+        }
         const leaseSeconds = claiming ? leaseOrThrow(input.lease) : 0;
         if (claiming) {
           for (const ref of needs) {
@@ -759,6 +817,7 @@ export function createTasksRoutes(
         const adopted = store.adoptTask(input.re, {
           owner: identity.principalId,
           actor: identity.actorId,
+          by: author.by,
           needs,
           for: forWho,
         });
@@ -778,12 +837,25 @@ export function createTasksRoutes(
       const channel = ensureChannel(input.channel);
       const text = ensureText(input.text);
       ensurePermission(identity, "post", channel);
+      if (Object.keys(input.labels ?? {}).length > 0) {
+        ensurePermission(identity, "label", channel);
+      }
       const guarded = labelApi.guardCallerLabels(input.labels ?? {});
       if (!guarded.ok) throw labelRefusal(guarded.error);
       const claiming = input.claim === true;
       if (claiming) ensureClaimPermission(identity, channel);
       const needs = checkedNeeds(identity, input.needs ?? [], null);
       const forWho = ensureFor(input.for ?? null, identity.principalId);
+      if (
+        claiming &&
+        forWho !== null &&
+        !canClaimAssigned(identity.actorId, forWho)
+      ) {
+        throw conflictError(
+          "task_assigned",
+          "the task is assigned to another actor",
+        );
+      }
       const leaseSeconds = claiming ? leaseOrThrow(input.lease) : 0;
       // A claim lands in the same write or not at all: a task that would
       // wait for what it needs can't be claimed, so nothing is made.
@@ -861,6 +933,9 @@ export function createTasksRoutes(
       const channel = ensureChannel(input.channel);
       ensurePermission(identity, "post", channel);
       const plan = input.tasks;
+      if (plan.some((entry) => Object.keys(entry.labels ?? {}).length > 0)) {
+        ensurePermission(identity, "label", channel);
+      }
       if (plan.length === 0)
         throw badRequest("a batch makes at least one task");
       if (plan.length > TASK_BATCH_MAX) {
@@ -1074,7 +1149,8 @@ export function createTasksRoutes(
           if (!channelMatches(root.channel, input.channel)) continue;
           if (!wanted.every(([name, value]) => root.labels[name] === value))
             continue;
-          const mine = task.for === identity.actorId;
+          const mine =
+            task.for !== null && canClaimAssigned(identity.actorId, task.for);
           const open = task.for === null;
           if (!mine && !open) continue;
           if (open && !owners.has(task.owner)) continue;
@@ -1306,7 +1382,10 @@ export function createTasksRoutes(
         throw conflictError("task_finished", "the task is finished");
       }
       const forWho = ensureFor(input.for, entry.task.owner);
-      const assigned = store.assignTask(input.id, { for: forWho });
+      const assigned = store.assignTask(input.id, {
+        for: forWho,
+        by: authorOf(identity, caller).by,
+      });
       if (!assigned.ok) throw refusalToError(assigned.refusal);
       return { task: viewOf(assigned.value) };
     },
@@ -1333,7 +1412,10 @@ export function createTasksRoutes(
         throw conflictError("task_finished", "the task is finished");
       }
       const needs = checkedNeeds(identity, input.needs, input.id);
-      const written = store.setTaskNeeds(input.id, { needs });
+      const written = store.setTaskNeeds(input.id, {
+        needs,
+        by: authorOf(identity, caller).by,
+      });
       if (!written.ok) throw refusalToError(written.refusal);
       return { task: viewOf(written.value) };
     },

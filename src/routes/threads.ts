@@ -10,6 +10,7 @@
  * author (a profile owns only what it wrote as itself; the principal behind it
  * owns what its profiles wrote).
  */
+import { Buffer } from "node:buffer";
 import {
   HttpError,
   type BoardBinding,
@@ -27,7 +28,12 @@ import {
 import { FULL_ACCESS, parseCan } from "@vercel/board/access";
 import type { Access, Permission } from "@vercel/board/access";
 import { encodeThreadBoundary, type ThreadBoundary } from "../model/cursors.ts";
-import { createLabels } from "../model/labels.ts";
+import {
+  AUTHOR_LABEL_PREFIX,
+  createLabels,
+  isAuthorLabel,
+} from "../model/labels.ts";
+import { actorAbove, nameUnderOwner, wroteAsActor } from "../model/profiles.ts";
 import { redactTombstone } from "../model/messages.ts";
 import type { AuthorBlob, LabelRefusal, StoreRefusal } from "../model/types.ts";
 import type { BoardStore } from "../store/store.ts";
@@ -91,6 +97,8 @@ export interface ThreadsRoutesOptions {
    * come from it. Null until board() has bound the assembled backend.
    */
   binding?: () => BoardBinding | null;
+  /** Called after a post or reply lands so typing indicators clear automatically. */
+  onPost?: (thread: string, actorId: string) => void;
 }
 
 /** The methods of the Backend's method table this module fills. */
@@ -100,6 +108,7 @@ export type ThreadsRoutes = Pick<
   | "me"
   | "channels"
   | "createChannel"
+  | "renameChannel"
   | "actors"
   | "channelMessages"
   | "threads"
@@ -193,6 +202,14 @@ function refusalToError(refusal: StoreRefusal): HttpError {
       );
     case "already_a_task":
       return conflict("already_a_task", "that thread is a task already");
+    case "channel_not_found":
+      return new HttpError(
+        404,
+        "channel_not_found",
+        `no channel ${refusal.path}`,
+      );
+    case "channel_exists":
+      return conflict("channel_exists", `${refusal.path} is a channel already`);
   }
 }
 
@@ -279,10 +296,7 @@ function wroteAs(
   identity: RouteIdentity,
   by: { actor: string; principal: string },
 ): boolean {
-  return (
-    by.principal === identity.principalId &&
-    (identity.actorId === identity.principalId || by.actor === identity.actorId)
-  );
+  return wroteAsActor(identity, by);
 }
 
 /** Hold a read to the channels the caller can read: out of sight is not-found. */
@@ -486,8 +500,30 @@ export function createThreadsRoutes(
       return { channel: made.channel, created: made.created };
     },
 
-    /** Who has written here, held to what the caller can read. */
-    async actors(caller): Promise<Protocol["actors"]["output"]> {
+    /** Renames an existing channel atomically with its messages and metadata. */
+    async renameChannel(
+      caller,
+      body,
+    ): Promise<Protocol["renameChannel"]["output"]> {
+      const identity = identityOf(caller);
+      const from = ensureChannel(body.from);
+      const to = ensureChannel(body.to);
+      ensurePermission(identity, "manage", from);
+      ensurePermission(identity, "manage", to);
+      if (from === to) {
+        throw badRequest(`${from} is already its path`);
+      }
+      const renamed = store.renameChannel(
+        from,
+        to,
+        authorOf(identity, caller).by,
+      );
+      if (!renamed.ok) throw refusalToError(renamed.refusal);
+      return { channel: renamed.value };
+    },
+
+    /** Who has written here, held to what the caller can read, with pagination & filters. */
+    async actors(caller, query): Promise<Protocol["actors"]["output"]> {
       const identity = identityOf(caller);
       const seen = new Map<string, { card: ActorCard; visible: boolean }>();
       for (const row of store.seenActors()) {
@@ -499,35 +535,160 @@ export function createThreadsRoutes(
             card: row.author.view,
             visible: readable,
           });
-        } else if (readable) {
-          entry.visible = true;
+        } else {
+          // Latest author view wins (e.g. updated or cleared `person`), preserving readability.
+          entry.card = row.author.view;
+          if (readable) entry.visible = true;
         }
       }
-      const cards: Array<{ id: string; card: ActorCard }> = [];
+      if (seen.has(identity.actorId)) {
+        seen.get(identity.actorId)!.visible = true;
+      }
+
+      const byHandle = new Map<string, string[]>();
+      const byBare = new Map<string, string[]>();
       for (const [id, entry] of seen) {
-        if (entry.visible || identity.access.readsAll)
-          cards.push({ id, card: entry.card });
+        const lower = entry.card.handle.toLowerCase();
+        const handleList = byHandle.get(lower);
+        if (handleList) handleList.push(id);
+        else byHandle.set(lower, [id]);
+
+        const bare = nameUnderOwner(lower);
+        if (bare !== null) {
+          const bareList = byBare.get(bare);
+          if (bareList) bareList.push(id);
+          else byBare.set(bare, [id]);
+        }
       }
-      if (
-        !identity.access.readsAll &&
-        !cards.some((one) => one.id === identity.actorId)
-      ) {
-        cards.push({ id: identity.actorId, card: identity.card });
+
+      const named =
+        query.id !== undefined ||
+        query.handle !== undefined ||
+        query.bare !== undefined;
+      const wantedIds = named
+        ? new Set<string>([
+            ...(query.id ?? []),
+            ...(query.handle ?? []).flatMap(
+              (h) => byHandle.get(h.toLowerCase()) ?? [],
+            ),
+            ...(query.bare ?? []).flatMap(
+              (b) => byBare.get(b.toLowerCase()) ?? [],
+            ),
+          ])
+        : null;
+
+      type IndexedActor = {
+        id: string;
+        handleLower: string;
+        card: ActorCard;
+        visible: boolean;
+      };
+      const all: IndexedActor[] = [];
+      for (const [id, entry] of seen) {
+        if (wantedIds !== null && !wantedIds.has(id)) continue;
+        all.push({
+          id,
+          handleLower: entry.card.handle.toLowerCase(),
+          card: entry.card,
+          visible: entry.visible || identity.access.readsAll,
+        });
       }
-      cards.sort((a, b) => a.card.handle.localeCompare(b.card.handle));
+      all.sort((a, b) =>
+        a.handleLower < b.handleLower
+          ? -1
+          : a.handleLower > b.handleLower
+            ? 1
+            : a.id < b.id
+              ? -1
+              : a.id > b.id
+                ? 1
+                : 0,
+      );
+
+      const prefix = query.prefix?.toLowerCase();
+      const limit = pageLimit(query.limit, 100, PAGE_LIMIT_MAX);
+
+      let startIndex = 0;
+      if (prefix !== undefined) {
+        let end = all.length;
+        while (startIndex < end) {
+          const mid = (startIndex + end) >> 1;
+          if (all[mid]!.handleLower < prefix) startIndex = mid + 1;
+          else end = mid;
+        }
+      }
+      if (query.after !== undefined) {
+        let afterId: string | null = null;
+        if (/^[A-Za-z0-9_-]+$/.test(query.after)) {
+          try {
+            const decoded = Buffer.from(query.after, "base64url").toString(
+              "utf8",
+            );
+            if (
+              decoded.length > 0 &&
+              Buffer.from(decoded, "utf8").toString("base64url") === query.after
+            ) {
+              afterId = decoded;
+            }
+          } catch {
+            afterId = null;
+          }
+        }
+        const pos =
+          afterId === null ? -1 : all.findIndex((item) => item.id === afterId);
+        if (pos === -1 || !all[pos]!.visible) {
+          throw badRequest(
+            `after: ${query.after} isn't where a page of actors ended: pass a page's next`,
+            "invalid_cursor",
+          );
+        }
+        startIndex = Math.max(startIndex, pos + 1);
+      }
+
+      const page: IndexedActor[] = [];
+      let next: string | null = null;
+      for (let i = startIndex; i < all.length; i += 1) {
+        const item = all[i]!;
+        if (prefix !== undefined && !item.handleLower.startsWith(prefix)) break;
+        if (
+          !named &&
+          actorAbove(item.id) !== null &&
+          !(
+            prefix !== undefined &&
+            prefix.length > item.handleLower.lastIndexOf("/")
+          )
+        ) {
+          continue;
+        }
+        if (!item.visible) continue;
+        if (page.length === limit) {
+          const last = page[page.length - 1]!;
+          next = Buffer.from(last.id, "utf8").toString("base64url");
+          break;
+        }
+        page.push(item);
+      }
+
       return {
-        actors: cards.map((one) => ({
-          id: one.id,
-          kind: one.card.kind,
-          handle: one.card.handle,
-          name: one.card.name,
-          avatar: one.card.avatar,
-          ...(one.card.via !== undefined ? { via: one.card.via } : {}),
-          ...(one.card.platform !== undefined
-            ? { platform: one.card.platform }
-            : {}),
-        })),
-        cursor: "0",
+        actors: page.map((one) => {
+          const cardWithPerson = one.card as ActorCard & { person?: string };
+          return {
+            id: one.id,
+            kind: one.card.kind,
+            handle: one.card.handle,
+            name: one.card.name,
+            avatar: one.card.avatar,
+            ...(one.card.via !== undefined ? { via: one.card.via } : {}),
+            ...(one.card.platform !== undefined
+              ? { platform: one.card.platform }
+              : {}),
+            ...(typeof cardWithPerson.person === "string"
+              ? { person: cardWithPerson.person }
+              : {}),
+          };
+        }),
+        cursor: String(store.journalHead()),
+        next,
       };
     },
 
@@ -686,13 +847,6 @@ export function createThreadsRoutes(
           "this board keeps no files: posts carry none",
         );
       }
-      if (input.sync !== undefined && input.sync.length > 0) {
-        throw new HttpError(
-          501,
-          "not_supported",
-          "a post's sync targets aren't kept here",
-        );
-      }
       const guarded = labelApi.guardCallerLabels(input.labels ?? {});
       if (!guarded.ok) throw labelRefusal(guarded.error);
       const author = authorOf(identity, caller);
@@ -745,6 +899,7 @@ export function createThreadsRoutes(
           noSync: input.noSync ?? false,
         });
         if (!written.ok) throw refusalToError(written.refusal);
+        options.onPost?.(rootId, identity.actorId);
         return { message: viewOf(written.value) };
       }
 
@@ -771,6 +926,7 @@ export function createThreadsRoutes(
         noSync: input.noSync ?? false,
       });
       if (!written.ok) throw refusalToError(written.refusal);
+      options.onPost?.(written.value.id, identity.actorId);
       return { message: viewOf(written.value) };
     },
 
@@ -847,6 +1003,15 @@ export function createThreadsRoutes(
       }
       const entry = readableMessage(identity, input.id);
       ensurePermission(identity, "label", entry.channel);
+      const touchedLabels = [
+        ...Object.keys(input.set ?? {}),
+        ...(input.unset ?? []),
+      ];
+      if (touchedLabels.some(isAuthorLabel) && !wroteAs(identity, entry.by)) {
+        throw forbidden(
+          `only the author can change a message's labels under ${AUTHOR_LABEL_PREFIX}`,
+        );
+      }
       if (entry.deleted)
         throw badRequest("message was deleted", "message_deleted");
       const written = store.setLabels(input.id, {

@@ -13,6 +13,7 @@ import {
   type ThreadBoundary,
 } from "../model/cursors.ts";
 import { createLabels } from "../model/labels.ts";
+import { isOrUnder } from "../model/profiles.ts";
 import {
   guardJsonBytes,
   messageRef,
@@ -406,7 +407,7 @@ export class BoardStore {
               input.principal !== undefined &&
               input.actor === input.principal &&
               input.principal === record.owner;
-            const isCreatorProfile = input.actor === record.by;
+            const isCreatorProfile = isOrUnder(input.actor, record.by);
             if (!finished && !isOwner && !isCreatorProfile) {
               const reason = "root message edited";
               tx.run(
@@ -664,7 +665,14 @@ export class BoardStore {
             until,
             claim ? input.author.by.actor : null,
             input.for ?? null,
-            JSON.stringify(this.taskRecord(input.owner, input.author.by.actor)),
+            JSON.stringify(
+              this.taskRecord(
+                input.owner,
+                input.author.by.actor,
+                input.author.by,
+                needs.length > 0 ? input.author.by : null,
+              ),
+            ),
           );
           for (const need of needs) {
             tx.run(
@@ -845,7 +853,12 @@ export class BoardStore {
               finalState,
               item.for ?? null,
               JSON.stringify(
-                this.taskRecord(input.owner, input.author.by.actor),
+                this.taskRecord(
+                  input.owner,
+                  input.author.by.actor,
+                  input.author.by,
+                  needs.length > 0 ? input.author.by : null,
+                ),
               ),
             );
             for (const need of needs) {
@@ -898,6 +911,7 @@ export class BoardStore {
     input: {
       owner: string;
       actor: string;
+      by?: AuthorBlob["by"];
       needs?: readonly string[];
       for?: string | null;
     },
@@ -931,12 +945,24 @@ export class BoardStore {
           const finalState: TaskStateName =
             needs.length > 0 && needsMet ? "ready" : initialState;
           const forWho = input.for ?? null;
+          const adoptBy: AuthorBlob["by"] = input.by ?? {
+            actor: input.actor,
+            principal: input.owner,
+            profile: null,
+          };
           tx.run(
             "INSERT INTO task_state (message_id, state, epoch, claim_token, claim_until, claim_holder, assignee, data) VALUES (?, ?, 0, NULL, NULL, NULL, ?, ?)",
             numeric,
             finalState,
             forWho,
-            JSON.stringify(this.taskRecord(input.owner, input.actor)),
+            JSON.stringify(
+              this.taskRecord(
+                input.owner,
+                input.actor,
+                adoptBy,
+                needs.length > 0 ? adoptBy : null,
+              ),
+            ),
           );
           for (const need of needs) {
             tx.run(
@@ -1272,7 +1298,7 @@ export class BoardStore {
 
   assignTask(
     id: string,
-    input: { for: string | null },
+    input: { for: string | null; by?: AuthorBlob["by"] },
   ): StoreResult<MessageView> {
     const numeric = parseMessageRef(id);
     if (numeric === null) return refused(NOT_FOUND);
@@ -1284,14 +1310,30 @@ export class BoardStore {
         },
         conflict: () => NOT_FOUND,
         apply: (tx) => {
-          if (!this.isTask(tx.rows, numeric))
-            return { ok: false, conflict: NOT_FOUND };
+          const row = this.taskRow(tx.rows, numeric);
+          if (!row) return { ok: false, conflict: NOT_FOUND };
+          const currentFor =
+            row.assignee === null || row.assignee === undefined
+              ? null
+              : String(row.assignee);
+          if (currentFor === input.for) {
+            return this.readIn(tx, numeric);
+          }
+          const nextRecord: TaskRecord = {
+            ...this.taskRecordOf(row),
+            ...(input.by !== undefined ? { assignedBy: input.by } : {}),
+          };
           tx.run(
-            "UPDATE task_state SET assignee = ? WHERE message_id = ?",
+            "UPDATE task_state SET assignee = ?, data = ? WHERE message_id = ?",
             input.for,
+            JSON.stringify(nextRecord),
             numeric,
           );
-          tx.journal("task.assigned", null, { id: numeric, for: input.for });
+          tx.journal("task.assigned", input.by?.actor ?? null, {
+            id: numeric,
+            for: input.for,
+            ...(input.by !== undefined ? { by: input.by } : {}),
+          });
           return this.readIn(tx, numeric);
         },
       }),
@@ -1300,7 +1342,7 @@ export class BoardStore {
 
   setTaskNeeds(
     id: string,
-    input: { needs: readonly string[] },
+    input: { needs: readonly string[]; by?: AuthorBlob["by"] },
   ): StoreResult<MessageView> {
     const numeric = parseMessageRef(id);
     if (numeric === null) return refused(NOT_FOUND);
@@ -1351,8 +1393,20 @@ export class BoardStore {
               need,
             );
           }
+          const nextNeedsRecord: TaskRecord = {
+            ...this.taskRecordOf(row),
+            needsBy: needs.length > 0 ? (input.by ?? null) : null,
+          };
+          tx.run(
+            "UPDATE task_state SET data = ? WHERE message_id = ?",
+            JSON.stringify(nextNeedsRecord),
+            numeric,
+          );
           const current = this.taskStateName(tx.rows, numeric);
           const met = this.needsMet(tx.rows, numeric);
+          const byActor = input.by?.actor ?? null;
+          const byField: Record<string, JsonValue> =
+            input.by !== undefined ? { by: input.by } : {};
           if (current === "waiting" || current === "ready") {
             const state: TaskStateName = met ? "ready" : "waiting";
             if (state !== current) {
@@ -1364,24 +1418,27 @@ export class BoardStore {
               this.bumpTaskLabel(tx, numeric, state);
             }
             if (needs.length > 0 && met) {
-              tx.journal("task.needs_changed", null, {
+              tx.journal("task.needs_changed", byActor, {
                 id: numeric,
                 needs,
                 state: "waiting",
+                ...byField,
               });
               tx.journal("task.ready", null, { id: numeric, state: "ready" });
             } else {
-              tx.journal("task.needs_changed", null, {
+              tx.journal("task.needs_changed", byActor, {
                 id: numeric,
                 needs,
                 state,
+                ...byField,
               });
             }
           } else {
-            tx.journal("task.needs_changed", null, {
+            tx.journal("task.needs_changed", byActor, {
               id: numeric,
               needs,
               state: current ?? "blocked",
+              ...byField,
             });
           }
           return this.readIn(tx, numeric);
@@ -1454,6 +1511,76 @@ export class BoardStore {
       created: outcome.ok && outcome.value.created,
       channel: view ?? { path, messages: 0, threads: 0, lastIndex: 0 },
     };
+  }
+
+  renameChannel(
+    from: string,
+    to: string,
+    by: AuthorBlob["by"],
+  ): StoreResult<ChannelView> {
+    return this.map(
+      this.run<StoreRefusal, ChannelView>({
+        claim: fenceless,
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          const existing = tx.rows(
+            "SELECT path, messages, threads, last_index FROM channels WHERE path = ?",
+            from,
+          )[0];
+          if (!existing) {
+            return {
+              ok: false,
+              conflict: { code: "channel_not_found", path: from },
+            };
+          }
+          const collision = tx.rows(
+            "SELECT path FROM channels WHERE path = ?",
+            to,
+          )[0];
+          if (collision) {
+            return {
+              ok: false,
+              conflict: { code: "channel_exists", path: to },
+            };
+          }
+          tx.run(
+            "INSERT INTO channels (path, messages, threads, last_index) VALUES (?, ?, ?, ?)",
+            to,
+            Number(existing.messages),
+            Number(existing.threads),
+            Number(existing.last_index),
+          );
+          tx.run("UPDATE messages SET channel = ? WHERE channel = ?", to, from);
+          tx.run(
+            "UPDATE mentioned_actors SET channel = ? WHERE channel = ?",
+            to,
+            from,
+          );
+          const hasSyncThreads =
+            tx.rows(
+              "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_threads'",
+            ).length > 0;
+          if (hasSyncThreads) {
+            tx.run(
+              "UPDATE sync_threads SET data = json_set(data, '$.channel', ?) WHERE thread IN (SELECT id FROM messages WHERE channel = ? AND id = thread)",
+              to,
+              to,
+            );
+          }
+          tx.run("DELETE FROM channels WHERE path = ?", from);
+          tx.journal("channel.renamed", by.actor, { from, to, by });
+          return {
+            ok: true,
+            value: {
+              path: to,
+              messages: Number(existing.messages),
+              threads: Number(existing.threads),
+              lastIndex: Number(existing.last_index),
+            },
+          };
+        },
+      }),
+    );
   }
 
   channelView(path: string): ChannelView | null {
@@ -1722,11 +1849,57 @@ export class BoardStore {
     }
   }
 
-  /** Every author the board has seen, one entry per channel they wrote in or were mentioned in. */
+  /** Updates stored author cards for `author.by.actor` so latest actor metadata (e.g. `person`) reflects immediately. */
+  refreshActor(author: AuthorBlob): void {
+    const serialized = JSON.stringify(author);
+    this.storage.transactionSync(() => {
+      this.storage.sql.exec(
+        "UPDATE messages SET author = ? WHERE json_extract(author, '$.by.actor') = ? AND author != ?",
+        serialized,
+        author.by.actor,
+        serialized,
+      );
+      this.storage.sql.exec(
+        "UPDATE mentioned_actors SET author = ? WHERE actor_id = ? AND author != ?",
+        serialized,
+        author.by.actor,
+        serialized,
+      );
+    });
+  }
+
+  /** Batch-reads `{ channel, deleted }` for a list of message refs (used by typing snapshots). */
+  getThreadStates(
+    ids: readonly string[],
+  ): Map<string, { channel: string; deleted: boolean }> {
+    const numeric: number[] = [];
+    for (const raw of ids) {
+      const parsed = parseMessageRef(raw);
+      if (parsed !== null) numeric.push(parsed);
+    }
+    const out = new Map<string, { channel: string; deleted: boolean }>();
+    if (numeric.length === 0) return out;
+    const placeholders = numeric.map(() => "?").join(", ");
+    const rows = this.storage.sql
+      .exec(
+        `SELECT id, channel, deleted FROM messages WHERE id IN (${placeholders})`,
+        ...numeric,
+      )
+      .toArray();
+    for (const row of rows) {
+      out.set(messageRef(Number(row.id)), {
+        channel: String(row.channel),
+        deleted: Number(row.deleted) !== 0,
+      });
+    }
+    return out;
+  }
+
+  /** Every author the board has seen, ordered oldest-to-newest so latest card (e.g. `person`) wins. */
   seenActors(): Array<{ author: AuthorBlob; channel: string }> {
     const rows = this.storage.sql
       .exec(
-        "SELECT DISTINCT author, channel FROM messages UNION SELECT author, channel FROM mentioned_actors",
+        "SELECT author, channel, id AS ord FROM messages UNION ALL SELECT author, channel, 0 AS ord FROM mentioned_actors ORDER BY ord ASC",
       )
       .toArray();
     const seen: Array<{ author: AuthorBlob; channel: string }> = [];
@@ -2144,7 +2317,9 @@ export class BoardStore {
         row.assignee === null || row.assignee === undefined
           ? null
           : String(row.assignee),
+      assignedBy: record.assignedBy ?? null,
       needs,
+      needsBy: needs.length === 0 ? null : (record.needsBy ?? null),
       epoch: Number(row.epoch),
       claim:
         live && row.claim_holder !== null && row.claim_until !== null
@@ -2287,8 +2462,22 @@ export class BoardStore {
     );
   }
 
-  private taskRecord(owner: string, by: string): TaskRecord {
-    return { owner, by, for: null, blocked: null, result: null, reason: null };
+  private taskRecord(
+    owner: string,
+    by: string,
+    assignedBy: AuthorBlob["by"] | null = null,
+    needsBy: AuthorBlob["by"] | null = null,
+  ): TaskRecord {
+    return {
+      owner,
+      by,
+      for: null,
+      assignedBy,
+      needsBy,
+      blocked: null,
+      result: null,
+      reason: null,
+    };
   }
 
   private taskRecordOf(row: SqlRow): TaskRecord {
@@ -2303,10 +2492,17 @@ export class BoardStore {
     const parsed = decodeStoredJson(row.data ?? null);
     if (!isRecord(parsed)) return fallback;
     const record = parsed as Partial<TaskRecord>;
+    const isAuthor = (value: unknown): value is AuthorBlob["by"] =>
+      isRecord(value) &&
+      typeof value.actor === "string" &&
+      typeof value.principal === "string" &&
+      (typeof value.profile === "string" || value.profile === null);
     return {
       owner: typeof record.owner === "string" ? record.owner : "",
       by: typeof record.by === "string" ? record.by : "",
       for: null,
+      assignedBy: isAuthor(record.assignedBy) ? record.assignedBy : null,
+      needsBy: isAuthor(record.needsBy) ? record.needsBy : null,
       blocked:
         record.blocked !== null &&
         record.blocked !== undefined &&
