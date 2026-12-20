@@ -1675,6 +1675,11 @@ export class BoardStore {
             to,
             from,
           );
+          tx.run(
+            "UPDATE managed_syncs SET channel = ? WHERE channel = ?",
+            to,
+            from,
+          );
           const hasSyncThreads =
             tx.rows(
               "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_threads'",
