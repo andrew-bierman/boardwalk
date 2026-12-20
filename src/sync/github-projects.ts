@@ -5,12 +5,32 @@
  * for inbound `projects_v2_item` webhooks — zero Node-only dependencies.
  */
 
-import type { Board, MessageView, TaskView } from "@vercel/board";
-import { verifyGitHubSignature } from "./crypto.ts";
+import {
+  BoardError,
+  HttpError,
+  type Board,
+  type MessageView,
+  type TaskView,
+} from "@vercel/board";
+import {
+  hasValidGitHubSignatureFormat,
+  sha256Hex,
+  verifyGitHubSignature,
+} from "./crypto.ts";
+import {
+  DEFAULT_WEBHOOK_BODY_MAX_BYTES,
+  decodeUtf8JsonObject,
+  isRecord,
+  jsonResponse,
+  readBoundedBody,
+} from "./http.ts";
 
 const DEFAULT_GITHUB_GRAPHQL_ENDPOINT = "https://api.github.com/graphql";
 const DEFAULT_STATUS_FIELD_NAME = "Status";
 const DEFAULT_USER_AGENT = "boardwalk-cf";
+const DEFAULT_TIMEOUT_MS = 10_000;
+const TASK_WORD_MAX = 1_000;
+const HEADER_CONTROL_CHARS = /[\r\n]/;
 
 export const DEFAULT_OUTBOUND_ITEM_ID_LABEL = "github.project_item_id";
 export const DEFAULT_INBOUND_ITEM_ID_LABEL = "gh_project_item";
@@ -46,14 +66,28 @@ const MAPPED_STATES: readonly BoardwalkTaskState[] = [
   "canceled",
 ];
 
-/** Merges caller overrides onto `DEFAULT_PROJECT_STATUS_MAPPING`. */
+/**
+ * Merges defined caller overrides onto `DEFAULT_PROJECT_STATUS_MAPPING`.
+ * Explicit `undefined` values in `overrides` are ignored so defaults stay intact.
+ */
 export function resolveProjectStatusMapping(
   overrides?: Partial<ProjectStatusMapping>,
 ): ProjectStatusMapping {
-  return {
+  const merged: ProjectStatusMapping = {
     ...DEFAULT_PROJECT_STATUS_MAPPING,
-    ...overrides,
   };
+  if (!overrides) return merged;
+
+  for (const state of MAPPED_STATES) {
+    const value = overrides[state];
+    if (value !== undefined) {
+      merged[state] = value;
+    }
+  }
+  if (overrides.failed !== undefined) {
+    merged.failed = overrides.failed;
+  }
+  return merged;
 }
 
 /** Maps a Boardwalk `TaskView["state"]` to its GitHub Projects v2 Status option name. */
@@ -101,7 +135,7 @@ export interface GitHubGraphQLErrorEntry {
 
 /**
  * Typed error raised when GitHub's GraphQL API returns a non-2xx HTTP response
- * or a `errors` payload. Auth tokens are redacted defensively from messages.
+ * or an `errors` payload. Auth tokens are redacted defensively from messages.
  */
 export class GitHubGraphQLError extends Error {
   readonly status: number;
@@ -139,12 +173,14 @@ export type FetchLike = (
 export interface GitHubProjectsClientOptions {
   /** GitHub token (PAT or GitHub App installation token with `project` scope). */
   token: string;
-  /** Override GraphQL endpoint (default `https://api.github.com/graphql`). */
+  /** Override GraphQL HTTPS endpoint (default `https://api.github.com/graphql`). */
   endpoint?: string;
   /** Override Web `fetch` implementation (useful for tests or custom proxies). */
   fetch?: FetchLike;
   /** Custom `User-Agent` header (default `"boardwalk-cf"`). */
   userAgent?: string;
+  /** Request timeout in milliseconds (default `10_000`). */
+  timeoutMs?: number;
 }
 
 interface RawGraphQLError {
@@ -219,6 +255,24 @@ function redactSecret(text: string, secret: string): string {
   return text.split(secret).join("[REDACTED]");
 }
 
+function validateEndpoint(endpoint: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    throw new Error("GitHubProjectsClient endpoint must be a valid HTTPS URL");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error("GitHubProjectsClient endpoint must use https:");
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error(
+      "GitHubProjectsClient endpoint must not contain embedded credentials",
+    );
+  }
+  return parsed.toString();
+}
+
 function normalizeGraphQLErrors(
   raw: readonly RawGraphQLError[] | undefined,
   token: string,
@@ -256,16 +310,40 @@ export class GitHubProjectsClient {
   readonly #endpoint: string;
   readonly #fetch: FetchLike;
   readonly #userAgent: string;
+  readonly #timeoutMs: number;
 
   constructor(options: GitHubProjectsClientOptions) {
+    if (HEADER_CONTROL_CHARS.test(options.token)) {
+      throw new Error(
+        "GitHubProjectsClient token must not contain CR or LF characters",
+      );
+    }
     const token = options.token.trim();
     if (token.length === 0) {
       throw new Error("GitHubProjectsClient requires a non-empty token");
     }
+
+    const userAgent = options.userAgent ?? DEFAULT_USER_AGENT;
+    if (HEADER_CONTROL_CHARS.test(userAgent)) {
+      throw new Error(
+        "GitHubProjectsClient userAgent must not contain CR or LF characters",
+      );
+    }
+
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new Error(
+        "GitHubProjectsClient timeoutMs must be a positive finite number",
+      );
+    }
+
     this.#token = token;
-    this.#endpoint = options.endpoint ?? DEFAULT_GITHUB_GRAPHQL_ENDPOINT;
+    this.#endpoint = validateEndpoint(
+      options.endpoint ?? DEFAULT_GITHUB_GRAPHQL_ENDPOINT,
+    );
     this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
-    this.#userAgent = options.userAgent ?? DEFAULT_USER_AGENT;
+    this.#userAgent = userAgent;
+    this.#timeoutMs = timeoutMs;
   }
 
   async #execute<T>(
@@ -274,6 +352,8 @@ export class GitHubProjectsClient {
   ): Promise<T> {
     const response = await this.#fetch(this.#endpoint, {
       method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(this.#timeoutMs),
       headers: {
         authorization: `Bearer ${this.#token}`,
         "content-type": "application/json",
@@ -658,6 +738,8 @@ export interface GitHubProjectsWebhookOptions {
   projectId?: string;
   /** Status field name to watch on `edited` events (default `"Status"`, case-insensitive). */
   statusFieldName?: string;
+  /** Optional GitHub ProjectV2SingleSelectField `node_id` matching `changes.field_value.field_node_id`. */
+  statusFieldId?: string;
   /** Custom Boardwalk task state <-> GitHub Status option mapping. */
   statusMapping?: Partial<ProjectStatusMapping>;
   /**
@@ -681,24 +763,28 @@ export interface GitHubProjectsWebhookOptions {
   statusLabel?: string | null;
   /** Whether to post a thread reply comment on status transitions (default `true`). */
   postTransitionComment?: boolean;
+  /** Optional GitHub login (e.g. automation bot) whose webhook events are ignored to prevent sync echo loops. */
+  botLogin?: string;
+  /** Additional GitHub sender logins ignored to prevent sync echo loops. */
+  ignoreSenders?: readonly string[];
+  /** Maximum accepted webhook body size in bytes (default `1_048_576` = 1 MiB). */
+  maxBodyBytes?: number;
 }
 
-function jsonResponse(
-  body: Record<string, unknown>,
-  status = 200,
-  headers?: Record<string, string>,
-): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      ...headers,
-    },
-  });
+function truncateTaskWord(text: string): string {
+  return text.length <= TASK_WORD_MAX ? text : text.slice(0, TASK_WORD_MAX);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function isConflictError(error: unknown): boolean {
+  if (error instanceof HttpError || error instanceof BoardError) {
+    return error.status === 409;
+  }
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "status" in error &&
+    (error as { status?: unknown }).status === 409
+  );
 }
 
 function extractFieldOptionName(
@@ -817,6 +903,19 @@ async function lookupBoardwalkTask(
   return null;
 }
 
+async function hasIncompleteNeeds(
+  board: Board,
+  needs: readonly string[],
+): Promise<boolean> {
+  for (const needId of needs) {
+    const dep = await board.thread(needId);
+    if (dep.message.task?.state !== "completed") {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function applyTaskStateTransition(
   board: Board,
   taskRoot: MessageView,
@@ -824,13 +923,16 @@ async function applyTaskStateTransition(
   toStatusName: string,
   senderLogin: string | undefined,
 ): Promise<{ transition: BoardwalkTaskTransition; note?: string }> {
-  const currentState = taskRoot.task?.state;
-  if (!currentState) {
+  const task = taskRoot.task;
+  const currentState = task?.state;
+  if (!task || !currentState) {
     return { transition: "labelOnly" };
   }
 
   const actorSuffix = senderLogin ? ` by @${senderLogin}` : "";
-  const reason = `GitHub Project status changed to "${toStatusName}"${actorSuffix}`;
+  const reason = truncateTaskWord(
+    `GitHub Project status changed to "${toStatusName}"${actorSuffix}`,
+  );
 
   switch (targetState) {
     case "blocked": {
@@ -866,6 +968,9 @@ async function applyTaskStateTransition(
         await board.tasks.reopen(taskRoot.id);
         return { transition: "reopenTask" };
       }
+      if (currentState === targetState) {
+        return { transition: "none" };
+      }
       return { transition: "labelOnly" };
     }
 
@@ -877,6 +982,9 @@ async function applyTaskStateTransition(
       if (currentState === "failed") {
         await board.tasks.reopen(taskRoot.id);
         return { transition: "reopenTask" };
+      }
+      if (currentState === "claimed") {
+        return { transition: "none" };
       }
       return { transition: "labelOnly" };
     }
@@ -890,6 +998,9 @@ async function applyTaskStateTransition(
           transition: "labelOnly",
           note: "Task is already completed; skipped cancellation.",
         };
+      }
+      if (currentState === "failed") {
+        await board.tasks.reopen(taskRoot.id);
       }
       await board.tasks.cancel(taskRoot.id, reason);
       return { transition: "cancelTask" };
@@ -905,27 +1016,72 @@ async function applyTaskStateTransition(
           note: "Task is already canceled; skipped completion.",
         };
       }
-      if (currentState === "blocked") {
-        await board.tasks.unblock(taskRoot.id);
-      } else if (currentState === "failed") {
-        await board.tasks.reopen(taskRoot.id);
-      }
       if (currentState === "claimed" || currentState === "waiting") {
         return {
           transition: "labelOnly",
           note: `Task is ${currentState}; updated status label without overriding claim/prerequisites.`,
         };
       }
+
+      // Verify claimability BEFORE mutating blocked/failed state so a non-claimable
+      // task is never silently unblocked or reopened.
+      if (
+        task.needs.length > 0 &&
+        (await hasIncompleteNeeds(board, task.needs))
+      ) {
+        return {
+          transition: "labelOnly",
+          note: "Task has incomplete prerequisites; updated status label without unblocking.",
+        };
+      }
+      if (task.for !== null) {
+        const me = await board.me();
+        if (task.for !== me.actor) {
+          return {
+            transition: "labelOnly",
+            note: `Task is assigned to ${task.for}; updated status label without overriding assignee.`,
+          };
+        }
+      }
+
+      const previousBlocked = task.blocked;
+      let mutatedFromBlocked = false;
+      if (currentState === "blocked") {
+        await board.tasks.unblock(taskRoot.id);
+        mutatedFromBlocked = true;
+      } else if (currentState === "failed") {
+        await board.tasks.reopen(taskRoot.id);
+      }
+
+      let held;
       try {
-        const held = await board.tasks.claim(taskRoot.id);
-        await held.complete(reason);
-        return { transition: "completeTask" };
-      } catch {
+        held = await board.tasks.claim(taskRoot.id);
+      } catch (error) {
+        if (!isConflictError(error)) {
+          throw error;
+        }
+        if (mutatedFromBlocked && previousBlocked) {
+          await board.tasks
+            .block(taskRoot.id, truncateTaskWord(previousBlocked.reason), {
+              ...(previousBlocked.kind && previousBlocked.kind !== "edited"
+                ? { kind: previousBlocked.kind }
+                : {}),
+            })
+            .catch(() => undefined);
+        }
         return {
           transition: "labelOnly",
           note: "Could not acquire claim to complete task; updated status label.",
         };
       }
+
+      try {
+        await held.complete(reason);
+      } catch (error) {
+        await held.release().catch(() => undefined);
+        throw error;
+      }
+      return { transition: "completeTask" };
     }
   }
 }
@@ -940,12 +1096,26 @@ export function createGitHubProjectsWebhookHandler(
   const statusFieldName = (options.statusFieldName ?? DEFAULT_STATUS_FIELD_NAME)
     .trim()
     .toLowerCase();
+  const statusFieldId = options.statusFieldId?.trim() || undefined;
   const statusLabel =
     options.statusLabel === undefined
       ? DEFAULT_PROJECT_STATUS_LABEL
       : options.statusLabel;
   const postTransitionComment = options.postTransitionComment ?? true;
   const itemIdLabel = options.itemIdLabel ?? DEFAULT_INBOUND_ITEM_ID_LABEL;
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_WEBHOOK_BODY_MAX_BYTES;
+
+  const ignoredSenderSet = new Set<string>();
+  if (options.botLogin) {
+    const normalized = options.botLogin.trim().toLowerCase();
+    if (normalized.length > 0) ignoredSenderSet.add(normalized);
+  }
+  if (options.ignoreSenders) {
+    for (const login of options.ignoreSenders) {
+      const normalized = login.trim().toLowerCase();
+      if (normalized.length > 0) ignoredSenderSet.add(normalized);
+    }
+  }
 
   return async (request: Request): Promise<Response> => {
     if (request.method !== "POST") {
@@ -954,26 +1124,31 @@ export function createGitHubProjectsWebhookHandler(
       });
     }
 
-    const rawBody = await request.text();
     const signature = request.headers.get("x-hub-signature-256");
+    if (!hasValidGitHubSignatureFormat(signature)) {
+      await request.body?.cancel().catch(() => undefined);
+      return jsonResponse({ ok: false, error: "invalid_signature" }, 401);
+    }
+
+    const bodyRead = await readBoundedBody(request, maxBodyBytes);
+    if (!bodyRead.ok) {
+      return bodyRead.response;
+    }
+
     const valid = await verifyGitHubSignature(
       options.secret,
-      rawBody,
+      bodyRead.bytes,
       signature,
     );
     if (!valid) {
       return jsonResponse({ ok: false, error: "invalid_signature" }, 401);
     }
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawBody);
-    } catch {
-      return jsonResponse({ ok: false, error: "invalid_json" }, 400);
+    const decoded = decodeUtf8JsonObject(bodyRead.bytes);
+    if (!decoded.ok) {
+      return decoded.response;
     }
-    if (!isRecord(parsed)) {
-      return jsonResponse({ ok: false, error: "invalid_json" }, 400);
-    }
+    const parsed = decoded.value;
 
     const eventName = request.headers.get("x-github-event")?.trim() ?? "";
     if (eventName === "ping") {
@@ -993,6 +1168,19 @@ export function createGitHubProjectsWebhookHandler(
       return jsonResponse({ ok: false, error: "invalid_payload" }, 400);
     }
 
+    const senderLogin = payload.sender?.login;
+    if (
+      senderLogin !== undefined &&
+      ignoredSenderSet.has(senderLogin.trim().toLowerCase())
+    ) {
+      return jsonResponse({
+        ok: true,
+        ignored: true,
+        reason: "ignored_sender",
+        sender: senderLogin,
+      });
+    }
+
     const item = payload.projects_v2_item;
     if (options.projectId && item.project_node_id !== options.projectId) {
       return jsonResponse({
@@ -1003,23 +1191,19 @@ export function createGitHubProjectsWebhookHandler(
       });
     }
 
-    const deliveryId = request.headers.get("x-github-delivery")?.trim() || null;
+    const bodyHash = (await sha256Hex(bodyRead.bytes)).slice(0, 32);
 
     if (payload.action !== "edited") {
       let loggedMessageId: string | null = null;
       if (options.logChannel) {
-        const actor = payload.sender?.login
-          ? ` by @${payload.sender.login}`
-          : "";
+        const actor = senderLogin ? ` by @${senderLogin}` : "";
         const contentPart = item.content_node_id
           ? ` (content: ${item.content_node_id}${item.content_type ? ` [${item.content_type}]` : ""})`
           : "";
         const text = `GitHub Project item \`${item.node_id}\` ${payload.action}${actor}${contentPart}`;
         const posted = await options.board.post(options.logChannel, {
           text,
-          ...(deliveryId
-            ? { id: `gh-proj:${deliveryId}:${payload.action}` }
-            : {}),
+          id: `gh-proj:${bodyHash}:${payload.action}`,
           labels: {
             "github.project_event": payload.action,
             "github.project_id": item.project_node_id,
@@ -1052,14 +1236,29 @@ export function createGitHubProjectsWebhookHandler(
     }
 
     if (
-      fieldValue.field_name !== undefined &&
-      fieldValue.field_name.trim().toLowerCase() !== statusFieldName
+      fieldValue.field_type !== undefined &&
+      fieldValue.field_type !== "single_select"
     ) {
       return jsonResponse({
         ok: true,
         ignored: true,
         reason: "different_field",
-        field: fieldValue.field_name,
+        field: fieldValue.field_name ?? fieldValue.field_type,
+      });
+    }
+
+    const fieldNameMatches =
+      fieldValue.field_name !== undefined &&
+      fieldValue.field_name.trim().toLowerCase() === statusFieldName;
+    const fieldIdMatches =
+      statusFieldId !== undefined && fieldValue.field_node_id === statusFieldId;
+
+    if (!fieldNameMatches && !fieldIdMatches) {
+      return jsonResponse({
+        ok: true,
+        ignored: true,
+        reason: "different_field",
+        field: fieldValue.field_name ?? fieldValue.field_node_id ?? null,
       });
     }
 
@@ -1101,23 +1300,29 @@ export function createGitHubProjectsWebhookHandler(
       taskRoot,
       targetState,
       toStatus,
-      payload.sender?.login,
+      senderLogin,
     );
 
-    if (statusLabel !== null) {
-      await options.board.label(taskRoot.id, {
-        set: { [statusLabel]: toStatus },
-      });
-    }
+    const statusAlreadySynced =
+      statusLabel === null || taskRoot.labels[statusLabel] === toStatus;
+    const isNoOpEcho = transition === "none" && statusAlreadySynced;
 
-    if (postTransitionComment) {
-      const actor = payload.sender?.login ? ` by @${payload.sender.login}` : "";
-      const fromPart = fromStatus ? `"${fromStatus}" -> ` : "";
-      const suffix = note ? ` (${note})` : "";
-      await options.board.reply(taskRoot.id, {
-        text: `GitHub Project status moved ${fromPart}"${toStatus}"${actor} -> Boardwalk \`${targetState}\` (${transition})${suffix}`,
-        ...(deliveryId ? { id: `gh-proj:${deliveryId}:edited` } : {}),
-      });
+    if (!isNoOpEcho) {
+      if (statusLabel !== null && taskRoot.labels[statusLabel] !== toStatus) {
+        await options.board.label(taskRoot.id, {
+          set: { [statusLabel]: toStatus },
+        });
+      }
+
+      if (postTransitionComment) {
+        const actor = senderLogin ? ` by @${senderLogin}` : "";
+        const fromPart = fromStatus ? `"${fromStatus}" -> ` : "";
+        const suffix = note ? ` (${note})` : "";
+        await options.board.reply(taskRoot.id, {
+          text: `GitHub Project status moved ${fromPart}"${toStatus}"${actor} -> Boardwalk \`${targetState}\` (${transition})${suffix}`,
+          id: `gh-proj:${bodyHash}:edited`,
+        });
+      }
     }
 
     return jsonResponse({
@@ -1130,6 +1335,7 @@ export function createGitHubProjectsWebhookHandler(
       toStatus,
       targetState,
       transition,
+      ...(isNoOpEcho ? { deduplicated: true } : {}),
     });
   };
 }
