@@ -634,8 +634,10 @@ export function createTasksRoutes(
         }
         if (query.label !== undefined) {
           const hit = query.label.every(([name, values]) => {
-            const carried = root.labels[name];
-            if (values === null) return carried === undefined;
+            const carried = Object.hasOwn(root.labels, name)
+              ? root.labels[name]
+              : undefined;
+            if (values === null) return carried !== undefined;
             return carried !== undefined && values.includes(carried);
           });
           if (!hit) continue;
