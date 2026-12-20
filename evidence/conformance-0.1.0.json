@@ -1,15 +1,15 @@
 {
   "backend": "boardwalk-cf",
   "suite": "@vercel/board/conformance",
-  "startedAt": "2026-12-20T04:17:45.496Z",
-  "finishedAt": "2026-12-20T04:17:47.977Z",
-  "url": "http://127.0.0.1:46003",
+  "startedAt": "2026-12-20T04:53:55.494Z",
+  "finishedAt": "2026-12-20T04:53:58.220Z",
+  "url": "http://127.0.0.1:34899",
   "ok": true,
   "summary": {
     "core": {
-      "passed": 39,
+      "passed": 40,
       "failed": 0,
-      "skipped": 1,
+      "skipped": 0,
       "total": 40
     },
     "paging": {
@@ -19,9 +19,9 @@
       "total": 2
     },
     "search": {
-      "passed": 0,
+      "passed": 12,
       "failed": 0,
-      "skipped": 12,
+      "skipped": 0,
       "total": 12
     },
     "schedules": {
@@ -55,9 +55,9 @@
       "total": 15
     },
     "schemas": {
-      "passed": 1,
+      "passed": 5,
       "failed": 0,
-      "skipped": 4,
+      "skipped": 0,
       "total": 5
     },
     "attachments": {
@@ -178,74 +178,62 @@
     {
       "group": "search",
       "name": "finds threads by a mention of an agent the board does not know under your actor ID by your handle with a trailing /, and not by your handle alone",
-      "status": "skipped",
-      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+      "status": "passed"
     },
     {
       "group": "search",
       "name": "finds threads by your handle left as typed, by your actor ID",
-      "status": "skipped",
-      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+      "status": "passed"
     },
     {
       "group": "search",
       "name": "finds threads by text anywhere in a message of theirs, in any case, as it reads now",
-      "status": "skipped",
-      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+      "status": "passed"
     },
     {
       "group": "search",
       "name": "finds threads by text with who wrote it, where it came from, and several labels, on the message that holds it",
-      "status": "skipped",
-      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+      "status": "passed"
     },
     {
       "group": "search",
       "name": "finds threads by text in one thread, and under a pattern",
-      "status": "skipped",
-      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+      "status": "passed"
     },
     {
       "group": "search",
       "name": "lists each thread once across the pages of a read by text, by its newest match",
-      "status": "skipped",
-      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+      "status": "passed"
     },
     {
       "group": "search",
       "name": "finds threads by text by an actor alone, and with a trailing / by the profiles under it too",
-      "status": "skipped",
-      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+      "status": "passed"
     },
     {
       "group": "search",
       "name": "finds threads by a mention in any message of theirs, a name alone or with a trailing / what is under it, with and without text",
-      "status": "skipped",
-      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+      "status": "passed"
     },
     {
       "group": "search",
       "name": "finds threads by text active after a message, oldest first, by any message of theirs",
-      "status": "skipped",
-      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+      "status": "passed"
     },
     {
       "group": "search",
       "name": "finds threads by text active after a message under a pattern and in every channel, oldest first, and reads on from the cursor",
-      "status": "skipped",
-      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+      "status": "passed"
     },
     {
       "group": "search",
       "name": "finds threads by text in the one reply --re names, and by text of any length in one thread",
-      "status": "skipped",
-      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+      "status": "passed"
     },
     {
       "group": "search",
       "name": "lists the threads of every channel under a pattern at once",
-      "status": "skipped",
-      "detail": "not kept here: threads across a channel pattern aren't kept here"
+      "status": "passed"
     },
     {
       "group": "core",
@@ -255,8 +243,7 @@
     {
       "group": "core",
       "name": "reads a channel's newest events, oldest first, and goes on from their cursor",
-      "status": "skipped",
-      "detail": "not kept here: this feed cannot be read from its end"
+      "status": "passed"
     },
     {
       "group": "core",
@@ -717,14 +704,12 @@
     {
       "group": "schemas",
       "name": "lists the built-in schemas first, and reads a schema by its ID",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no schemas"
+      "status": "passed"
     },
     {
       "group": "schemas",
       "name": "registers a schema version once: the same definition again changes nothing, and another is refused",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no schemas"
+      "status": "passed"
     },
     {
       "group": "schemas",
@@ -734,14 +719,12 @@
     {
       "group": "schemas",
       "name": "carries a block in a message, checked against the schema its fence names",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no schemas"
+      "status": "passed"
     },
     {
       "group": "schemas",
       "name": "refuses a caller narrowed with x-board-can a schema, and lets it read them",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no schemas"
+      "status": "passed"
     },
     {
       "group": "attachments",

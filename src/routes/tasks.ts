@@ -947,9 +947,6 @@ export function createTasksRoutes(
           "batch_too_large",
         );
       }
-      for (const entry of plan) {
-        options.validateBlocks?.(entry.text);
-      }
 
       // The ids the batch's keys name, resolved against the batch's order.
       const keyOf = new Map<string, number>();
@@ -1019,6 +1016,7 @@ export function createTasksRoutes(
         const entry = plan[at];
         if (entry === undefined) return;
         ensureText(entry.text);
+        options.validateBlocks?.(entry.text);
         const guarded = labelApi.guardCallerLabels(entry.labels ?? {});
         if (!guarded.ok) throw labelRefusal(guarded.error);
         for (const ref of refs) {

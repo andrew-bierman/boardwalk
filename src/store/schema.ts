@@ -7,7 +7,7 @@ import { meta } from "./drizzle-schema.ts";
  * The schema version this build reads and writes. A database stamped with a
  * higher version was made by a newer build: refuse it rather than misread it.
  */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const TABLES: readonly string[] = [
   // Board-level metadata: the schema version lives here.
@@ -206,6 +206,16 @@ const MIGRATIONS: readonly SchemaMigration[] = [
       }
     },
   },
+  {
+    from: 2,
+    to: 3,
+    apply: (storage) => {
+      storage.sql.exec(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, tokenize='trigram')",
+      );
+      backfillMessagesFts(storage);
+    },
+  },
 ];
 
 function parseSchemaVersion(raw: unknown): number {
@@ -243,7 +253,6 @@ export function initSchema(storage: Storage): void {
       tx.insert(meta)
         .values({ key: "schema_version", value: String(SCHEMA_VERSION) })
         .run();
-      backfillMessagesFts(storage);
       return;
     }
     let version = parseSchemaVersion(stamped.value);
@@ -267,7 +276,6 @@ export function initSchema(storage: Storage): void {
         .run();
     }
     for (const ddl of TABLES.slice(1)) tx.run(sql.raw(ddl));
-    backfillMessagesFts(storage);
   });
 }
 
@@ -277,6 +285,13 @@ export function initSchema(storage: Storage): void {
  * Lowercasing happens in JavaScript so non-ASCII Unicode folding matches search.
  */
 function backfillMessagesFts(storage: Storage): void {
+  const hasMessages =
+    storage.sql
+      .exec(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
+      )
+      .toArray().length > 0;
+  if (!hasMessages) return;
   storage.sql.exec(
     "DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE deleted = 1)",
   );

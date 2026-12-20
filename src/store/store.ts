@@ -2088,7 +2088,11 @@ export class BoardStore {
       options.text !== undefined && options.text.length > 0
         ? options.text.toLowerCase()
         : null;
-    if (needle !== null && hasMinTrigramLength(needle)) {
+    if (
+      needle !== null &&
+      hasMinTrigramLength(needle) &&
+      !needle.includes("\0")
+    ) {
       where.push(
         "m.id IN (SELECT msg.thread FROM messages_fts f JOIN messages msg ON msg.id = f.rowid WHERE messages_fts MATCH ? AND msg.deleted = 0)",
       );
@@ -2129,36 +2133,57 @@ export class BoardStore {
         )
         .toArray();
     } else {
-      const candidates = this.storage.sql
-        .exec(
-          `SELECT m.id, m.channel, a.activity, a.last_id FROM messages m
-           JOIN (SELECT thread, MAX(COALESCE(edited_at, created_at)) AS activity, MAX(id) AS last_id FROM messages GROUP BY thread) a
-             ON a.thread = m.thread
-           WHERE ${where.join(" AND ")}
-           ORDER BY a.activity ${dir}, a.last_id ${dir}`,
-          ...args,
-        )
-        .toArray();
+      const batchSize = Math.max(limit * 4, 200);
       selected = [];
-      for (const row of candidates) {
-        if (options.readable !== undefined) {
-          if (!options.readable(String(row.channel))) continue;
+      let cursorActivity: string | null = null;
+      let cursorLastId: number | null = null;
+      for (;;) {
+        const batchWhere = [...where];
+        const batchArgs: SqlValue[] = [...args];
+        if (cursorActivity !== null && cursorLastId !== null) {
+          const cmp = ascending ? ">" : "<";
+          batchWhere.push(
+            `(a.activity ${cmp} ? OR (a.activity = ? AND a.last_id ${cmp} ?))`,
+          );
+          batchArgs.push(cursorActivity, cursorActivity, cursorLastId);
         }
-        if (
-          hasMessageFilters &&
-          !this.threadMatches(read, Number(row.id), {
-            reId,
-            needle,
-            by: options.by,
-            mentions: options.mentions,
-            from: options.from,
-            labels: wantedLabels,
-          })
-        ) {
-          continue;
+        const candidates = this.storage.sql
+          .exec(
+            `SELECT m.id, m.channel, a.activity, a.last_id FROM messages m
+             JOIN (SELECT thread, MAX(COALESCE(edited_at, created_at)) AS activity, MAX(id) AS last_id FROM messages GROUP BY thread) a
+               ON a.thread = m.thread
+             WHERE ${batchWhere.join(" AND ")}
+             ORDER BY a.activity ${dir}, a.last_id ${dir}
+             LIMIT ?`,
+            ...batchArgs,
+            batchSize,
+          )
+          .toArray();
+        if (candidates.length === 0) break;
+        for (const row of candidates) {
+          if (options.readable !== undefined) {
+            if (!options.readable(String(row.channel))) continue;
+          }
+          if (
+            hasMessageFilters &&
+            !this.threadMatches(read, Number(row.id), {
+              reId,
+              needle,
+              by: options.by,
+              mentions: options.mentions,
+              from: options.from,
+              labels: wantedLabels,
+            })
+          ) {
+            continue;
+          }
+          selected.push(row);
+          if (selected.length > limit) break;
         }
-        selected.push(row);
-        if (selected.length > limit) break;
+        if (selected.length > limit || candidates.length < batchSize) break;
+        const tail = candidates[candidates.length - 1]!;
+        cursorActivity = String(tail.activity);
+        cursorLastId = Number(tail.last_id);
       }
     }
 

@@ -159,23 +159,28 @@ export class SchemasStore {
         .toArray()[0];
       if (existingRow !== undefined) {
         const existing = rowToSchemaView(existingRow);
-        if (existing !== null) {
-          if (canonical(existing.schema) !== canonical(input.schema)) {
-            return {
-              ok: false as const,
-              code: "schema_immutable" as const,
-              differs: "definition" as const,
-            };
-          }
-          if (existing.description !== input.description) {
-            return {
-              ok: false as const,
-              code: "schema_immutable" as const,
-              differs: "description" as const,
-            };
-          }
-          return { ok: true as const, schema: existing, created: false };
+        if (existing === null) {
+          return {
+            ok: false as const,
+            code: "schema_immutable" as const,
+            differs: "definition" as const,
+          };
         }
+        if (canonical(existing.schema) !== canonical(input.schema)) {
+          return {
+            ok: false as const,
+            code: "schema_immutable" as const,
+            differs: "definition" as const,
+          };
+        }
+        if (existing.description !== input.description) {
+          return {
+            ok: false as const,
+            code: "schema_immutable" as const,
+            differs: "description" as const,
+          };
+        }
+        return { ok: true as const, schema: existing, created: false };
       }
 
       const countRow = this.storage.sql

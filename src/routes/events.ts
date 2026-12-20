@@ -360,6 +360,7 @@ function toEventView(
   if (asNow && message !== null && !message.deleted) {
     if ("text" in payload) payload.text = message.text;
     if ("labels" in payload) payload.labels = message.labels;
+    if ("channel" in payload) payload.channel = message.channel;
   }
   const event: {
     cursor: string;
@@ -483,6 +484,14 @@ export function createEventsRoutes(
     const head = store.journalHead();
     if (head === 0) return { events: [], cursor: "0" };
     const { knownHandles, knownActors } = actorLookups(input, access, me);
+    const messageCache = new Map<string, MessageView | null>();
+    const readCached = (id: string): MessageView | null => {
+      if (messageCache.has(id)) return messageCache.get(id) ?? null;
+      const read = store.getMessage(id);
+      const view = read.ok ? redactTombstone(read.value) : null;
+      messageCache.set(id, view);
+      return view;
+    };
     const collected: BoardEventView[] = [];
     let to = head;
     for (
@@ -494,10 +503,9 @@ export function createEventsRoutes(
       if (rows.length === 0) break;
       for (const row of rows) {
         const id = messageIdOf(row.payload);
-        const read = id === null ? null : store.getMessage(id);
         const message = messageForEvent(
           row,
-          read !== null && read.ok ? redactTombstone(read.value) : null,
+          id === null ? null : readCached(id),
         );
         if (
           isReadable(access, row, message) &&

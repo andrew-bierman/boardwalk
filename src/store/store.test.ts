@@ -1616,8 +1616,14 @@ describe("task state reporting and edit claim invalidation", () => {
       expect(deleted.ok).toBe(true);
       expect(idsOf({ text: "100%" })).toEqual([]);
 
-      // Simulate an older DB whose messages_fts was empty, then re-init idempotently.
+      // NUL byte in text search must not crash FTS5 query parsing.
+      expect(idsOf({ text: "deploy\0fixed" })).toEqual([]);
+
+      // Simulate an older v2 DB whose messages_fts was empty, then migrate v2 -> v3 idempotently.
       storage.sql.exec("DELETE FROM messages_fts");
+      storage.sql.exec(
+        "UPDATE meta SET value = '2' WHERE key = 'schema_version'",
+      );
       const reopened = new BoardStore(storage);
       expect(reopened.threadsPage({ text: "crème BRÛLÉE" })).toMatchObject({
         ok: true,

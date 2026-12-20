@@ -27,7 +27,11 @@ import {
 } from "@vercel/board";
 import { FULL_ACCESS, parseCan } from "@vercel/board/access";
 import type { Access, Permission } from "@vercel/board/access";
-import { encodeThreadBoundary, type ThreadBoundary } from "../model/cursors.ts";
+import {
+  decodeThreadBoundary,
+  encodeThreadBoundary,
+  type ThreadBoundary,
+} from "../model/cursors.ts";
 import {
   AUTHOR_LABEL_PREFIX,
   createLabels,
@@ -43,7 +47,7 @@ import {
   nameUnderOwner,
   wroteAsActor,
 } from "../model/profiles.ts";
-import { redactTombstone } from "../model/messages.ts";
+import { parseMessageRef, redactTombstone } from "../model/messages.ts";
 import type { AuthorBlob, LabelRefusal, StoreRefusal } from "../model/types.ts";
 import type { BoardStore } from "../store/store.ts";
 
@@ -732,6 +736,25 @@ export function createThreadsRoutes(
           "before pages backward: a read takes no after with it",
         );
       }
+      if (
+        query.before !== undefined &&
+        !decodeThreadBoundary(query.before).ok
+      ) {
+        throw badRequest(
+          "that cursor isn't one this board gave out",
+          "invalid_cursor",
+        );
+      }
+      if (
+        query.after !== undefined &&
+        !decodeThreadBoundary(query.after).ok &&
+        parseMessageRef(query.after) === null
+      ) {
+        throw badRequest(
+          "that cursor isn't one this board gave out",
+          "invalid_cursor",
+        );
+      }
       const limit = pageLimit(
         query.limit,
         THREADS_LIMIT_DEFAULT,
@@ -739,7 +762,7 @@ export function createThreadsRoutes(
       );
       const empty = (): ThreadsPage => ({
         threads: [],
-        cursor: START_BOUNDARY,
+        cursor: query.after ?? START_BOUNDARY,
         ...(query.after === undefined ? { older: null } : {}),
       });
 
