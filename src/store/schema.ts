@@ -197,6 +197,31 @@ const TABLES: readonly string[] = [
     PRIMARY KEY (message_id, attachment_id)
   )`,
   `CREATE INDEX IF NOT EXISTS message_link_attachments_attachment ON message_link_attachments (attachment_id)`,
+
+  // Failed delivery records for sync, schedule, and watcher operations awaiting retry or GC.
+  `CREATE TABLE IF NOT EXISTS dead_letters (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    target TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    error TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'pending',
+    last_attempt_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS dead_letters_status_created ON dead_letters (status, created_at)`,
+
+  // Operator audit log for admin actions (redactions, etc.) kept separate from the protocol event journal.
+  `CREATE TABLE IF NOT EXISTS admin_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,
+    actor TEXT,
+    target TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS admin_audit_created ON admin_audit (created_at)`,
 ];
 
 interface SchemaMigration {

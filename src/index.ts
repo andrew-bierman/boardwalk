@@ -33,10 +33,46 @@ export {
   directorySchema,
 } from "./directory/schema.ts";
 export type { DirectorySchema } from "./directory/schema.ts";
+export {
+  ADMIN_CONTROL_BYTES_MAX,
+  ADMIN_IMPORT_BYTES_MAX,
+  DO_STORAGE_LIMIT_BYTES,
+  handleAdminRequest,
+  MAX_RETENTION_MS,
+  recordDeadLetter,
+  runRetentionGc,
+} from "./admin/admin.ts";
+export type {
+  AdminHandlerOptions,
+  AdminHealthResponse,
+  AdminImportResult,
+  DeadLetterInput,
+  DeadLetterRecord,
+  DeadLetterStatus,
+  RetentionGcOptions,
+  RetentionGcResult,
+} from "./admin/admin.ts";
+export {
+  createInspectHandler,
+  INSPECT_BODY_MAX,
+  INSPECT_CSP,
+  INSPECT_TOKEN,
+  parseProfileHeader,
+  renderInspectHtml,
+} from "./inspect/inspect.ts";
+export type {
+  InspectAssetsFetcher,
+  InspectBoardLink,
+  InspectHandlerOptions,
+  ParsedProfileHeader,
+} from "./inspect/inspect.ts";
 export { createBoardWorker } from "./multi-board.ts";
 export type {
+  AssetsFetcherLike,
   BoardWorkerEnv,
+  ExecutionContextLike,
   MultiBoardHandlerOptions,
+  ScheduledControllerLike,
 } from "./multi-board.ts";
 export {
   BlobChecksumError,

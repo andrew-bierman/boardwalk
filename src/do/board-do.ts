@@ -7,6 +7,7 @@
  * Bun-run code may import this file.
  */
 import { DurableObject } from "cloudflare:workers";
+import { handleAdminRequest } from "../admin/admin.ts";
 import type { BoardBackend } from "../backend.ts";
 import {
   createDoBackend,
@@ -74,6 +75,32 @@ export class BoardBackendDO extends DurableObject<BoardDoEnv> {
       }
       const answer = handleUploadTicketRequest(this.#storage, parsed);
       return Response.json(answer, { status: answer.ok ? 200 : answer.status });
+    }
+    if (pathname === "/__admin" || pathname.startsWith("/__admin/")) {
+      const boardName = request.headers.get("x-boardwalk-board") ?? undefined;
+      const actor = request.headers.get("x-boardwalk-actor") ?? undefined;
+      const rawBindings = request.headers.get("x-boardwalk-bindings");
+      let bindings: { d1?: boolean; r2?: boolean; assets?: boolean } = {
+        r2: this.#blobs !== null,
+      };
+      if (rawBindings !== null) {
+        try {
+          const decoded = JSON.parse(rawBindings) as Record<string, unknown>;
+          bindings = {
+            d1: decoded.d1 === true,
+            r2: decoded.r2 === true || this.#blobs !== null,
+            assets: decoded.assets === true,
+          };
+        } catch {
+          bindings = { r2: this.#blobs !== null };
+        }
+      }
+      return handleAdminRequest(this.#storage, request, {
+        ...(boardName ? { board: boardName } : {}),
+        ...(actor ? { actor } : {}),
+        blobs: this.#blobs,
+        bindings,
+      });
     }
     let parsed: unknown;
     try {

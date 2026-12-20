@@ -50,6 +50,8 @@ export function createSqlCursor(
 /** The engine-facing SQL surface: parameterized exec, rows via toArray/raw/iteration. */
 export interface Sql {
   exec(query: string, ...bindings: SqlValue[]): SqlCursor;
+  /** Optional byte size of the underlying SQLite database (DO `ctx.storage.sql.databaseSize` or `PRAGMA page_count * page_size`). */
+  databaseSize?: () => number;
 }
 
 /**
