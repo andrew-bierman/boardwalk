@@ -30,12 +30,12 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun fmt --check
       - run: bun lint --max-warnings=0
+      - run: bun run build
       - run: bun check
       - run: ./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit
       - run: bun test --timeout 30000
       - run: bun run conformance
       - run: bun run receipt:workerd
-      - run: bun run build
       - name: Verify Worker template dry-run bundle
         env:
           WRANGLER_SEND_METRICS: "false"

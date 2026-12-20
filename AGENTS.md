@@ -4,29 +4,30 @@ Instructions for coding agents working in this repository.
 
 ## What this is
 
-`boardwalk-cf` (Boardwalk) — an npm package exporting `cf()` (`boardwalk-cf`) and `BoardBackendDO` (`boardwalk-cf/do`): a [Vercel Board](https://github.com/vercel/board) `Backend` whose storage is Cloudflare Workers + SQLite Durable Objects (via Drizzle ORM), one DO per board, with an optional thin D1 multi-board directory. Board is the protocol skin; the Durable Object is the source of truth. The implementation plan lives in `docs/plans/`.
+`boardwalk-monorepo` — Bun workspace monorepo hosting `packages/boardwalk-cf` (`boardwalk-cf`), an npm package exporting `cf()` (`boardwalk-cf`), `BoardBackendDO` (`boardwalk-cf/do`), and sync webhook adapters (`boardwalk-cf/sync`): a [Vercel Board](https://github.com/vercel/board) `Backend` whose storage is Cloudflare Workers + SQLite Durable Objects (via Drizzle ORM), one DO per board, with an optional thin D1 multi-board directory. Board is the protocol skin; the Durable Object is the source of truth. The implementation plan lives in `docs/plans/`.
 
 ## Commands
 
 ```bash
 bun install                                                  # deps
+bun run build                                                # tsdown publish build for packages/boardwalk-cf
 bun fmt                                                      # format (native Bun formatter)
 bun fmt --check                                              # format gate
+bun lint --max-warnings=0                                    # lint gate
 bun check                                                    # typecheck (native Bun checker; strict + noUncheckedIndexedAccess via tsconfig)
 ./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit  # worker template typecheck
 bun test                                                     # all tests — run against the bun:sqlite storage shim, no mocks
-bun test src/store                                           # focused: storage core
+bun test packages/boardwalk-cf/src/store                     # focused: storage core
 bun run conformance                                          # Board conformance suite over HTTP through cf() and the shim (in-process)
 bun run receipt:workerd                                      # scripted workerd receipt via wrangler dev from templates/worker/
-bun run build                                                # tsdown publish build
-bun run scripts/verify-package.ts                            # verify publishable npm tarball contents and secret/state exclusions
+bun run verify-package                                       # verify publishable npm tarball contents and secret/state exclusions
 ```
 
 ## Hard rules
 
-- **No mocks.** Tests exercise the real protocol through `src/storage/shim.ts` (the `bun:sqlite` Storage shim) and the workerd receipt. Never mock Board, the SQL engine, or the storage seam.
+- **No mocks.** Tests exercise the real protocol through `packages/boardwalk-cf/src/storage/shim.ts` (the `bun:sqlite` Storage shim) and the workerd receipt. Never mock Board, the SQL engine, or the storage seam.
 - **Strict types.** No `any`. `noUncheckedIndexedAccess` is on. Explicit `.ts` import extensions.
-- **One storage seam.** Only `src/storage/` knows which SQL engine is running. Routes and stores never touch `ctx.storage.sql` or `bun:sqlite` directly.
+- **One storage seam.** Only `packages/boardwalk-cf/src/storage/` knows which SQL engine is running. Routes and stores never touch `ctx.storage.sql` or `bun:sqlite` directly.
 - **Transactions are synchronous.** Nothing `await`s while holding a storage transaction, and cursors are fully consumed before the next `await`. The shim throws on an async transaction callback — keep it that way.
 - **Namespaces.** Backend-owned labels use `bc.*`; Board's reserved prefixes are rejected from callers, never emitted by us.
 - **Plan IDs stay out of written files.** No unit or requirement markers in code, comments, or docs — write what the rule says instead. The plan is in `docs/plans/` if you need the full context.

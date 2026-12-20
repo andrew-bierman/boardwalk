@@ -1,7 +1,7 @@
 /**
- * Verifies the publishable npm tarball contents via `npm pack --dry-run --json`:
- *  1. The built repository includes all required `dist/*`, `templates/worker/*`, and root
- *     package files and excludes `.wrangler`, `.dev.vars`, and `.env` artifacts.
+ * Verifies the publishable `boardwalk-cf` npm tarball contents via `npm pack --dry-run --json`:
+ *  1. The built `packages/boardwalk-cf` package includes all required `dist/*` and package
+ *     metadata files and excludes `.wrangler`, `.dev.vars`, and `.env` artifacts.
  *  2. A disposable copy under `TMPDIR` with planted canary secret/state files still ships
  *     every required entry and excludes all canaries, proving `package.json` `files` rules
  *     actively protect against leaking local credentials or Wrangler state.
@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 const here = (rel: string): string =>
   fileURLToPath(new URL(rel, import.meta.url) as unknown as string);
 
-const repoRoot = here("../");
+const packageDir = here("../packages/boardwalk-cf/");
 
 const REQUIRED_PATHS = [
   "dist/index.js",
@@ -23,11 +23,6 @@ const REQUIRED_PATHS = [
   "dist/do.d.ts",
   "dist/sync.js",
   "dist/sync.d.ts",
-  "templates/worker/migrations/0000_create_boards_directory.sql",
-  "templates/worker/src/index.ts",
-  "templates/worker/src/worker.ts",
-  "templates/worker/tsconfig.json",
-  "templates/worker/wrangler.jsonc",
   "package.json",
   "README.md",
   "LICENSE",
@@ -36,14 +31,14 @@ const REQUIRED_PATHS = [
 const FORBIDDEN_PATH = /(^|\/)(\.wrangler(\/|$)|\.dev\.vars|\.env)/;
 
 const CANARY_FILES: readonly { relPath: string; content: string }[] = [
-  { relPath: "templates/worker/.dev.vars", content: "BOARD_TOKEN=canary\n" },
+  { relPath: ".dev.vars", content: "BOARD_TOKEN=canary\n" },
   {
-    relPath: "templates/worker/.dev.vars.local",
+    relPath: ".dev.vars.local",
     content: "BOARD_TOKEN=canary-local\n",
   },
-  { relPath: "templates/worker/.env", content: "BOARD_TOKEN=canary-env\n" },
+  { relPath: ".env", content: "BOARD_TOKEN=canary-env\n" },
   {
-    relPath: "templates/worker/.wrangler/state/canary",
+    relPath: ".wrangler/state/canary",
     content: "canary-state\n",
   },
 ];
@@ -105,14 +100,8 @@ const verifyCanaryExclusions = (tempBase: string): string[] => {
   mkdirSync(tempBase, { recursive: true });
   const scratchDir = mkdtempSync(join(tempBase, "verify-package-"));
   try {
-    for (const entry of [
-      "package.json",
-      "README.md",
-      "LICENSE",
-      "dist",
-      "templates",
-    ]) {
-      cpSync(join(repoRoot, entry), join(scratchDir, entry), {
+    for (const entry of ["package.json", "README.md", "LICENSE", "dist"]) {
+      cpSync(join(packageDir, entry), join(scratchDir, entry), {
         recursive: true,
       });
     }
@@ -133,12 +122,12 @@ const main = (): void => {
   const tempBase = resolveTempBase();
   mkdirSync(tempBase, { recursive: true });
 
-  const repoPaths = packDryRunPaths(repoRoot, tempBase);
-  assertPackagePaths(repoPaths, "repo pack");
+  const packagePaths = packDryRunPaths(packageDir, tempBase);
+  assertPackagePaths(packagePaths, "package pack");
 
   const canaryPaths = verifyCanaryExclusions(tempBase);
   console.log(
-    `verified ${repoPaths.length} package entries (${canaryPaths.length} with ${CANARY_FILES.length} secret/state canaries excluded)`,
+    `verified ${packagePaths.length} package entries (${canaryPaths.length} with ${CANARY_FILES.length} secret/state canaries excluded)`,
   );
 };
 
