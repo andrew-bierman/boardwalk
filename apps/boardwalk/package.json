@@ -1,0 +1,21 @@
+{
+  "name": "@boardwalk/app",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "stage-assets": "bun run ../../scripts/stage-inspect-assets.ts public/inspect",
+    "dev": "bun run stage-assets && wrangler dev",
+    "deploy": "bun run stage-assets && wrangler deploy",
+    "runner:local": "bun run src/runners/local-cli.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@vercel/board": "0.87.1",
+    "boardwalk-cf": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20260830.1",
+    "typescript": "^5.8.0",
+    "wrangler": "4.151.3"
+  }
+}

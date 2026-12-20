@@ -17,7 +17,7 @@
     "receipt:workerd": "bun run build && bun run scripts/receipt-workerd.ts",
     "verify-package": "bun run build && bun run scripts/verify-package.ts",
     "fmt:check": "bun fmt --check",
-    "typecheck": "bun run build && bun check && ./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit"
+    "typecheck": "bun run build && bun check && ./node_modules/.bin/tsc -p apps/boardwalk/tsconfig.json --noEmit && ./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit && ./node_modules/.bin/tsc -p templates/inspector/tsconfig.json --noEmit && ./node_modules/.bin/tsc -p templates/swarm/tsconfig.json --noEmit && ./node_modules/.bin/tsc -p templates/factory/tsconfig.json --noEmit"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20260830.1",

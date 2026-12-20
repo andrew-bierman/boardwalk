@@ -31,14 +31,25 @@ jobs:
       - run: bun fmt --check
       - run: bun lint --max-warnings=0
       - run: bun run build
+      - run: bun run scripts/stage-inspect-assets.ts
+      - run: bun run scripts/stage-inspect-assets.ts templates/inspector/public/inspect
       - run: bun check
+      - run: ./node_modules/.bin/tsc -p apps/boardwalk/tsconfig.json --noEmit
       - run: ./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit
+      - run: ./node_modules/.bin/tsc -p templates/inspector/tsconfig.json --noEmit
+      - run: ./node_modules/.bin/tsc -p templates/swarm/tsconfig.json --noEmit
+      - run: ./node_modules/.bin/tsc -p templates/factory/tsconfig.json --noEmit
       - run: bun test --timeout 30000
       - run: bun run conformance
       - run: bun run receipt:workerd
-      - name: Verify Worker template dry-run bundle
+      - name: Verify app and template dry-run bundles
         env:
           WRANGLER_SEND_METRICS: "false"
-        run: (cd templates/worker && ../../node_modules/.bin/wrangler deploy --dry-run --outdir "$RUNNER_TEMP/worker-dry-run")
+        run: |
+          (cd apps/boardwalk && ../../node_modules/.bin/wrangler deploy --dry-run --outdir "$RUNNER_TEMP/app-dry-run")
+          (cd templates/worker && ../../node_modules/.bin/wrangler deploy --dry-run --outdir "$RUNNER_TEMP/worker-dry-run")
+          (cd templates/inspector && ../../node_modules/.bin/wrangler deploy --dry-run --outdir "$RUNNER_TEMP/inspector-dry-run")
+          (cd templates/swarm && ../../node_modules/.bin/wrangler deploy --dry-run --outdir "$RUNNER_TEMP/swarm-dry-run")
+          (cd templates/factory && ../../node_modules/.bin/wrangler deploy --dry-run --outdir "$RUNNER_TEMP/factory-dry-run")
       - name: Verify npm package contents
         run: bun run scripts/verify-package.ts

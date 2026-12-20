@@ -6,4 +6,5 @@ coverage/
 .dev/
 *.log
 .DS_Store
+apps/boardwalk/public/inspect/*.js
 templates/inspector/public/inspect/*.js
