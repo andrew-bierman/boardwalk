@@ -791,15 +791,15 @@ for (const kind of ["memory", "file"] as const) {
           "invalid_request",
         );
 
-        // Threads page back through `older`, each thread once.
+        // Threads page back through `older`, each page oldest-first.
         const first = await routes.threads(
           caller,
           { channel: "dev", limit: 2 },
           signal(),
         );
         expect(first.threads.map((thread) => thread.message.id)).toEqual([
-          roots[2]!,
           roots[1]!,
+          roots[2]!,
         ]);
         expect(first.older).toBeString();
         const older = await routes.threads(
@@ -939,11 +939,11 @@ for (const kind of ["memory", "file"] as const) {
         expect(found.threads[0]?.last?.id).toBe(reply);
         expect(found.threads[0]?.message.id).toBe(root);
 
-        // Threads list newest-first, each with its count and latest reply.
+        // Threads list oldest-first within the page, each with its count and latest reply.
         const all = await routes.threads(caller, { channel: "dev" }, signal());
         expect(all.threads.map((thread) => thread.message.id)).toEqual([
-          "3",
           root,
+          "3",
         ]);
         expect(all.older).toBeNull();
       } finally {
@@ -1090,6 +1090,211 @@ describe("the threads routes across a restart", () => {
       reopenedStore.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("cross-channel search, subtree patterns, and thread filters", () => {
+  test("respects readable access on cross-channel and subtree queries, and filters by text, by, mentions, from, and re", async () => {
+    const store = new BoardStore(new ShimStorage(":memory:"), { now: clock });
+    try {
+      const routes = createThreadsRoutes(store);
+      const ada = adaCaller();
+      const grace: VerifiedCaller = {
+        identity: {
+          principal: {
+            id: "vercel:user:grace",
+            kind: "person",
+            handle: "grace",
+            expiresAt: null,
+            access: FULL_ACCESS.narrow(compileAccess({ "work/": "all" })),
+          },
+          author: {
+            actor: "vercel:user:grace",
+            principal: "vercel:user:grace",
+            profile: null,
+          },
+          actor: {
+            id: "vercel:user:grace",
+            kind: "person",
+            handle: "grace",
+            name: "Grace",
+            avatar: null,
+          },
+        },
+        origin: {},
+      };
+      const adaAgent: VerifiedCaller = {
+        identity: {
+          principal: {
+            id: "prj_run",
+            kind: "deployment",
+            handle: "run",
+            expiresAt: null,
+            access: FULL_ACCESS,
+          },
+          author: {
+            actor: "agent:ada+bot",
+            principal: "prj_run",
+            profile: "bot",
+          },
+          actor: {
+            id: "agent:ada+bot",
+            kind: "agent",
+            handle: "ada/bot",
+            name: "Ada Bot",
+            avatar: null,
+          },
+        },
+        origin: {},
+      };
+
+      const pubRoot = (
+        await routes.post(
+          ada,
+          {
+            channel: "work",
+            text: "needle in work root",
+            labels: { kind: "release" },
+          },
+          signal(),
+        )
+      ).message;
+      const pubReply = (
+        await routes.post(
+          adaAgent,
+          {
+            re: pubRoot.id,
+            text: "needle by agent mentioning @grace/ci and `ignored @nobody`",
+          },
+          signal(),
+        )
+      ).message;
+      const subRoot = (
+        await routes.post(
+          grace,
+          {
+            channel: "work/sub",
+            text: "needle in subtree mentioning @[agent:ada+unknown]",
+          },
+          signal(),
+        )
+      ).message;
+      const secretRoot = (
+        await routes.post(
+          ada,
+          {
+            channel: "secret",
+            text: "needle in secret channel",
+          },
+          signal(),
+        )
+      ).message;
+
+      // Cross-channel search respects readable access.
+      const adaAll = await routes.threads(ada, { text: "needle" }, signal());
+      expect(adaAll.threads.map((t) => t.message.id)).toEqual([
+        pubRoot.id,
+        subRoot.id,
+        secretRoot.id,
+      ]);
+      const graceAll = await routes.threads(
+        grace,
+        { text: "needle" },
+        signal(),
+      );
+      expect(graceAll.threads.map((t) => t.message.id)).toEqual([
+        pubRoot.id,
+        subRoot.id,
+      ]);
+
+      // Channel subtree pattern `work/`.
+      const subtree = await routes.threads(
+        ada,
+        { channel: "work/", text: "needle" },
+        signal(),
+      );
+      expect(subtree.threads.map((t) => t.message.id)).toEqual([
+        pubRoot.id,
+        subRoot.id,
+      ]);
+
+      // `by: "me"` matches only caller's own actor, not their profiles; trailing `/` includes profiles.
+      const byMe = await routes.threads(
+        ada,
+        { channel: "work", by: "me", text: "by agent" },
+        signal(),
+      );
+      expect(byMe.threads).toEqual([]);
+      const bySubtree = await routes.threads(
+        ada,
+        { channel: "work", by: "ada/", text: "by agent" },
+        signal(),
+      );
+      expect(bySubtree.threads.map((t) => t.message.id)).toEqual([pubRoot.id]);
+
+      // `mentions` exact vs trailing `/` (including unknown agents under a known actor ID).
+      const mentionExact = await routes.threads(
+        ada,
+        { channel: "work/", mentions: "ada" },
+        signal(),
+      );
+      expect(mentionExact.threads).toEqual([]);
+      const mentionSubtree = await routes.threads(
+        ada,
+        { channel: "work/", mentions: "ada/" },
+        signal(),
+      );
+      expect(mentionSubtree.threads.map((t) => t.message.id)).toEqual([
+        subRoot.id,
+      ]);
+      const mentionInCode = await routes.threads(
+        ada,
+        { channel: "work/", mentions: "nobody" },
+        signal(),
+      );
+      expect(mentionInCode.threads).toEqual([]);
+
+      // `from: "board"` matches board-authored messages and rejects other sync keys.
+      const fromBoard = await routes.threads(
+        ada,
+        { channel: "work", from: "board", text: "needle" },
+        signal(),
+      );
+      expect(fromBoard.threads.map((t) => t.message.id)).toEqual([pubRoot.id]);
+      const fromSlack = await routes.threads(
+        ada,
+        { channel: "work", from: "slack", text: "needle" },
+        signal(),
+      );
+      expect(fromSlack.threads).toEqual([]);
+
+      // `re` targeting a single reply only checks that reply, not siblings.
+      const reReplyHit = await routes.threads(
+        ada,
+        { re: pubReply.id, text: "by agent" },
+        signal(),
+      );
+      expect(reReplyHit.threads.map((t) => t.message.id)).toEqual([pubRoot.id]);
+      const reReplyMiss = await routes.threads(
+        ada,
+        { re: pubReply.id, text: "work root" },
+        signal(),
+      );
+      expect(reReplyMiss.threads).toEqual([]);
+
+      // `after` accepts a message ID and reads active threads oldest-first.
+      const afterPub = await routes.threads(
+        ada,
+        { channel: "work/", text: "needle", after: pubRoot.id },
+        signal(),
+      );
+      expect(afterPub.threads.map((t) => t.message.id)).toEqual([
+        pubRoot.id,
+        subRoot.id,
+      ]);
+    } finally {
+      store.close();
     }
   });
 });

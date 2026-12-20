@@ -1,3 +1,4 @@
+import { findBlocks } from "@vercel/board/schemas";
 import type { BoardAuthor } from "./types.ts";
 
 /** Splits an actor ID into its principal and optional profile (`principal+profile`). */
@@ -129,9 +130,14 @@ const HANDLE_MENTION =
 
 /** Extracts normalized mention terms (actor IDs as written, handles lowercased) from prose outside code spans. */
 export function extractMentionTerms(text: string): string[] {
-  const prose = text
+  let prose = text
     .replace(FENCED_CODE, (m) => " ".repeat(m.length))
     .replace(INLINE_CODE, (m) => " ".repeat(m.length));
+  if (text.includes("json#")) {
+    for (const { start, end } of findBlocks(text)) {
+      prose = `${prose.slice(0, start)}${" ".repeat(end - start)}${prose.slice(end)}`;
+    }
+  }
   const terms = new Set<string>();
   const withoutExact = prose.replace(EXACT_MENTION, (whole, actor: string) => {
     terms.add(actor.includes(":") ? actor : actor.toLowerCase());

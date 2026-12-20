@@ -50,6 +50,8 @@ const TABLES: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS messages_client ON messages (client)`,
   // The reply-order fence: which reply already holds a thread's after slot.
   `CREATE INDEX IF NOT EXISTS messages_thread_after ON messages (thread, after)`,
+  // Full-text trigram index over lowercased live message text, keyed by message id (rowid).
+  `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, tokenize='trigram')`,
 
   // One row per task, keyed by its root message. Scalars that queries filter on
   // are columns; the rest of the task record travels as JSON beside them.
@@ -241,6 +243,7 @@ export function initSchema(storage: Storage): void {
       tx.insert(meta)
         .values({ key: "schema_version", value: String(SCHEMA_VERSION) })
         .run();
+      backfillMessagesFts(storage);
       return;
     }
     let version = parseSchemaVersion(stamped.value);
@@ -264,5 +267,31 @@ export function initSchema(storage: Storage): void {
         .run();
     }
     for (const ddl of TABLES.slice(1)) tx.run(sql.raw(ddl));
+    backfillMessagesFts(storage);
   });
+}
+
+/**
+ * Idempotently syncs `messages_fts` for any pre-existing live messages missing
+ * from the index and removes any stale entries for tombstoned messages.
+ * Lowercasing happens in JavaScript so non-ASCII Unicode folding matches search.
+ */
+function backfillMessagesFts(storage: Storage): void {
+  storage.sql.exec(
+    "DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE deleted = 1)",
+  );
+  const missing = storage.sql
+    .exec(
+      `SELECT m.id, m.text FROM messages m
+       WHERE m.deleted = 0
+         AND NOT EXISTS (SELECT 1 FROM messages_fts f WHERE f.rowid = m.id)`,
+    )
+    .toArray();
+  for (const row of missing) {
+    storage.sql.exec(
+      "INSERT INTO messages_fts (rowid, text) VALUES (?, ?)",
+      Number(row.id),
+      String(row.text).toLowerCase(),
+    );
+  }
 }

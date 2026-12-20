@@ -167,6 +167,48 @@ export interface ThreadSummary {
   last: MessageView | null;
 }
 
+/** Escapes a lowercased substring as an FTS5 trigram literal phrase query. */
+function ftsTrigramQuery(needle: string): string {
+  return `"${needle.replaceAll('"', '""')}"`;
+}
+
+/** Whether a string contains at least three Unicode codepoints (FTS5 trigram minimum). */
+function hasMinTrigramLength(value: string): boolean {
+  let count = 0;
+  for (const _ of value) {
+    count += 1;
+    if (count >= 3) return true;
+  }
+  return false;
+}
+
+export interface ThreadsPageOptions {
+  channel?: string;
+  /** When true, `channel` matches `channel` itself and every channel under `${channel}/`. */
+  channelSubtree?: boolean;
+  /** Readable-channel predicate; omitted allows every channel. */
+  readable?: (channel: string) => boolean;
+  /** The boundary the page reads back before, as a page's `older` carries it. */
+  boundary?: string;
+  /** The boundary or message id the page reads on from. */
+  after?: string;
+  /** One thread's root or one reply id: root scopes to its thread, reply scopes to that reply. */
+  re?: string;
+  /** One thread's root, for a read held to a single thread. */
+  thread?: string;
+  /** Case-insensitive substring text search (accelerated via `messages_fts` when >= 3 chars). */
+  text?: string;
+  /** Message author filter predicate, evaluated per live message. */
+  by?: (author: AuthorBlob) => boolean;
+  /** Message mention filter predicate, evaluated per live message text. */
+  mentions?: (text: string) => boolean;
+  /** Message source filter: `"board"` (from_key IS NULL) or exact sync key. */
+  from?: string;
+  /** Label conditions one of the thread's live messages (or its live root) must meet; null requires presence. */
+  labels?: ReadonlyArray<readonly [string, readonly string[] | null]>;
+  limit?: number;
+}
+
 export interface ThreadsPage {
   threads: ThreadSummary[];
   /** Where the next page reads on from, as `boundary`. */
@@ -391,6 +433,12 @@ export class BoardStore {
             this.now(),
             numeric,
           );
+          tx.run("DELETE FROM messages_fts WHERE rowid = ?", numeric);
+          tx.run(
+            "INSERT INTO messages_fts (rowid, text) VALUES (?, ?)",
+            numeric,
+            input.text.toLowerCase(),
+          );
           tx.journal("message.edited", input.actor, {
             id: numeric,
             text: input.text,
@@ -460,6 +508,7 @@ export class BoardStore {
             "UPDATE messages SET deleted = 1, version = version + 1, revision = revision + 1 WHERE id = ?",
             numeric,
           );
+          tx.run("DELETE FROM messages_fts WHERE rowid = ?", numeric);
           tx.journal("message.deleted", input.actor, {
             id: numeric,
             thread: Number(row.thread),
@@ -1911,20 +1960,8 @@ export class BoardStore {
     return seen;
   }
 
-  threadsPage(
-    options: {
-      channel?: string;
-      /** The boundary the page reads back before, as a page's `older` carries it. */
-      boundary?: string;
-      /** The boundary the page reads on from, as a page's `cursor` carries it. */
-      after?: string;
-      /** One thread's root, for a read held to a single thread. */
-      thread?: string;
-      /** Label conditions one of the thread's live messages must meet, all of them; null requires the label to be present with any value. */
-      labels?: ReadonlyArray<readonly [string, readonly string[] | null]>;
-      limit?: number;
-    } = {},
-  ): StoreResult<ThreadsPage> {
+  threadsPage(options: ThreadsPageOptions = {}): StoreResult<ThreadsPage> {
+    const read = this.reader();
     let backward: ThreadBoundary | null = null;
     let forward: ThreadBoundary | null = null;
     if (options.boundary !== undefined) {
@@ -1933,65 +1970,205 @@ export class BoardStore {
       backward = decoded.value;
     }
     if (options.after !== undefined) {
-      const decoded = decodeThreadBoundary(options.after);
-      if (!decoded.ok) return refused({ code: "invalid_cursor" });
-      forward = decoded.value;
+      const decodedBoundary = decodeThreadBoundary(options.after);
+      if (decodedBoundary.ok) {
+        forward = decodedBoundary.value;
+      } else {
+        const decodedMsg = decodeMessageCursor(options.after);
+        if (!decodedMsg.ok) return refused({ code: "invalid_cursor" });
+        const msgNum = Number(decodedMsg.value);
+        if (msgNum === 0) {
+          forward = { updated_at: "1970-01-01T00:00:00.000Z", id: "0" };
+        } else {
+          const anchorRow = read(
+            "SELECT id, created_at FROM messages WHERE id = ?",
+            msgNum,
+          )[0];
+          if (anchorRow !== undefined) {
+            forward = {
+              updated_at: String(anchorRow.created_at),
+              id: String(anchorRow.id),
+            };
+          } else {
+            const maxRow = read("SELECT MAX(id) AS max_id FROM messages")[0];
+            const maxId =
+              maxRow?.max_id === null || maxRow?.max_id === undefined
+                ? 0
+                : Number(maxRow.max_id);
+            if (msgNum >= maxId) {
+              return {
+                ok: true,
+                value: {
+                  threads: [],
+                  cursor: options.after,
+                  older: null,
+                },
+              };
+            }
+            const priorRow = read(
+              "SELECT created_at FROM messages WHERE id <= ? ORDER BY id DESC LIMIT 1",
+              msgNum,
+            )[0];
+            forward = {
+              updated_at:
+                priorRow !== undefined
+                  ? String(priorRow.created_at)
+                  : "1970-01-01T00:00:00.000Z",
+              id: String(msgNum),
+            };
+          }
+        }
+      }
     }
+
     const limit = clampLimit(options.limit);
     const ascending = forward !== null;
     const dir = ascending ? "ASC" : "DESC";
     const where: string[] = ["m.id = m.thread"];
     const args: SqlValue[] = [];
+
     if (options.channel !== undefined) {
-      where.push("m.channel = ?");
-      args.push(options.channel);
+      if (options.channelSubtree === true) {
+        const prefix = `${options.channel}/`;
+        where.push("(m.channel = ? OR substr(m.channel, 1, ?) = ?)");
+        args.push(options.channel, prefix.length, prefix);
+      } else {
+        where.push("m.channel = ?");
+        args.push(options.channel);
+      }
     }
-    if (options.thread !== undefined) {
+
+    let reId: number | null = null;
+    if (options.re !== undefined) {
+      const parsed = parseMessageRef(options.re);
+      if (parsed === null) {
+        return {
+          ok: true,
+          value: {
+            threads: [],
+            cursor: forward ? encodeThreadBoundary(forward) : null,
+            older: null,
+          },
+        };
+      }
+      const targetRow = read(
+        "SELECT thread FROM messages WHERE id = ?",
+        parsed,
+      )[0];
+      if (targetRow === undefined) {
+        return {
+          ok: true,
+          value: {
+            threads: [],
+            cursor: forward ? encodeThreadBoundary(forward) : null,
+            older: null,
+          },
+        };
+      }
+      reId = parsed;
+      where.push("m.id = ?");
+      args.push(Number(targetRow.thread));
+    } else if (options.thread !== undefined) {
       const root = parseMessageRef(options.thread);
-      if (root === null)
-        return { ok: true, value: { threads: [], cursor: null, older: null } };
+      if (root === null) {
+        return {
+          ok: true,
+          value: {
+            threads: [],
+            cursor: forward ? encodeThreadBoundary(forward) : null,
+            older: null,
+          },
+        };
+      }
       where.push("m.id = ?");
       args.push(root);
     }
+
+    const needle =
+      options.text !== undefined && options.text.length > 0
+        ? options.text.toLowerCase()
+        : null;
+    if (needle !== null && hasMinTrigramLength(needle)) {
+      where.push(
+        "m.id IN (SELECT msg.thread FROM messages_fts f JOIN messages msg ON msg.id = f.rowid WHERE messages_fts MATCH ? AND msg.deleted = 0)",
+      );
+      args.push(ftsTrigramQuery(needle));
+    }
+
     if (backward) {
-      where.push("(a.activity < ? OR (a.activity = ? AND m.id < ?))");
+      where.push("(a.activity < ? OR (a.activity = ? AND a.last_id < ?))");
       args.push(backward.updated_at, backward.updated_at, Number(backward.id));
     }
     if (forward) {
-      where.push("(a.activity > ? OR (a.activity = ? AND m.id > ?))");
+      where.push("(a.activity > ? OR (a.activity = ? AND a.last_id > ?))");
       args.push(forward.updated_at, forward.updated_at, Number(forward.id));
     }
-    const wanted = options.labels ?? [];
-    const read = this.reader();
-    const selected =
-      wanted.length === 0
-        ? this.storage.sql
-            .exec(
-              `SELECT m.id, a.activity FROM messages m
-               JOIN (SELECT thread, MAX(COALESCE(edited_at, created_at)) AS activity FROM messages GROUP BY thread) a
-                 ON a.thread = m.thread
-               WHERE ${where.join(" AND ")}
-               ORDER BY a.activity ${dir}, m.id ${dir}
-               LIMIT ?`,
-              ...args,
-              limit + 1,
-            )
-            .toArray()
-        : this.storage.sql
-            .exec(
-              `SELECT m.id, a.activity FROM messages m
-               JOIN (SELECT thread, MAX(COALESCE(edited_at, created_at)) AS activity FROM messages GROUP BY thread) a
-                 ON a.thread = m.thread
-               WHERE ${where.join(" AND ")}
-               ORDER BY a.activity ${dir}, m.id ${dir}`,
-              ...args,
-            )
-            .toArray()
-            .filter((row) => this.threadMatches(read, Number(row.id), wanted));
+
+    const wantedLabels = options.labels ?? [];
+    const hasMessageFilters =
+      needle !== null ||
+      options.by !== undefined ||
+      options.mentions !== undefined ||
+      options.from !== undefined ||
+      wantedLabels.length > 0 ||
+      reId !== null;
+    const needsJsFilter = hasMessageFilters || options.readable !== undefined;
+
+    let selected: SqlRow[];
+    if (!needsJsFilter) {
+      selected = this.storage.sql
+        .exec(
+          `SELECT m.id, m.channel, a.activity, a.last_id FROM messages m
+           JOIN (SELECT thread, MAX(COALESCE(edited_at, created_at)) AS activity, MAX(id) AS last_id FROM messages GROUP BY thread) a
+             ON a.thread = m.thread
+           WHERE ${where.join(" AND ")}
+           ORDER BY a.activity ${dir}, a.last_id ${dir}
+           LIMIT ?`,
+          ...args,
+          limit + 1,
+        )
+        .toArray();
+    } else {
+      const candidates = this.storage.sql
+        .exec(
+          `SELECT m.id, m.channel, a.activity, a.last_id FROM messages m
+           JOIN (SELECT thread, MAX(COALESCE(edited_at, created_at)) AS activity, MAX(id) AS last_id FROM messages GROUP BY thread) a
+             ON a.thread = m.thread
+           WHERE ${where.join(" AND ")}
+           ORDER BY a.activity ${dir}, a.last_id ${dir}`,
+          ...args,
+        )
+        .toArray();
+      selected = [];
+      for (const row of candidates) {
+        if (options.readable !== undefined) {
+          if (!options.readable(String(row.channel))) continue;
+        }
+        if (
+          hasMessageFilters &&
+          !this.threadMatches(read, Number(row.id), {
+            reId,
+            needle,
+            by: options.by,
+            mentions: options.mentions,
+            from: options.from,
+            labels: wantedLabels,
+          })
+        ) {
+          continue;
+        }
+        selected.push(row);
+        if (selected.length > limit) break;
+      }
+    }
+
     const more = selected.length > limit;
     const rows = selected.slice(0, limit);
+    const boundaryRow = ascending ? rows[rows.length - 1] : rows[0];
+    const olderRow = rows[rows.length - 1];
+    const orderedRows = ascending ? rows : [...rows].reverse();
     const threads: ThreadSummary[] = [];
-    for (const row of rows) {
+    for (const row of orderedRows) {
       const id = Number(row.id);
       const root = this.readMessage(read, id);
       if (!root.ok) continue;
@@ -2012,42 +2189,119 @@ export class BoardStore {
         last: last !== null && last.ok ? last.value : null,
       });
     }
-    const lastRow = rows[threads.length - 1];
-    const lastBoundary: ThreadBoundary | null =
-      lastRow === undefined
-        ? null
-        : { updated_at: String(lastRow.activity), id: String(lastRow.id) };
+
+    const cursorBoundary: ThreadBoundary | null =
+      boundaryRow !== undefined
+        ? {
+            updated_at: String(boundaryRow.activity),
+            id: String(boundaryRow.last_id),
+          }
+        : forward;
+    const olderBoundary: ThreadBoundary | null =
+      more && olderRow !== undefined
+        ? {
+            updated_at: String(olderRow.activity),
+            id: String(olderRow.last_id),
+          }
+        : null;
     return {
       ok: true,
       value: {
         threads,
-        cursor: lastBoundary ? encodeThreadBoundary(lastBoundary) : null,
-        older: more && lastBoundary ? encodeThreadBoundary(lastBoundary) : null,
+        cursor: cursorBoundary ? encodeThreadBoundary(cursorBoundary) : null,
+        older: olderBoundary ? encodeThreadBoundary(olderBoundary) : null,
       },
     };
   }
 
-  /** Whether one of a thread's live messages carries every label condition. */
+  /** Whether one of a thread's live messages satisfies every active filter (with per-label root fallback). */
   private threadMatches(
     read: ReadSql,
     thread: number,
-    wanted: ReadonlyArray<readonly [string, readonly string[] | null]>,
+    filters: {
+      reId: number | null;
+      needle: string | null;
+      by: ((author: AuthorBlob) => boolean) | undefined;
+      mentions: ((text: string) => boolean) | undefined;
+      from: string | undefined;
+      labels: ReadonlyArray<readonly [string, readonly string[] | null]>;
+    },
   ): boolean {
-    const rows = read(
-      "SELECT deleted, labels FROM messages WHERE thread = ?",
-      thread,
-    );
+    const scopeToSingleReply = filters.reId !== null && filters.reId !== thread;
+
+    let rootVisibleLabels: BoardLabels | null = null;
+    if (filters.labels.length > 0) {
+      const rootRow = read(
+        "SELECT deleted, labels FROM messages WHERE id = ?",
+        thread,
+      )[0];
+      if (rootRow !== undefined && rootRow.deleted !== 1) {
+        const parsed = decodeStoredJson(rootRow.labels ?? null);
+        if (isRecord(parsed)) {
+          rootVisibleLabels = labelApi.fromStoredLabels(parsed as BoardLabels);
+        }
+      }
+    }
+
+    const rows = scopeToSingleReply
+      ? read(
+          "SELECT id, deleted, text, author, from_key, labels FROM messages WHERE id = ? AND deleted = 0",
+          filters.reId,
+        )
+      : read(
+          "SELECT id, deleted, text, author, from_key, labels FROM messages WHERE thread = ? AND deleted = 0",
+          thread,
+        );
+
     for (const row of rows) {
       if (row.deleted === 1) continue;
-      const parsed = decodeStoredJson(row.labels ?? null);
-      if (!isRecord(parsed)) continue;
-      const visible = labelApi.fromStoredLabels(parsed as BoardLabels);
-      const hits = wanted.every(([name, values]) => {
-        const value = Object.hasOwn(visible, name) ? visible[name] : undefined;
-        if (values === null) return value !== undefined;
-        return value !== undefined && values.includes(value);
-      });
-      if (hits) return true;
+      if (filters.from !== undefined) {
+        const fromKey =
+          row.from_key === null || row.from_key === undefined
+            ? null
+            : String(row.from_key);
+        const matched =
+          filters.from === "board"
+            ? fromKey === null
+            : fromKey === filters.from;
+        if (!matched) continue;
+      }
+      const text = String(row.text);
+      if (filters.needle !== null) {
+        if (!text.toLowerCase().includes(filters.needle)) continue;
+      }
+      if (filters.by !== undefined) {
+        const author = decodeStoredAuthor(row.author ?? null);
+        if (author === null || !filters.by(author)) continue;
+      }
+      if (filters.mentions !== undefined) {
+        if (!filters.mentions(text)) continue;
+      }
+      if (filters.labels.length > 0) {
+        const parsed = decodeStoredJson(row.labels ?? null);
+        const ownVisible = isRecord(parsed)
+          ? labelApi.fromStoredLabels(parsed as BoardLabels)
+          : {};
+        const hits = filters.labels.every(([name, values]) => {
+          const ownVal = Object.hasOwn(ownVisible, name)
+            ? ownVisible[name]
+            : undefined;
+          const ownMatch =
+            values === null
+              ? ownVal !== undefined
+              : ownVal !== undefined && values.includes(ownVal);
+          if (ownMatch) return true;
+          if (rootVisibleLabels === null) return false;
+          const rootVal = Object.hasOwn(rootVisibleLabels, name)
+            ? rootVisibleLabels[name]
+            : undefined;
+          return values === null
+            ? rootVal !== undefined
+            : rootVal !== undefined && values.includes(rootVal);
+        });
+        if (!hits) continue;
+      }
+      return true;
     }
     return false;
   }
@@ -2266,6 +2520,11 @@ export class BoardStore {
       version,
       revision,
       this.now(),
+    );
+    tx.run(
+      "INSERT INTO messages_fts (rowid, text) VALUES (?, ?)",
+      id,
+      input.text.toLowerCase(),
     );
   }
 

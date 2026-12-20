@@ -33,7 +33,16 @@ import {
   createLabels,
   isAuthorLabel,
 } from "../model/labels.ts";
-import { actorAbove, nameUnderOwner, wroteAsActor } from "../model/profiles.ts";
+import {
+  actorAbove,
+  extractMentionTerms,
+  isOrUnder,
+  matchesActorFilter,
+  matchesMentionFilter,
+  nameOrUnder,
+  nameUnderOwner,
+  wroteAsActor,
+} from "../model/profiles.ts";
 import { redactTombstone } from "../model/messages.ts";
 import type { AuthorBlob, LabelRefusal, StoreRefusal } from "../model/types.ts";
 import type { BoardStore } from "../store/store.ts";
@@ -716,32 +725,6 @@ export function createThreadsRoutes(
     /** Threads with a matching message, one summary each, by latest activity. */
     async threads(caller, query): Promise<ThreadsPage> {
       const identity = identityOf(caller);
-      if (
-        query.by !== undefined ||
-        query.mentions !== undefined ||
-        query.text !== undefined ||
-        query.from !== undefined
-      ) {
-        throw new HttpError(
-          501,
-          "not_supported",
-          "threads by by, mentions, text, or from aren't kept here",
-        );
-      }
-      if (query.channel === undefined && query.re === undefined) {
-        throw new HttpError(
-          501,
-          "not_supported",
-          "threads across every channel at once aren't kept here",
-        );
-      }
-      if (query.channel !== undefined && query.channel.endsWith("/")) {
-        throw new HttpError(
-          501,
-          "not_supported",
-          "threads across a channel pattern aren't kept here",
-        );
-      }
       if (query.after !== undefined && query.before !== undefined) {
         throw badRequest(
           "before pages backward: a read takes no after with it",
@@ -752,28 +735,125 @@ export function createThreadsRoutes(
         THREADS_LIMIT_DEFAULT,
         PAGE_LIMIT_MAX,
       );
+      const empty = (): ThreadsPage => ({
+        threads: [],
+        cursor: START_BOUNDARY,
+        ...(query.after === undefined ? { older: null } : {}),
+      });
 
-      // The channel the read answers, and the one thread a `re` read is held to.
-      let channel: string;
-      let onlyThread: string | null = null;
-      if (query.re !== undefined) {
-        const target = readableMessage(identity, query.re);
-        channel = target.channel;
-        onlyThread = target.re ?? target.id;
-        if (query.channel !== undefined && query.channel !== channel) {
-          return { threads: [], cursor: START_BOUNDARY };
+      let channel: string | undefined;
+      let channelSubtree = false;
+      if (query.channel !== undefined) {
+        if (query.channel.endsWith("/")) {
+          channel = ensureChannel(query.channel.slice(0, -1));
+          channelSubtree = true;
+        } else {
+          channel = ensureChannel(query.channel);
+          if (!identity.access.readable(channel)) {
+            return empty();
+          }
         }
-      } else {
-        channel = ensureChannel(query.channel ?? "");
       }
-      if (!identity.access.readable(channel)) {
-        return { threads: [], cursor: START_BOUNDARY };
+
+      if (query.re !== undefined) {
+        const target = store.getMessage(query.re);
+        if (!target.ok || !identity.access.readable(target.value.channel)) {
+          return empty();
+        }
+        if (channel !== undefined) {
+          const inScope = channelSubtree
+            ? target.value.channel === channel ||
+              target.value.channel.startsWith(`${channel}/`)
+            : target.value.channel === channel;
+          if (!inScope) return empty();
+        }
       }
+
+      const needBy = query.by !== undefined;
+      const needMentions =
+        query.mentions !== undefined && query.mentions.length > 0;
+      const knownHandles = new Map<string, string>();
+      if (needBy || needMentions) {
+        for (const entry of store.seenActors()) {
+          if (entry.author.view === null) continue;
+          if (
+            !identity.access.readsAll &&
+            !identity.access.readable(entry.channel) &&
+            entry.author.by.actor !== identity.actorId
+          ) {
+            continue;
+          }
+          knownHandles.set(entry.author.by.actor, entry.author.view.handle);
+        }
+        if (!knownHandles.has(identity.actorId)) {
+          knownHandles.set(identity.actorId, identity.card.handle);
+        }
+      }
+
+      let byMatcher: ((author: AuthorBlob) => boolean) | undefined;
+      if (query.by !== undefined) {
+        if (query.by === "me") {
+          byMatcher = (author) => author.by.actor === identity.actorId;
+        } else {
+          const filter = query.by;
+          const { name, under } = nameOrUnder(filter);
+          const wantedLower = name.toLowerCase();
+          const resolvedIds = new Set<string>();
+          for (const [id, handle] of knownHandles) {
+            if (id === name || handle.toLowerCase() === wantedLower) {
+              resolvedIds.add(id);
+            }
+          }
+          byMatcher = (author) => {
+            const handle =
+              author.view?.handle ?? knownHandles.get(author.by.actor) ?? null;
+            if (matchesActorFilter(filter, { id: author.by.actor, handle })) {
+              return true;
+            }
+            if (under) {
+              for (const id of resolvedIds) {
+                if (isOrUnder(id, author.by.actor)) return true;
+              }
+              return false;
+            }
+            return resolvedIds.has(author.by.actor);
+          };
+        }
+      }
+
+      let mentionsMatcher: ((text: string) => boolean) | undefined;
+      if (query.mentions !== undefined && query.mentions.length > 0) {
+        if (query.mentions === "me") {
+          const meId = identity.actorId;
+          const meHandle = identity.card.handle.toLowerCase();
+          mentionsMatcher = (text) => {
+            const terms = extractMentionTerms(text);
+            return terms.includes(meId) || terms.includes(meHandle);
+          };
+        } else {
+          const filter = query.mentions;
+          const knownActors = [...knownHandles.entries()].map(
+            ([id, handle]) => ({ id, handle }),
+          );
+          mentionsMatcher = (text) =>
+            matchesMentionFilter(text, filter, knownActors);
+        }
+      }
+
       const page = store.threadsPage({
-        channel,
+        ...(channel !== undefined ? { channel, channelSubtree } : {}),
+        ...(!identity.access.readsAll
+          ? { readable: (ch: string) => identity.access.readable(ch) }
+          : {}),
         ...(query.before !== undefined ? { boundary: query.before } : {}),
         ...(query.after !== undefined ? { after: query.after } : {}),
-        ...(onlyThread !== null ? { thread: onlyThread } : {}),
+        ...(query.re !== undefined ? { re: query.re } : {}),
+        ...(query.text !== undefined && query.text.length > 0
+          ? { text: query.text }
+          : {}),
+        ...(byMatcher !== undefined ? { by: byMatcher } : {}),
+        ...(mentionsMatcher !== undefined ? { mentions: mentionsMatcher } : {}),
+        ...(query.from !== undefined ? { from: query.from } : {}),
         ...(query.label !== undefined ? { labels: query.label } : {}),
         limit,
       });

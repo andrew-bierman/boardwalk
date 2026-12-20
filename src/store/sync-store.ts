@@ -980,19 +980,46 @@ export class SyncStore {
 
   /**
    * Attaches a target to a thread's sync record, making the record when the
-   * thread has none yet. `attached` says whether the target was new.
+   * thread has none yet. `attached` says whether the target was new. When
+   * `targetKind` is `"thread"`, also claims external-thread ownership so
+   * subsequent imports into that platform thread resolve to `boardThread`.
    */
   attachTarget(
     boardThread: number,
     channel: string,
     target: string,
-  ): { attached: boolean } {
+    targetKind?: "channel" | "thread",
+  ): { ok: true; attached: boolean } | { ok: false; refusal: SyncRefusal } {
     return this.storage.transactionSync(() => {
+      if (targetKind === "thread") {
+        const owner = this.externalThreadOwner(target);
+        if (owner !== null && owner !== boardThread) {
+          return {
+            ok: false as const,
+            refusal: {
+              code: "already_synced" as const,
+              detail: `${target} is already synced with another thread`,
+            },
+          };
+        }
+      }
       const row = this.readThreadRecord(boardThread);
       const targets = row === null ? [] : [...row.targets];
-      if (targets.includes(target)) return { attached: false } as const;
-      targets.push(target);
+      const already = targets.includes(target);
+      if (!already) targets.push(target);
       const external = row === null ? {} : { ...row.external };
+      const claimedNow = targetKind === "thread" && external[target] !== target;
+      if (targetKind === "thread") {
+        external[target] = target;
+        this.storage.sql.exec(
+          "INSERT OR IGNORE INTO sync_external_threads (external, thread) VALUES (?, ?)",
+          target,
+          boardThread,
+        );
+      }
+      if (already && !claimedNow) {
+        return { ok: true as const, attached: false };
+      }
       this.writeThreadRecord(boardThread, {
         thread: messageRef(boardThread),
         root: row === null ? messageRef(boardThread) : row.root,
@@ -1000,7 +1027,7 @@ export class SyncStore {
         targets,
         external,
       });
-      return { attached: true } as const;
+      return { ok: true as const, attached: !already };
     });
   }
 
