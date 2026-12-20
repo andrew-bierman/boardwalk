@@ -613,7 +613,7 @@ for (const kind of ["memory", "file"] as const) {
           "task.completed",
           "task.ready",
         ]);
-        expect(events.map((event, index) => event.seq)).toEqual(
+        expect(events.map((event) => event.seq)).toEqual(
           events.map((_, index) => index + 1),
         );
         // No claim token ever reaches the journal.

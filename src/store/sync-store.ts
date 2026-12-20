@@ -863,7 +863,7 @@ export class SyncStore {
    */
   claimOrigin(
     input: ClaimOriginInput,
-    from: string,
+    _from: string,
   ): { ok: true } | { ok: false; refusal: SyncRefusal } {
     const read = this.storage.transactionSync(() => {
       const owner = this.externalThreadOwner(input.thread);

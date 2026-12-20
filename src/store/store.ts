@@ -1563,12 +1563,11 @@ export class BoardStore {
         after: row.after === null ? null : Number(row.after),
       })),
     );
-    let start = 0;
     if (options.after !== undefined) {
       const index = ordered.findIndex(
         (reply) => String(reply.id) === options.after,
       );
-      start = index === -1 ? 0 : index + 1;
+      const start = index === -1 ? 0 : index + 1;
       const limit = clampLimit(options.limit);
       return this.readReplies(ordered.slice(start, start + limit));
     }
