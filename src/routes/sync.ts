@@ -613,6 +613,19 @@ export function createSyncRoutes(
               : null,
         };
       }
+      if (body.op === "react") {
+        const written = store.react(String(id), {
+          emoji: body.emoji,
+          remove: body.remove ?? false,
+          actor: actorId,
+        });
+        if (!written.ok) {
+          if (written.refusal.code === "not_found") return { message: null };
+          throw storeRefusalToError(written.refusal);
+        }
+        store.refreshActor(authorBlob);
+        return { message: String(id) };
+      }
       if (body.op === "links") {
         const resolvedLinks =
           options.resolveLinks?.(
