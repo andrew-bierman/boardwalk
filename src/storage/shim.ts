@@ -60,6 +60,7 @@ export class ShimStorage implements Storage {
   constructor(source: Database | string) {
     this.db = typeof source === "string" ? new Database(source) : source;
     this.db.exec("PRAGMA journal_mode = WAL");
+    this.db.exec("PRAGMA synchronous = NORMAL");
     this.sql = {
       exec: (query: string, ...bindings: SqlValue[]): SqlCursor => {
         let statement = this.statements.get(query);

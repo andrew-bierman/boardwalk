@@ -1,0 +1,1828 @@
+/**
+ * Cloudflare Workers-native webhook handlers for GitHub Issues/PRs, Slack, and
+ * Linear, plus a composable sub-router (`createSyncWebhookRouter`).
+ *
+ * Uses Web Crypto verification from `./crypto.ts` and bounded body streaming
+ * from `./http.ts`, delivering normalized events into Boardwalk via
+ * `board.inboxPush(...)` (default) or directly via `board.syncImport(...)`
+ * (`mode: "import"`). Zero Node-only dependencies.
+ */
+
+import {
+  BoardError,
+  HttpError,
+  type Board,
+  type LeasedSourceEvent,
+} from "@vercel/board";
+import {
+  hasValidGitHubSignatureFormat,
+  hasValidLinearSignatureFormat,
+  hasValidSlackHeaders,
+  sha256Hex,
+  verifyGitHubSignature,
+  verifyLinearSignature,
+  verifySlackSignature,
+} from "./crypto.ts";
+import {
+  createGitHubProjectsWebhookHandler,
+  type GitHubProjectsWebhookOptions,
+} from "./github-projects.ts";
+import {
+  DEFAULT_WEBHOOK_BODY_MAX_BYTES,
+  decodeUtf8JsonObject,
+  isRecord,
+  jsonResponse,
+  readBoundedBody,
+} from "./http.ts";
+
+export type SyncDeliveryMode = "inbox" | "import";
+export type WebhookFetchHandler = (request: Request) => Promise<Response>;
+
+type NormalizedEvent = LeasedSourceEvent["event"];
+type NormalizedAuthor = {
+  id: string;
+  handle: string;
+  name: string;
+  avatar: string | null;
+  isBot: boolean;
+};
+
+const INBOX_EVENT_ID_MAX = 300;
+const DEFAULT_ROUTER_BASE_PATH = "/webhooks";
+const DEFAULT_LINEAR_TOLERANCE_SECONDS = 300;
+
+/** Per-Board serialization chain for `ensureSyncEntriesRegistered`. */
+const registrationChains = new WeakMap<Board, Promise<void>>();
+
+function asNonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function asString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function asNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function truncateEventId(id: string): string {
+  return id.length <= INBOX_EVENT_ID_MAX ? id : id.slice(0, INBOX_EVENT_ID_MAX);
+}
+
+function isAlreadySyncedError(error: unknown): boolean {
+  if (error instanceof HttpError || error instanceof BoardError) {
+    return error.status === 409 && error.code === "already_synced";
+  }
+  if (typeof error === "object" && error !== null) {
+    const record = error as { status?: unknown; code?: unknown };
+    return record.status === 409 && record.code === "already_synced";
+  }
+  return false;
+}
+
+function resolveChannelMap<TPayload>(
+  resolver:
+    | Record<string, string>
+    | ((key: string, payload: TPayload) => string | null | undefined)
+    | undefined,
+  key: string,
+  payload: TPayload,
+): { configured: boolean; channel: string | null } {
+  if (resolver === undefined) {
+    return { configured: false, channel: null };
+  }
+  const value: unknown =
+    typeof resolver === "function"
+      ? resolver(key, payload)
+      : Object.hasOwn(resolver, key)
+        ? resolver[key]
+        : undefined;
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  return {
+    configured: true,
+    channel: trimmed.length > 0 ? trimmed : null,
+  };
+}
+
+interface SyncEntrySpec {
+  key: string;
+  platform: "github" | "slack" | "linear";
+}
+
+/**
+ * Serializes sync registration per `Board`, checks whether every requested key
+ * is already registered before calling `board.register(...)`, and preserves
+ * existing watchers, sync entries, and wake `url`.
+ */
+async function ensureSyncEntriesRegistered(
+  board: Board,
+  entries: readonly SyncEntrySpec[],
+): Promise<void> {
+  if (entries.length === 0) return;
+
+  const previous = registrationChains.get(board) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => next);
+  registrationChains.set(board, tail);
+
+  await previous;
+  try {
+    const me = await board.me();
+    const registrations = await board.watchers();
+    const mine = registrations.find((reg) => reg.owner === me.principal);
+    const existingSync = mine?.sync ?? [];
+    const existingKeys = new Set(existingSync.map((entry) => entry.key));
+
+    const missing: SyncEntrySpec[] = [];
+    for (const spec of entries) {
+      if (!existingKeys.has(spec.key)) {
+        existingKeys.add(spec.key);
+        missing.push(spec);
+      }
+    }
+
+    if (missing.length === 0) {
+      return;
+    }
+
+    await board.register({
+      watch: mine?.watch ?? {},
+      sync: [...existingSync, ...missing],
+      ...(mine?.url ? { url: mine.url } : {}),
+    });
+  } finally {
+    release();
+    if (registrationChains.get(board) === tail) {
+      registrationChains.delete(board);
+    }
+  }
+}
+
+interface DeliveryInput {
+  board: Board;
+  syncKey: string;
+  platform: "github" | "slack" | "linear";
+  mode: SyncDeliveryMode;
+  autoRegister: boolean;
+  boardChannel: string | null;
+  eventId: string;
+  event: NormalizedEvent;
+  raw: Record<string, unknown>;
+  importLabels?: Record<string, string>;
+  /** Optional `syncFind({ post })` key to locate a reaction target even on threaded replies. */
+  reactionTargetPostId?: string;
+}
+
+interface DeliveryResult {
+  mode: SyncDeliveryMode;
+  eventId: string;
+  messageId?: string | null;
+  channel: string;
+}
+
+async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
+  const eventId = truncateEventId(input.eventId);
+
+  if (input.mode === "inbox") {
+    await input.board.inboxPush(input.syncKey, [
+      {
+        id: eventId,
+        event: input.event,
+        raw: input.raw,
+      },
+    ]);
+    return {
+      mode: "inbox",
+      eventId,
+      channel: input.boardChannel ?? input.event.channel,
+    };
+  }
+
+  if (input.autoRegister) {
+    await ensureSyncEntriesRegistered(input.board, [
+      { key: input.syncKey, platform: input.platform },
+    ]);
+  }
+
+  const ev = input.event;
+  switch (ev.kind) {
+    case "message": {
+      const alreadyByPost = await input.board.syncFind({ post: eventId });
+      if (alreadyByPost.message !== null) {
+        return {
+          mode: "import",
+          eventId,
+          messageId: alreadyByPost.message,
+          channel: input.boardChannel ?? ev.channel,
+        };
+      }
+
+      const existing = await input.board.syncFind({
+        thread: ev.thread,
+        message: ev.message,
+      });
+      if (existing.message !== null) {
+        return {
+          mode: "import",
+          eventId,
+          messageId: existing.message,
+          channel: input.boardChannel ?? ev.channel,
+        };
+      }
+
+      const origin = {
+        channel: ev.channel,
+        thread: ev.thread,
+        subthread: ev.subthread,
+        message: ev.message,
+        context: ev.context,
+      };
+
+      if (existing.thread !== null) {
+        const imported = await input.board.syncImport({
+          op: "post",
+          from: input.syncKey,
+          author: ev.author,
+          re: existing.thread,
+          text: ev.text,
+          labels: input.importLabels,
+          origin,
+          id: eventId,
+        });
+        return {
+          mode: "import",
+          eventId,
+          messageId: imported.message,
+          channel: input.boardChannel ?? ev.channel,
+        };
+      }
+
+      if (!input.boardChannel) {
+        return {
+          mode: "import",
+          eventId,
+          messageId: null,
+          channel: ev.channel,
+        };
+      }
+
+      try {
+        const imported = await input.board.syncImport({
+          op: "post",
+          from: input.syncKey,
+          author: ev.author,
+          channel: input.boardChannel,
+          text: ev.text,
+          labels: input.importLabels,
+          origin,
+          id: eventId,
+        });
+        return {
+          mode: "import",
+          eventId,
+          messageId: imported.message,
+          channel: input.boardChannel,
+        };
+      } catch (error) {
+        if (!isAlreadySyncedError(error)) {
+          throw error;
+        }
+        const raced = await input.board.syncFind({
+          thread: ev.thread,
+          message: ev.message,
+        });
+        if (raced.message !== null) {
+          return {
+            mode: "import",
+            eventId,
+            messageId: raced.message,
+            channel: input.boardChannel,
+          };
+        }
+        if (raced.thread !== null) {
+          const imported = await input.board.syncImport({
+            op: "post",
+            from: input.syncKey,
+            author: ev.author,
+            re: raced.thread,
+            text: ev.text,
+            labels: input.importLabels,
+            origin,
+            id: eventId,
+          });
+          return {
+            mode: "import",
+            eventId,
+            messageId: imported.message,
+            channel: input.boardChannel,
+          };
+        }
+        throw error;
+      }
+    }
+
+    case "edited": {
+      const imported = await input.board.syncImport({
+        op: "edit",
+        from: input.syncKey,
+        author: ev.author,
+        origin: {
+          thread: ev.thread,
+          message: ev.message,
+        },
+        text: ev.text,
+      });
+      return {
+        mode: "import",
+        eventId,
+        messageId: imported.message,
+        channel: input.boardChannel ?? ev.channel,
+      };
+    }
+
+    case "deleted": {
+      const systemAuthor: NormalizedAuthor = {
+        id: `${input.syncKey}:system`,
+        handle: "system",
+        name: "System",
+        avatar: null,
+        isBot: true,
+      };
+      const imported = await input.board.syncImport({
+        op: "delete",
+        from: input.syncKey,
+        author: systemAuthor,
+        origin: {
+          thread: ev.thread,
+          message: ev.message,
+        },
+      });
+      return {
+        mode: "import",
+        eventId,
+        messageId: imported.message,
+        channel: input.boardChannel ?? ev.channel,
+      };
+    }
+
+    case "reaction": {
+      let targetMessageId: string | null = null;
+      if (input.reactionTargetPostId) {
+        const byPost = await input.board.syncFind({
+          post: truncateEventId(input.reactionTargetPostId),
+        });
+        targetMessageId = byPost.message;
+      }
+
+      const imported =
+        targetMessageId !== null
+          ? await input.board.syncImport({
+              op: "react",
+              from: input.syncKey,
+              author: ev.author,
+              message: targetMessageId,
+              emoji: ev.emoji,
+              remove: !ev.added,
+            })
+          : await input.board.syncImport({
+              op: "react",
+              from: input.syncKey,
+              author: ev.author,
+              origin: {
+                thread: ev.thread,
+                message: ev.message,
+              },
+              emoji: ev.emoji,
+              remove: !ev.added,
+            });
+      return {
+        mode: "import",
+        eventId,
+        messageId: imported.message,
+        channel: input.boardChannel ?? ev.channel,
+      };
+    }
+
+    case "lifecycle": {
+      const alreadyByPost = await input.board.syncFind({ post: eventId });
+      if (alreadyByPost.message !== null) {
+        return {
+          mode: "import",
+          eventId,
+          messageId: alreadyByPost.message,
+          channel: input.boardChannel ?? ev.channel,
+        };
+      }
+
+      const existing = await input.board.syncFind({ thread: ev.thread });
+      const labels: Record<string, string> = {
+        ...input.importLabels,
+        ...ev.labels,
+      };
+      const rootText = [
+        ev.url ? `[${ev.title}](${ev.url})` : ev.title,
+        ev.body ? `\n\n${ev.body}` : "",
+      ]
+        .join("")
+        .trim();
+      const rootOriginMessage = `root:${ev.thread}`;
+
+      if (existing.thread !== null) {
+        if (Object.keys(labels).length > 0) {
+          await input.board.label(existing.thread, { set: labels });
+        }
+
+        const rootCheck = await input.board.syncFind({
+          thread: ev.thread,
+          message: rootOriginMessage,
+        });
+        const hasLifecycleRoot = rootCheck.message !== null;
+
+        if (ev.createRoot) {
+          // Pure retry of an already-imported lifecycle root -> idempotent no-op.
+          if (hasLifecycleRoot) {
+            return {
+              mode: "import",
+              eventId,
+              messageId: existing.thread,
+              channel: input.boardChannel ?? ev.channel,
+            };
+          }
+          // An out-of-order comment created the thread before `opened` arrived;
+          // post the lifecycle details as a reply rather than overwriting the comment.
+          const imported = await input.board.syncImport({
+            op: "post",
+            from: input.syncKey,
+            author: ev.author,
+            re: existing.thread,
+            text: rootText,
+            labels,
+            origin: {
+              channel: ev.channel,
+              thread: ev.thread,
+              subthread: null,
+              message: rootOriginMessage,
+              context: null,
+            },
+            id: eventId,
+          });
+          return {
+            mode: "import",
+            eventId,
+            messageId: imported.message,
+            channel: input.boardChannel ?? ev.channel,
+          };
+        }
+
+        let lastMessageId: string | null = existing.thread;
+
+        if (ev.retitled === true || ev.reply === null) {
+          if (hasLifecycleRoot) {
+            const edited = await input.board.syncImport({
+              op: "edit",
+              from: input.syncKey,
+              author: ev.author,
+              origin: { thread: ev.thread },
+              text: rootText,
+            });
+            lastMessageId = edited.message ?? lastMessageId;
+          } else if (ev.reply === null) {
+            const posted = await input.board.syncImport({
+              op: "post",
+              from: input.syncKey,
+              author: ev.author,
+              re: existing.thread,
+              text: rootText,
+              labels,
+              origin: {
+                channel: ev.channel,
+                thread: ev.thread,
+                subthread: null,
+                message: `lifecycle:${eventId}`,
+                context: null,
+              },
+              id: eventId,
+            });
+            lastMessageId = posted.message;
+          }
+        }
+
+        if (ev.reply !== null) {
+          const imported = await input.board.syncImport({
+            op: "post",
+            from: input.syncKey,
+            author: ev.author,
+            re: existing.thread,
+            text: ev.reply,
+            labels,
+            origin: {
+              channel: ev.channel,
+              thread: ev.thread,
+              subthread: null,
+              message: `lifecycle:${eventId}`,
+              context: null,
+            },
+            id: eventId,
+          });
+          lastMessageId = imported.message;
+        }
+
+        return {
+          mode: "import",
+          eventId,
+          messageId: lastMessageId,
+          channel: input.boardChannel ?? ev.channel,
+        };
+      }
+
+      if (!input.boardChannel) {
+        return {
+          mode: "import",
+          eventId,
+          messageId: null,
+          channel: ev.channel,
+        };
+      }
+
+      const initialText =
+        ev.reply && !ev.createRoot ? `${rootText}\n\n${ev.reply}` : rootText;
+      try {
+        const imported = await input.board.syncImport({
+          op: "post",
+          from: input.syncKey,
+          author: ev.author,
+          channel: input.boardChannel,
+          text: initialText,
+          labels,
+          origin: {
+            channel: ev.channel,
+            thread: ev.thread,
+            subthread: null,
+            message: rootOriginMessage,
+            context: null,
+          },
+          id: eventId,
+        });
+        return {
+          mode: "import",
+          eventId,
+          messageId: imported.message,
+          channel: input.boardChannel,
+        };
+      } catch (error) {
+        if (!isAlreadySyncedError(error)) {
+          throw error;
+        }
+        const raced = await input.board.syncFind({ thread: ev.thread });
+        if (raced.thread !== null) {
+          return {
+            mode: "import",
+            eventId,
+            messageId: raced.thread,
+            channel: input.boardChannel,
+          };
+        }
+        throw error;
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Issues & Pull Requests Webhook Handler
+// ---------------------------------------------------------------------------
+
+export interface GitHubWebhookHandlerOptions {
+  secret: string;
+  board: Board;
+  syncKey: string;
+  /**
+   * Maps `"owner/repo"` to a Boardwalk channel name (or `null`/`undefined` to ignore).
+   * Required when `mode: "import"`; optional filter in `"inbox"` mode.
+   */
+  channelForRepo?:
+    | Record<string, string>
+    | ((
+        repo: string,
+        payload: Record<string, unknown>,
+      ) => string | null | undefined);
+  /** `"inbox"` (default) calls `board.inboxPush`; `"import"` calls `board.syncImport`. */
+  mode?: SyncDeliveryMode;
+  /** Ignore webhook events authored by GitHub bot accounts (default `false`). */
+  ignoreBots?: boolean;
+  /** Ignore webhook events authored by this GitHub numeric user ID. */
+  botUserId?: number;
+  /** Auto-register `{ key: syncKey, platform: "github" }` in `"import"` mode (default `true`). */
+  autoRegister?: boolean;
+  /** Maximum accepted webhook body size in bytes (default `1_048_576` = 1 MiB). */
+  maxBodyBytes?: number;
+}
+
+function parseGitHubAuthor(
+  syncKey: string,
+  rawUser: unknown,
+): { author: NormalizedAuthor; userId: number | null } {
+  const user = isRecord(rawUser) ? rawUser : {};
+  const userId = asNumber(user.id);
+  const login = asNonEmptyString(user.login) ?? "unknown";
+  const name = asNonEmptyString(user.name) ?? login;
+  const avatar = asNonEmptyString(user.avatar_url);
+  const userType = asNonEmptyString(user.type);
+  const isBot = userType === "Bot" || login.endsWith("[bot]");
+
+  return {
+    userId,
+    author: {
+      id: `${syncKey}:user:${userId !== null ? String(userId) : login}`,
+      handle: login,
+      name,
+      avatar,
+      isBot,
+    },
+  };
+}
+
+function extractGitHubRepo(payload: Record<string, unknown>): string | null {
+  const repo = isRecord(payload.repository) ? payload.repository : null;
+  if (!repo) return null;
+  const fullName = asNonEmptyString(repo.full_name);
+  if (fullName) return fullName;
+  const name = asNonEmptyString(repo.name);
+  const owner = isRecord(repo.owner)
+    ? asNonEmptyString(repo.owner.login)
+    : null;
+  if (owner && name) return `${owner}/${name}`;
+  return null;
+}
+
+/**
+ * Creates a Cloudflare Worker `fetch` handler for GitHub Issues & PRs webhooks
+ * (`ping`, `issues`, `issue_comment`, `pull_request`, `pull_request_review_comment`).
+ */
+export function createGitHubWebhookHandler(
+  options: GitHubWebhookHandlerOptions,
+): WebhookFetchHandler {
+  const mode = options.mode ?? "inbox";
+  const ignoreBots = options.ignoreBots ?? false;
+  const autoRegister = options.autoRegister ?? true;
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_WEBHOOK_BODY_MAX_BYTES;
+
+  return async (request: Request): Promise<Response> => {
+    if (request.method !== "POST") {
+      return jsonResponse({ ok: false, error: "method_not_allowed" }, 405, {
+        allow: "POST",
+      });
+    }
+
+    const signature = request.headers.get("x-hub-signature-256");
+    if (!hasValidGitHubSignatureFormat(signature)) {
+      await request.body?.cancel().catch(() => undefined);
+      return jsonResponse({ ok: false, error: "invalid_signature" }, 401);
+    }
+
+    const bodyRead = await readBoundedBody(request, maxBodyBytes);
+    if (!bodyRead.ok) {
+      return bodyRead.response;
+    }
+
+    const valid = await verifyGitHubSignature(
+      options.secret,
+      bodyRead.bytes,
+      signature,
+    );
+    if (!valid) {
+      return jsonResponse({ ok: false, error: "invalid_signature" }, 401);
+    }
+
+    const decoded = decodeUtf8JsonObject(bodyRead.bytes);
+    if (!decoded.ok) {
+      return decoded.response;
+    }
+    const parsed = decoded.value;
+
+    const eventName = request.headers.get("x-github-event")?.trim() ?? "";
+    if (eventName === "ping") {
+      return jsonResponse({ ok: true, pong: true });
+    }
+
+    if (
+      eventName !== "issues" &&
+      eventName !== "issue_comment" &&
+      eventName !== "pull_request" &&
+      eventName !== "pull_request_review_comment"
+    ) {
+      return jsonResponse({
+        ok: true,
+        ignored: true,
+        reason: "unsupported_event",
+        event: eventName || null,
+      });
+    }
+
+    // Guard against swapped X-GitHub-Event header delivering a comment payload under issues/pull_request
+    if (
+      (eventName === "issues" || eventName === "pull_request") &&
+      isRecord(parsed.comment)
+    ) {
+      return jsonResponse({
+        ok: true,
+        ignored: true,
+        reason: "mismatched_payload",
+        event: eventName,
+      });
+    }
+
+    const repo = extractGitHubRepo(parsed);
+    if (repo === null) {
+      return jsonResponse({ ok: false, error: "missing_repository" }, 400);
+    }
+
+    const mapped = resolveChannelMap(options.channelForRepo, repo, parsed);
+    if ((mapped.configured || mode === "import") && mapped.channel === null) {
+      return jsonResponse({
+        ok: true,
+        ignored: true,
+        reason: "unmapped_channel",
+        repo,
+      });
+    }
+
+    const action = asNonEmptyString(parsed.action) ?? "updated";
+    const bodyHash = (await sha256Hex(bodyRead.bytes)).slice(0, 32);
+    const externalChannel = `${options.syncKey}:${repo}`;
+
+    let event: NormalizedEvent;
+    let eventId: string;
+    let actorMeta: { author: NormalizedAuthor; userId: number | null };
+    let importLabels: Record<string, string>;
+
+    if (eventName === "issues" || eventName === "pull_request") {
+      const subjectKey = eventName === "issues" ? "issue" : "pull_request";
+      const subject = isRecord(parsed[subjectKey])
+        ? (parsed[subjectKey] as Record<string, unknown>)
+        : null;
+      const number = subject ? asNumber(subject.number) : null;
+      if (!subject || number === null) {
+        return jsonResponse({ ok: false, error: `missing_${subjectKey}` }, 400);
+      }
+
+      actorMeta = parseGitHubAuthor(
+        options.syncKey,
+        parsed.sender ?? subject.user,
+      );
+      if (
+        (options.botUserId !== undefined &&
+          actorMeta.userId === options.botUserId) ||
+        (ignoreBots && actorMeta.author.isBot)
+      ) {
+        return jsonResponse({ ok: true, ignored: true, reason: "bot_event" });
+      }
+
+      const title = asNonEmptyString(subject.title) ?? `#${number}`;
+      const body = asString(subject.body);
+      const url = asNonEmptyString(subject.html_url);
+      const state = asNonEmptyString(subject.state) ?? "open";
+      const kindTag = eventName === "issues" ? "issue" : "pr";
+      const externalThread = `${options.syncKey}:${repo}#${number}`;
+
+      const lifecycleLabels: Record<string, string> = {
+        "github.repo": repo,
+        "github.kind": kindTag,
+        "github.number": String(number),
+        "github.state": state,
+        "github.action": action,
+      };
+      if (eventName === "pull_request" && subject.merged === true) {
+        lifecycleLabels["github.merged"] = "true";
+      }
+
+      const replyText =
+        action === "opened" || action === "edited"
+          ? null
+          : `${kindTag === "pr" ? "Pull request" : "Issue"} #${number} ${action} by @${actorMeta.author.handle}`;
+
+      event = {
+        channel: externalChannel,
+        thread: externalThread,
+        kind: "lifecycle",
+        type: `${kindTag}.${action}`,
+        title: `#${number}: ${title}`,
+        url,
+        body,
+        labels: lifecycleLabels,
+        unset: [],
+        reply: replyText,
+        createRoot: action === "opened",
+        ...(action === "edited" ? { retitled: true } : {}),
+        author: actorMeta.author,
+      };
+      eventId = `${options.syncKey}:github:${eventName}:${action}:${bodyHash}`;
+      importLabels = lifecycleLabels;
+    } else {
+      // issue_comment or pull_request_review_comment
+      const isReview = eventName === "pull_request_review_comment";
+      const comment = isRecord(parsed.comment) ? parsed.comment : null;
+      const parent = isRecord(isReview ? parsed.pull_request : parsed.issue)
+        ? ((isReview ? parsed.pull_request : parsed.issue) as Record<
+            string,
+            unknown
+          >)
+        : null;
+      const commentId = comment ? asNumber(comment.id) : null;
+      const parentNumber = parent ? asNumber(parent.number) : null;
+      if (!comment || commentId === null || !parent || parentNumber === null) {
+        return jsonResponse({ ok: false, error: "missing_comment" }, 400);
+      }
+
+      actorMeta = parseGitHubAuthor(
+        options.syncKey,
+        comment.user ?? parsed.sender,
+      );
+      if (
+        (options.botUserId !== undefined &&
+          actorMeta.userId === options.botUserId) ||
+        (ignoreBots && actorMeta.author.isBot)
+      ) {
+        return jsonResponse({ ok: true, ignored: true, reason: "bot_event" });
+      }
+
+      const externalThread = `${options.syncKey}:${repo}#${parentNumber}`;
+      const replyToId = isReview ? asNumber(comment.in_reply_to_id) : null;
+      const subthread =
+        replyToId !== null ? `${externalThread}:review:${replyToId}` : null;
+      const externalMessage = isReview
+        ? `review_comment:${commentId}`
+        : `comment:${commentId}`;
+      const commentBody = asString(comment.body) ?? "";
+
+      const filePath = isReview ? asNonEmptyString(comment.path) : null;
+      const line = isReview ? asNumber(comment.line) : null;
+      const context = filePath
+        ? line !== null
+          ? `${filePath}:${line}`
+          : filePath
+        : null;
+
+      if (action === "deleted") {
+        event = {
+          channel: externalChannel,
+          thread: externalThread,
+          subthread,
+          kind: "deleted",
+          message: externalMessage,
+        };
+      } else if (action === "edited") {
+        event = {
+          channel: externalChannel,
+          thread: externalThread,
+          subthread,
+          kind: "edited",
+          message: externalMessage,
+          text: commentBody,
+          author: actorMeta.author,
+        };
+      } else {
+        event = {
+          channel: externalChannel,
+          thread: externalThread,
+          subthread,
+          kind: "message",
+          message: externalMessage,
+          isRoot: false,
+          text: commentBody,
+          context,
+          author: actorMeta.author,
+        };
+      }
+
+      eventId = `${options.syncKey}:github:${eventName}:${action}:${bodyHash}`;
+      importLabels = {
+        "github.repo": repo,
+        "github.kind": isReview ? "review_comment" : "issue_comment",
+        "github.number": String(parentNumber),
+        "github.comment_id": String(commentId),
+      };
+    }
+
+    const delivered = await deliverSyncEvent({
+      board: options.board,
+      syncKey: options.syncKey,
+      platform: "github",
+      mode,
+      autoRegister,
+      boardChannel: mapped.channel,
+      eventId,
+      event,
+      raw: parsed,
+      importLabels,
+    });
+
+    return jsonResponse({
+      ok: true,
+      event: eventName,
+      action,
+      repo,
+      ...delivered,
+    });
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Slack Events API Webhook Handler
+// ---------------------------------------------------------------------------
+
+export interface SlackWebhookHandlerOptions {
+  signingSecret: string;
+  board: Board;
+  syncKey: string;
+  /**
+   * Maps a Slack channel ID (e.g. `"C012345"`) to a Boardwalk channel name
+   * (or `null`/`undefined` to ignore).
+   */
+  channelForSlackChannel?:
+    | Record<string, string>
+    | ((
+        slackChannelId: string,
+        payload: Record<string, unknown>,
+      ) => string | null | undefined);
+  /** `"inbox"` (default) calls `board.inboxPush`; `"import"` calls `board.syncImport`. */
+  mode?: SyncDeliveryMode;
+  /**
+   * Ignore all bot messages (`subtype === "bot_message"` or any `bot_id`).
+   * Defaults to `true` when neither `botId` nor `botUserId` is specified;
+   * defaults to `false` when `botId` or `botUserId` is specified so only
+   * matching self-echoes are filtered unless `ignoreBots: true` is also set.
+   */
+  ignoreBots?: boolean;
+  /** Ignore events authored by this Slack user ID (prevents echo loops). */
+  botUserId?: string;
+  /** Ignore events matching this Slack `bot_id` (prevents echo loops). */
+  botId?: string;
+  /** Replay window tolerance in seconds (default 300). */
+  toleranceSeconds?: number;
+  /** Optional clock override in ms for deterministic tests. */
+  now?: () => number;
+  /** Auto-register `{ key: syncKey, platform: "slack" }` in `"import"` mode (default `true`). */
+  autoRegister?: boolean;
+  /** Maximum accepted webhook body size in bytes (default `1_048_576` = 1 MiB). */
+  maxBodyBytes?: number;
+}
+
+const ALLOWED_SLACK_MESSAGE_SUBTYPES = new Set([
+  "file_share",
+  "thread_broadcast",
+]);
+
+function recordMatchesBotFilter(
+  candidate: Record<string, unknown>,
+  options: SlackWebhookHandlerOptions,
+  ignoreAllBots: boolean,
+): boolean {
+  const subtype = asNonEmptyString(candidate.subtype);
+  const botId = asNonEmptyString(candidate.bot_id);
+  const user = asNonEmptyString(candidate.user);
+
+  if (options.botUserId && user === options.botUserId) return true;
+  if (options.botId && botId === options.botId) return true;
+  if (ignoreAllBots && (subtype === "bot_message" || botId !== null)) {
+    return true;
+  }
+  return false;
+}
+
+function isSlackBotEvent(
+  event: Record<string, unknown>,
+  options: SlackWebhookHandlerOptions,
+): boolean {
+  const ignoreAllBots =
+    options.ignoreBots ??
+    (options.botId === undefined && options.botUserId === undefined);
+
+  if (recordMatchesBotFilter(event, options, ignoreAllBots)) {
+    return true;
+  }
+  if (
+    isRecord(event.message) &&
+    recordMatchesBotFilter(event.message, options, ignoreAllBots)
+  ) {
+    return true;
+  }
+  if (
+    isRecord(event.previous_message) &&
+    recordMatchesBotFilter(event.previous_message, options, ignoreAllBots)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function makeSlackAuthor(
+  syncKey: string,
+  userId: string,
+  isBot = false,
+): NormalizedAuthor {
+  return {
+    id: `${syncKey}:user:${userId}`,
+    handle: userId.toLowerCase(),
+    name: userId,
+    avatar: null,
+    isBot,
+  };
+}
+
+/**
+ * Creates a Cloudflare Worker `fetch` handler for Slack Events API webhooks
+ * (`url_verification`, `message`, `app_mention`, `reaction_added`, `reaction_removed`).
+ */
+export function createSlackWebhookHandler(
+  options: SlackWebhookHandlerOptions,
+): WebhookFetchHandler {
+  const mode = options.mode ?? "inbox";
+  const autoRegister = options.autoRegister ?? true;
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_WEBHOOK_BODY_MAX_BYTES;
+
+  return async (request: Request): Promise<Response> => {
+    if (request.method !== "POST") {
+      return jsonResponse({ ok: false, error: "method_not_allowed" }, 405, {
+        allow: "POST",
+      });
+    }
+
+    const timestamp = request.headers.get("x-slack-request-timestamp");
+    const signature = request.headers.get("x-slack-signature");
+    const verifyOpts = {
+      nowMs: options.now?.(),
+      toleranceSeconds: options.toleranceSeconds,
+    };
+
+    if (!hasValidSlackHeaders(timestamp, signature, verifyOpts)) {
+      await request.body?.cancel().catch(() => undefined);
+      return jsonResponse({ ok: false, error: "invalid_signature" }, 401);
+    }
+
+    const bodyRead = await readBoundedBody(request, maxBodyBytes);
+    if (!bodyRead.ok) {
+      return bodyRead.response;
+    }
+
+    const valid = await verifySlackSignature(
+      options.signingSecret,
+      bodyRead.bytes,
+      timestamp,
+      signature,
+      verifyOpts,
+    );
+    if (!valid) {
+      return jsonResponse({ ok: false, error: "invalid_signature" }, 401);
+    }
+
+    const decoded = decodeUtf8JsonObject(bodyRead.bytes);
+    if (!decoded.ok) {
+      return decoded.response;
+    }
+    const parsed = decoded.value;
+
+    const payloadType = asNonEmptyString(parsed.type);
+    if (payloadType === "url_verification") {
+      const challenge = asNonEmptyString(parsed.challenge);
+      if (challenge === null) {
+        return jsonResponse({ ok: false, error: "missing_challenge" }, 400);
+      }
+      return jsonResponse({ challenge }, 200);
+    }
+
+    if (payloadType !== "event_callback") {
+      return jsonResponse({
+        ok: true,
+        ignored: true,
+        reason: "unsupported_type",
+        type: payloadType,
+      });
+    }
+
+    const rawEvent = isRecord(parsed.event) ? parsed.event : null;
+    if (rawEvent === null) {
+      return jsonResponse({ ok: false, error: "missing_event" }, 400);
+    }
+
+    if (isSlackBotEvent(rawEvent, options)) {
+      return jsonResponse({ ok: true, ignored: true, reason: "bot_event" });
+    }
+
+    const eventType = asNonEmptyString(rawEvent.type);
+    const slackEventId = asNonEmptyString(parsed.event_id);
+
+    let slackChannelId: string | null;
+    let normalized: NormalizedEvent;
+    let eventId: string;
+    let importLabels: Record<string, string>;
+    let reactionTargetPostId: string | undefined;
+
+    if (eventType === "message" || eventType === "app_mention") {
+      slackChannelId = asNonEmptyString(rawEvent.channel);
+      if (slackChannelId === null) {
+        return jsonResponse({ ok: false, error: "missing_channel" }, 400);
+      }
+
+      const externalChannel = `${options.syncKey}:${slackChannelId}`;
+      const subtype = asNonEmptyString(rawEvent.subtype);
+
+      if (subtype === "message_changed") {
+        const edited = isRecord(rawEvent.message) ? rawEvent.message : null;
+        const msgTs = edited ? asNonEmptyString(edited.ts) : null;
+        if (!edited || msgTs === null) {
+          return jsonResponse({ ok: false, error: "missing_message" }, 400);
+        }
+        const threadTs = asNonEmptyString(edited.thread_ts) ?? msgTs;
+        const userId =
+          asNonEmptyString(edited.user) ??
+          asNonEmptyString(edited.bot_id) ??
+          "unknown";
+        const isBot = asNonEmptyString(edited.bot_id) !== null;
+        normalized = {
+          channel: externalChannel,
+          thread: `${options.syncKey}:${slackChannelId}:${threadTs}`,
+          subthread: null,
+          kind: "edited",
+          message: msgTs,
+          text: asString(edited.text) ?? "",
+          author: makeSlackAuthor(options.syncKey, userId, isBot),
+        };
+        eventId = slackEventId
+          ? `${options.syncKey}:slack:${slackEventId}`
+          : `${options.syncKey}:slack:${slackChannelId}:${msgTs}:edited`;
+      } else if (subtype === "message_deleted") {
+        const deletedTs = asNonEmptyString(rawEvent.deleted_ts);
+        if (deletedTs === null) {
+          return jsonResponse({ ok: false, error: "missing_deleted_ts" }, 400);
+        }
+        const prev = isRecord(rawEvent.previous_message)
+          ? rawEvent.previous_message
+          : null;
+        const threadTs =
+          (prev ? asNonEmptyString(prev.thread_ts) : null) ?? deletedTs;
+        normalized = {
+          channel: externalChannel,
+          thread: `${options.syncKey}:${slackChannelId}:${threadTs}`,
+          subthread: null,
+          kind: "deleted",
+          message: deletedTs,
+        };
+        eventId = slackEventId
+          ? `${options.syncKey}:slack:${slackEventId}`
+          : `${options.syncKey}:slack:${slackChannelId}:${deletedTs}:deleted`;
+      } else {
+        if (
+          subtype !== null &&
+          subtype !== "bot_message" &&
+          !ALLOWED_SLACK_MESSAGE_SUBTYPES.has(subtype)
+        ) {
+          return jsonResponse({
+            ok: true,
+            ignored: true,
+            reason: "unsupported_subtype",
+            subtype,
+          });
+        }
+        const ts = asNonEmptyString(rawEvent.ts);
+        if (ts === null) {
+          return jsonResponse({ ok: false, error: "missing_ts" }, 400);
+        }
+        const threadTs = asNonEmptyString(rawEvent.thread_ts) ?? ts;
+        const userId =
+          asNonEmptyString(rawEvent.user) ??
+          asNonEmptyString(rawEvent.bot_id) ??
+          "unknown";
+        const isBot =
+          subtype === "bot_message" ||
+          asNonEmptyString(rawEvent.bot_id) !== null;
+        normalized = {
+          channel: externalChannel,
+          thread: `${options.syncKey}:${slackChannelId}:${threadTs}`,
+          subthread: null,
+          kind: "message",
+          message: ts,
+          isRoot: threadTs === ts,
+          text: asString(rawEvent.text) ?? "",
+          context: null,
+          author: makeSlackAuthor(options.syncKey, userId, isBot),
+        };
+        // Key on channel + ts (not Slack's per-event event_id) so dual `message`
+        // + `app_mention` deliveries for the same Slack post deduplicate cleanly.
+        eventId = `${options.syncKey}:slack:${slackChannelId}:${ts}`;
+      }
+
+      importLabels = {
+        "slack.channel": slackChannelId,
+        "slack.event": eventType,
+      };
+    } else if (
+      eventType === "reaction_added" ||
+      eventType === "reaction_removed"
+    ) {
+      const item = isRecord(rawEvent.item) ? rawEvent.item : null;
+      const itemType = item ? asNonEmptyString(item.type) : null;
+      if (!item || itemType !== "message") {
+        return jsonResponse({
+          ok: true,
+          ignored: true,
+          reason: "unsupported_reaction_item",
+        });
+      }
+      slackChannelId = asNonEmptyString(item.channel);
+      const itemTs = asNonEmptyString(item.ts);
+      const emoji = asNonEmptyString(rawEvent.reaction);
+      if (slackChannelId === null || itemTs === null || emoji === null) {
+        return jsonResponse({ ok: false, error: "invalid_reaction" }, 400);
+      }
+      const userId = asNonEmptyString(rawEvent.user) ?? "unknown";
+      const externalChannel = `${options.syncKey}:${slackChannelId}`;
+
+      normalized = {
+        channel: externalChannel,
+        thread: `${options.syncKey}:${slackChannelId}:${itemTs}`,
+        subthread: null,
+        kind: "reaction",
+        message: itemTs,
+        emoji,
+        added: eventType === "reaction_added",
+        author: makeSlackAuthor(options.syncKey, userId),
+      };
+      reactionTargetPostId = `${options.syncKey}:slack:${slackChannelId}:${itemTs}`;
+      eventId = slackEventId
+        ? `${options.syncKey}:slack:${slackEventId}`
+        : `${options.syncKey}:slack:${slackChannelId}:${itemTs}:${eventType}:${emoji}:${userId}`;
+      importLabels = {
+        "slack.channel": slackChannelId,
+        "slack.event": eventType,
+      };
+    } else {
+      return jsonResponse({
+        ok: true,
+        ignored: true,
+        reason: "unsupported_event",
+        event: eventType,
+      });
+    }
+
+    const mapped = resolveChannelMap(
+      options.channelForSlackChannel,
+      slackChannelId,
+      parsed,
+    );
+    if ((mapped.configured || mode === "import") && mapped.channel === null) {
+      return jsonResponse({
+        ok: true,
+        ignored: true,
+        reason: "unmapped_channel",
+        slackChannel: slackChannelId,
+      });
+    }
+
+    const delivered = await deliverSyncEvent({
+      board: options.board,
+      syncKey: options.syncKey,
+      platform: "slack",
+      mode,
+      autoRegister,
+      boardChannel: mapped.channel,
+      eventId,
+      event: normalized,
+      raw: parsed,
+      importLabels,
+      reactionTargetPostId,
+    });
+
+    return jsonResponse({
+      ok: true,
+      event: eventType,
+      slackChannel: slackChannelId,
+      ...delivered,
+    });
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Linear Webhook Handler
+// ---------------------------------------------------------------------------
+
+export interface LinearWebhookHandlerOptions {
+  secret: string;
+  board: Board;
+  syncKey: string;
+  /**
+   * Maps a Linear team key (e.g. `"ENG"`) or team ID to a Boardwalk channel name
+   * (or `null`/`undefined` to ignore).
+   */
+  channelForTeam?:
+    | Record<string, string>
+    | ((
+        teamKey: string,
+        payload: Record<string, unknown>,
+      ) => string | null | undefined);
+  /** `"inbox"` (default) calls `board.inboxPush`; `"import"` calls `board.syncImport`. */
+  mode?: SyncDeliveryMode;
+  /** Ignore events authored by Linear application/integration bot actors (default `false`). */
+  ignoreBots?: boolean;
+  /** Ignore events authored by this Linear actor/user ID (prevents echo loops). */
+  botUserId?: string;
+  /** Replay window tolerance in seconds for `webhookTimestamp` (default `300`). */
+  toleranceSeconds?: number;
+  /** Optional clock override in ms for deterministic tests. */
+  now?: () => number;
+  /** Auto-register `{ key: syncKey, platform: "linear" }` in `"import"` mode (default `true`). */
+  autoRegister?: boolean;
+  /** Maximum accepted webhook body size in bytes (default `1_048_576` = 1 MiB). */
+  maxBodyBytes?: number;
+}
+
+function parseLinearAuthor(
+  syncKey: string,
+  payload: Record<string, unknown>,
+  fallbackUser?: unknown,
+): { author: NormalizedAuthor; actorId: string | null } {
+  const actor = isRecord(payload.actor)
+    ? payload.actor
+    : isRecord(fallbackUser)
+      ? fallbackUser
+      : {};
+  const rawId = asNonEmptyString(actor.id);
+  const id = rawId ?? "unknown";
+  const name =
+    asNonEmptyString(actor.name) ?? asNonEmptyString(actor.email) ?? id;
+  const email = asNonEmptyString(actor.email);
+  const handle =
+    asNonEmptyString(actor.displayName) ??
+    (email ? (email.split("@")[0] ?? name) : name);
+  const avatar = asNonEmptyString(actor.avatarUrl);
+  const actorType = asNonEmptyString(actor.type);
+  const isBot = actorType === "application" || actorType === "integration";
+
+  return {
+    actorId: rawId,
+    author: {
+      id: `${syncKey}:user:${id}`,
+      handle,
+      name,
+      avatar,
+      isBot,
+    },
+  };
+}
+
+function resolveLinearTeamKey(data: Record<string, unknown>): string {
+  const team = isRecord(data.team) ? data.team : null;
+  const teamKey = team ? asNonEmptyString(team.key) : null;
+  if (teamKey) return teamKey;
+
+  const identifier = asNonEmptyString(data.identifier);
+  if (identifier && identifier.includes("-")) {
+    const prefix = identifier.split("-")[0]?.trim();
+    if (prefix) return prefix;
+  }
+
+  const nestedIssue = isRecord(data.issue) ? data.issue : null;
+  if (nestedIssue) {
+    const nestedTeam = isRecord(nestedIssue.team) ? nestedIssue.team : null;
+    const nestedTeamKey = nestedTeam ? asNonEmptyString(nestedTeam.key) : null;
+    if (nestedTeamKey) return nestedTeamKey;
+    const nestedIdentifier = asNonEmptyString(nestedIssue.identifier);
+    if (nestedIdentifier && nestedIdentifier.includes("-")) {
+      const prefix = nestedIdentifier.split("-")[0]?.trim();
+      if (prefix) return prefix;
+    }
+    const nestedTeamId = asNonEmptyString(nestedIssue.teamId);
+    if (nestedTeamId) return nestedTeamId;
+  }
+
+  return asNonEmptyString(data.teamId) ?? "linear";
+}
+
+function isLinearTimestampFresh(
+  webhookTimestamp: number | null,
+  nowMs: number,
+  toleranceSeconds: number,
+): boolean {
+  if (
+    webhookTimestamp === null ||
+    !Number.isFinite(nowMs) ||
+    !Number.isFinite(toleranceSeconds) ||
+    toleranceSeconds < 0
+  ) {
+    return false;
+  }
+  return Math.abs(nowMs - webhookTimestamp) <= toleranceSeconds * 1000;
+}
+
+/**
+ * Creates a Cloudflare Worker `fetch` handler for Linear webhooks
+ * (`Issue` and `Comment` for `create`/`update`/`remove`).
+ */
+export function createLinearWebhookHandler(
+  options: LinearWebhookHandlerOptions,
+): WebhookFetchHandler {
+  const mode = options.mode ?? "inbox";
+  const ignoreBots = options.ignoreBots ?? false;
+  const autoRegister = options.autoRegister ?? true;
+  const toleranceSeconds =
+    options.toleranceSeconds ?? DEFAULT_LINEAR_TOLERANCE_SECONDS;
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_WEBHOOK_BODY_MAX_BYTES;
+
+  return async (request: Request): Promise<Response> => {
+    if (request.method !== "POST") {
+      return jsonResponse({ ok: false, error: "method_not_allowed" }, 405, {
+        allow: "POST",
+      });
+    }
+
+    const signature = request.headers.get("linear-signature");
+    if (!hasValidLinearSignatureFormat(signature)) {
+      await request.body?.cancel().catch(() => undefined);
+      return jsonResponse({ ok: false, error: "invalid_signature" }, 401);
+    }
+
+    const bodyRead = await readBoundedBody(request, maxBodyBytes);
+    if (!bodyRead.ok) {
+      return bodyRead.response;
+    }
+
+    const valid = await verifyLinearSignature(
+      options.secret,
+      bodyRead.bytes,
+      signature,
+    );
+    if (!valid) {
+      return jsonResponse({ ok: false, error: "invalid_signature" }, 401);
+    }
+
+    const decoded = decodeUtf8JsonObject(bodyRead.bytes);
+    if (!decoded.ok) {
+      return decoded.response;
+    }
+    const parsed = decoded.value;
+
+    const webhookTs = asNumber(parsed.webhookTimestamp);
+    const nowMs = options.now?.() ?? Date.now();
+    if (!isLinearTimestampFresh(webhookTs, nowMs, toleranceSeconds)) {
+      return jsonResponse({ ok: false, error: "invalid_timestamp" }, 401);
+    }
+
+    const entityType = asNonEmptyString(parsed.type);
+    const action = asNonEmptyString(parsed.action);
+    if (
+      (entityType !== "Issue" && entityType !== "Comment") ||
+      (action !== "create" && action !== "update" && action !== "remove")
+    ) {
+      return jsonResponse({
+        ok: true,
+        ignored: true,
+        reason: "unsupported_event",
+        type: entityType,
+        action,
+      });
+    }
+
+    const data = isRecord(parsed.data) ? parsed.data : null;
+    if (data === null) {
+      return jsonResponse({ ok: false, error: "missing_data" }, 400);
+    }
+
+    const teamKey = resolveLinearTeamKey(data);
+    const bodyHash = (await sha256Hex(bodyRead.bytes)).slice(0, 32);
+    const externalChannel = `${options.syncKey}:${teamKey}`;
+
+    let issueId: string | null;
+    let normalized: NormalizedEvent;
+    let eventId: string;
+    let importLabels: Record<string, string>;
+
+    if (entityType === "Issue") {
+      issueId = asNonEmptyString(data.id);
+      if (issueId === null) {
+        return jsonResponse({ ok: false, error: "missing_issue_id" }, 400);
+      }
+
+      const actorMeta = parseLinearAuthor(
+        options.syncKey,
+        parsed,
+        data.creator,
+      );
+      if (
+        (options.botUserId !== undefined &&
+          actorMeta.actorId === options.botUserId) ||
+        (ignoreBots && actorMeta.author.isBot)
+      ) {
+        return jsonResponse({ ok: true, ignored: true, reason: "bot_event" });
+      }
+
+      const identifier = asNonEmptyString(data.identifier);
+      const title = asNonEmptyString(data.title) ?? identifier ?? issueId;
+      const url = asNonEmptyString(data.url) ?? asNonEmptyString(parsed.url);
+      const description = asString(data.description);
+      const stateObj = isRecord(data.state) ? data.state : null;
+      const stateName = stateObj ? asNonEmptyString(stateObj.name) : null;
+
+      // Key thread globally on issueId (without teamKey) so moving an issue
+      // between Linear teams preserves thread continuity.
+      const externalThread = `${options.syncKey}:issue:${issueId}`;
+
+      const issueLabels: Record<string, string> = {
+        "linear.team": teamKey,
+        "linear.issue_id": issueId,
+        ...(identifier ? { "linear.identifier": identifier } : {}),
+        ...(stateName ? { "linear.state": stateName } : {}),
+      };
+
+      if (action === "remove") {
+        normalized = {
+          channel: externalChannel,
+          thread: externalThread,
+          subthread: null,
+          kind: "deleted",
+          // Match the root origin.message created on Issue `create`.
+          message: `root:${externalThread}`,
+        };
+      } else {
+        const updatedFrom = isRecord(parsed.updatedFrom)
+          ? parsed.updatedFrom
+          : null;
+        const stateChanged =
+          action === "update" &&
+          updatedFrom !== null &&
+          (Object.hasOwn(updatedFrom, "stateId") ||
+            Object.hasOwn(updatedFrom, "state"));
+        const textChanged =
+          action === "update" &&
+          (updatedFrom === null ||
+            Object.hasOwn(updatedFrom, "title") ||
+            Object.hasOwn(updatedFrom, "description"));
+
+        const replyText =
+          action === "update" && stateChanged && stateName
+            ? `Linear issue ${identifier ?? issueId} updated (state: ${stateName})`
+            : null;
+
+        normalized = {
+          channel: externalChannel,
+          thread: externalThread,
+          kind: "lifecycle",
+          type: action === "create" ? "issue.created" : "issue.updated",
+          title: identifier ? `${identifier}: ${title}` : title,
+          url,
+          body: description,
+          labels: issueLabels,
+          unset: [],
+          reply: replyText,
+          createRoot: action === "create",
+          ...(textChanged ? { retitled: true } : {}),
+          author: actorMeta.author,
+        };
+      }
+
+      eventId = `${options.syncKey}:linear:issue:${action}:${bodyHash}`;
+      importLabels = issueLabels;
+    } else {
+      // Comment
+      const commentId = asNonEmptyString(data.id);
+      const nestedIssue = isRecord(data.issue) ? data.issue : null;
+      issueId =
+        asNonEmptyString(data.issueId) ??
+        (nestedIssue ? asNonEmptyString(nestedIssue.id) : null);
+      if (commentId === null || issueId === null) {
+        return jsonResponse({ ok: false, error: "missing_comment_ids" }, 400);
+      }
+
+      const actorMeta = parseLinearAuthor(options.syncKey, parsed, data.user);
+      if (
+        (options.botUserId !== undefined &&
+          actorMeta.actorId === options.botUserId) ||
+        (ignoreBots && actorMeta.author.isBot)
+      ) {
+        return jsonResponse({ ok: true, ignored: true, reason: "bot_event" });
+      }
+
+      const body = asString(data.body) ?? "";
+      const externalThread = `${options.syncKey}:issue:${issueId}`;
+      const externalMessage = `comment:${commentId}`;
+
+      if (action === "remove") {
+        normalized = {
+          channel: externalChannel,
+          thread: externalThread,
+          subthread: null,
+          kind: "deleted",
+          message: externalMessage,
+        };
+      } else if (action === "update") {
+        normalized = {
+          channel: externalChannel,
+          thread: externalThread,
+          subthread: null,
+          kind: "edited",
+          message: externalMessage,
+          text: body,
+          author: actorMeta.author,
+        };
+      } else {
+        normalized = {
+          channel: externalChannel,
+          thread: externalThread,
+          subthread: null,
+          kind: "message",
+          message: externalMessage,
+          isRoot: false,
+          text: body,
+          context: null,
+          author: actorMeta.author,
+        };
+      }
+
+      eventId = `${options.syncKey}:linear:comment:${action}:${bodyHash}`;
+      importLabels = {
+        "linear.team": teamKey,
+        "linear.issue_id": issueId,
+        "linear.comment_id": commentId,
+      };
+    }
+
+    const mapped = resolveChannelMap(options.channelForTeam, teamKey, parsed);
+    if ((mapped.configured || mode === "import") && mapped.channel === null) {
+      let allowExistingSyncedThread = false;
+      if (mode === "import") {
+        const existing = await options.board.syncFind({
+          thread: normalized.thread,
+        });
+        allowExistingSyncedThread = existing.thread !== null;
+      }
+      if (!allowExistingSyncedThread) {
+        return jsonResponse({
+          ok: true,
+          ignored: true,
+          reason: "unmapped_channel",
+          team: teamKey,
+        });
+      }
+    }
+
+    const delivered = await deliverSyncEvent({
+      board: options.board,
+      syncKey: options.syncKey,
+      platform: "linear",
+      mode,
+      autoRegister,
+      boardChannel: mapped.channel,
+      eventId,
+      event: normalized,
+      raw: parsed,
+      importLabels,
+    });
+
+    return jsonResponse({
+      ok: true,
+      type: entityType,
+      action,
+      team: teamKey,
+      ...delivered,
+    });
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Composable Cloudflare Worker Webhook Sub-Router
+// ---------------------------------------------------------------------------
+
+export interface SyncWebhookRouterOptions {
+  /** Base path prefix for webhook endpoints (default `"/webhooks"`). */
+  basePath?: string;
+  github?: WebhookFetchHandler | GitHubWebhookHandlerOptions;
+  githubProjects?: WebhookFetchHandler | GitHubProjectsWebhookOptions;
+  slack?: WebhookFetchHandler | SlackWebhookHandlerOptions;
+  linear?: WebhookFetchHandler | LinearWebhookHandlerOptions;
+}
+
+export type SyncWebhookRouter = (request: Request) => Promise<Response | null>;
+
+function normalizeBasePath(basePath: string | undefined): string {
+  const raw = (basePath ?? DEFAULT_ROUTER_BASE_PATH).trim();
+  if (raw === "" || raw === "/") return "";
+  const withLeading = raw.startsWith("/") ? raw : `/${raw}`;
+  return withLeading.endsWith("/") ? withLeading.slice(0, -1) : withLeading;
+}
+
+function normalizePathname(pathname: string): string {
+  if (pathname.length > 1 && pathname.endsWith("/")) {
+    return pathname.slice(0, -1);
+  }
+  return pathname;
+}
+
+/**
+ * Creates a composable Cloudflare Worker sub-router serving:
+ * - `<basePath>/github`
+ * - `<basePath>/github-projects`
+ * - `<basePath>/slack`
+ * - `<basePath>/linear`
+ *
+ * Batch-registers configured import-mode sync keys per `Board` before routing,
+ * and returns `null` for non-matching paths or unconfigured routes so it
+ * composes directly inside any Worker `fetch()` handler.
+ */
+export function createSyncWebhookRouter(
+  options: SyncWebhookRouterOptions,
+): SyncWebhookRouter {
+  const basePath = normalizeBasePath(options.basePath);
+  const routes = new Map<string, WebhookFetchHandler>();
+  const batchRegistrations = new Map<Board, SyncEntrySpec[]>();
+
+  const collectRegistration = (
+    board: Board,
+    spec: SyncEntrySpec,
+    mode: SyncDeliveryMode | undefined,
+    autoRegister: boolean | undefined,
+  ): void => {
+    if (mode !== "import" || autoRegister === false) return;
+    const list = batchRegistrations.get(board) ?? [];
+    list.push(spec);
+    batchRegistrations.set(board, list);
+  };
+
+  if (options.github) {
+    if (typeof options.github !== "function") {
+      collectRegistration(
+        options.github.board,
+        { key: options.github.syncKey, platform: "github" },
+        options.github.mode,
+        options.github.autoRegister,
+      );
+    }
+    routes.set(
+      `${basePath}/github`,
+      typeof options.github === "function"
+        ? options.github
+        : createGitHubWebhookHandler(options.github),
+    );
+  }
+  if (options.githubProjects) {
+    routes.set(
+      `${basePath}/github-projects`,
+      typeof options.githubProjects === "function"
+        ? options.githubProjects
+        : createGitHubProjectsWebhookHandler(options.githubProjects),
+    );
+  }
+  if (options.slack) {
+    if (typeof options.slack !== "function") {
+      collectRegistration(
+        options.slack.board,
+        { key: options.slack.syncKey, platform: "slack" },
+        options.slack.mode,
+        options.slack.autoRegister,
+      );
+    }
+    routes.set(
+      `${basePath}/slack`,
+      typeof options.slack === "function"
+        ? options.slack
+        : createSlackWebhookHandler(options.slack),
+    );
+  }
+  if (options.linear) {
+    if (typeof options.linear !== "function") {
+      collectRegistration(
+        options.linear.board,
+        { key: options.linear.syncKey, platform: "linear" },
+        options.linear.mode,
+        options.linear.autoRegister,
+      );
+    }
+    routes.set(
+      `${basePath}/linear`,
+      typeof options.linear === "function"
+        ? options.linear
+        : createLinearWebhookHandler(options.linear),
+    );
+  }
+
+  let registeredBatch = false;
+
+  return async (request: Request): Promise<Response | null> => {
+    const pathname = normalizePathname(new URL(request.url).pathname);
+    const handler = routes.get(pathname);
+    if (!handler) {
+      return null;
+    }
+    if (!registeredBatch && batchRegistrations.size > 0) {
+      for (const [targetBoard, specs] of batchRegistrations) {
+        await ensureSyncEntriesRegistered(targetBoard, specs);
+      }
+      registeredBatch = true;
+    }
+    return handler(request);
+  };
+}

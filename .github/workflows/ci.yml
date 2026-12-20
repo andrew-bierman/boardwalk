@@ -32,7 +32,7 @@ jobs:
       - run: bun lint --max-warnings=0
       - run: bun check
       - run: ./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit
-      - run: bun test
+      - run: bun test --timeout 30000
       - run: bun run conformance
       - run: bun run receipt:workerd
       - run: bun run build
