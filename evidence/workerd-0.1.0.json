@@ -1,8 +1,8 @@
 {
   "backend": "boardwalk-cf",
   "suite": "scripts/receipt-workerd.ts",
-  "startedAt": "2026-12-20T04:04:05.277Z",
-  "finishedAt": "2026-12-20T04:04:45.523Z",
+  "startedAt": "2026-12-20T04:17:48.065Z",
+  "finishedAt": "2026-12-20T04:19:03.783Z",
   "ok": true,
   "checks": [
     {

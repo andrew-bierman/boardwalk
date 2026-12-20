@@ -10,6 +10,7 @@
  * author (a profile owns only what it wrote as itself; the principal behind it
  * owns what its profiles wrote).
  */
+import { Buffer } from "node:buffer";
 import {
   HttpError,
   type BoardBinding,
@@ -540,9 +541,7 @@ export function createThreadsRoutes(
           if (readable) entry.visible = true;
         }
       }
-      if (!seen.has(identity.actorId)) {
-        seen.set(identity.actorId, { card: identity.card, visible: true });
-      } else if (!identity.access.readsAll) {
+      if (seen.has(identity.actorId)) {
         seen.get(identity.actorId)!.visible = true;
       }
 
@@ -620,13 +619,20 @@ export function createThreadsRoutes(
       }
       if (query.after !== undefined) {
         let afterId: string | null = null;
-        try {
-          const decoded = Buffer.from(query.after, "base64url").toString(
-            "utf8",
-          );
-          if (decoded.length > 0) afterId = decoded;
-        } catch {
-          afterId = null;
+        if (/^[A-Za-z0-9_-]+$/.test(query.after)) {
+          try {
+            const decoded = Buffer.from(query.after, "base64url").toString(
+              "utf8",
+            );
+            if (
+              decoded.length > 0 &&
+              Buffer.from(decoded, "utf8").toString("base64url") === query.after
+            ) {
+              afterId = decoded;
+            }
+          } catch {
+            afterId = null;
+          }
         }
         const pos =
           afterId === null ? -1 : all.findIndex((item) => item.id === afterId);
@@ -997,8 +1003,6 @@ export function createThreadsRoutes(
       }
       const entry = readableMessage(identity, input.id);
       ensurePermission(identity, "label", entry.channel);
-      if (entry.deleted)
-        throw badRequest("message was deleted", "message_deleted");
       const touchedLabels = [
         ...Object.keys(input.set ?? {}),
         ...(input.unset ?? []),
@@ -1008,6 +1012,8 @@ export function createThreadsRoutes(
           `only the author can change a message's labels under ${AUTHOR_LABEL_PREFIX}`,
         );
       }
+      if (entry.deleted)
+        throw badRequest("message was deleted", "message_deleted");
       const written = store.setLabels(input.id, {
         set: input.set,
         unset: input.unset,

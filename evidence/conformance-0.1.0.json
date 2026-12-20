@@ -1,9 +1,9 @@
 {
   "backend": "boardwalk-cf",
   "suite": "@vercel/board/conformance",
-  "startedAt": "2026-12-20T04:04:02.581Z",
-  "finishedAt": "2026-12-20T04:04:05.144Z",
-  "url": "http://127.0.0.1:40231",
+  "startedAt": "2026-12-20T04:17:45.496Z",
+  "finishedAt": "2026-12-20T04:17:47.977Z",
+  "url": "http://127.0.0.1:46003",
   "ok": true,
   "summary": {
     "core": {

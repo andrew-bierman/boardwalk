@@ -38,6 +38,7 @@ import {
   redactTombstone,
 } from "../model/messages.ts";
 import {
+  actorParts,
   canClaimAssigned,
   isOrUnder,
   matchesActorFilter,
@@ -675,14 +676,26 @@ export function createTasksRoutes(
           if (!matched) continue;
         }
         if (query.for !== undefined) {
+          let forHandle: string | undefined;
+          if (task.for !== null) {
+            forHandle =
+              (root.by.actor === task.for ? root.author?.handle : undefined) ??
+              knownHandles.get(task.for);
+            if (forHandle === undefined) {
+              const parts = actorParts(task.for);
+              if (parts.profile !== null) {
+                const principalHandle = knownHandles.get(parts.principal);
+                if (principalHandle !== undefined) {
+                  forHandle = `${principalHandle}/${parts.profile}`;
+                }
+              }
+            }
+          }
           const matched =
             task.for !== null &&
             matchesActorFilter(query.for, {
               id: task.for,
-              handle:
-                (root.by.actor === task.for
-                  ? root.author?.handle
-                  : undefined) ?? knownHandles.get(task.for),
+              handle: forHandle,
             });
           if (!matched) continue;
         }
@@ -757,6 +770,13 @@ export function createTasksRoutes(
         const target = store.getMessage(input.re);
         if (!target.ok) throw messageNotFound(input.re);
         ensureReadable(identity, target.value.channel, input.re);
+        ensurePermission(identity, "label", target.value.channel);
+        if (target.value.re !== null) {
+          throw badRequest("only a thread's root can become a task");
+        }
+        if (target.value.deleted) {
+          throw badRequest("message was deleted", "message_deleted");
+        }
         if (target.value.task !== undefined) {
           throw conflictError(
             "already_a_task",
@@ -771,6 +791,16 @@ export function createTasksRoutes(
           target.value.id,
         );
         const forWho = ensureFor(input.for ?? null, identity.principalId);
+        if (
+          claiming &&
+          forWho !== null &&
+          !canClaimAssigned(identity.actorId, forWho)
+        ) {
+          throw conflictError(
+            "task_assigned",
+            "the task is assigned to another actor",
+          );
+        }
         const leaseSeconds = claiming ? leaseOrThrow(input.lease) : 0;
         if (claiming) {
           for (const ref of needs) {
@@ -807,12 +837,25 @@ export function createTasksRoutes(
       const channel = ensureChannel(input.channel);
       const text = ensureText(input.text);
       ensurePermission(identity, "post", channel);
+      if (Object.keys(input.labels ?? {}).length > 0) {
+        ensurePermission(identity, "label", channel);
+      }
       const guarded = labelApi.guardCallerLabels(input.labels ?? {});
       if (!guarded.ok) throw labelRefusal(guarded.error);
       const claiming = input.claim === true;
       if (claiming) ensureClaimPermission(identity, channel);
       const needs = checkedNeeds(identity, input.needs ?? [], null);
       const forWho = ensureFor(input.for ?? null, identity.principalId);
+      if (
+        claiming &&
+        forWho !== null &&
+        !canClaimAssigned(identity.actorId, forWho)
+      ) {
+        throw conflictError(
+          "task_assigned",
+          "the task is assigned to another actor",
+        );
+      }
       const leaseSeconds = claiming ? leaseOrThrow(input.lease) : 0;
       // A claim lands in the same write or not at all: a task that would
       // wait for what it needs can't be claimed, so nothing is made.
@@ -890,6 +933,9 @@ export function createTasksRoutes(
       const channel = ensureChannel(input.channel);
       ensurePermission(identity, "post", channel);
       const plan = input.tasks;
+      if (plan.some((entry) => Object.keys(entry.labels ?? {}).length > 0)) {
+        ensurePermission(identity, "label", channel);
+      }
       if (plan.length === 0)
         throw badRequest("a batch makes at least one task");
       if (plan.length > TASK_BATCH_MAX) {

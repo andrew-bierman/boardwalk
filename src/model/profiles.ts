@@ -123,9 +123,9 @@ export function matchesActorFilter(
 
 const FENCED_CODE = /```[\s\S]*?```/g;
 const INLINE_CODE = /`[^`\n]*`/g;
-const EXACT_MENTION = /@\[([^\]\s]+)\]/g;
+const EXACT_MENTION = /(?<![\w@.-])@\[([^\]\s]+)\]/g;
 const HANDLE_MENTION =
-  /(?<![\w@.-])@([a-z0-9](?:[a-z0-9._-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)*)(?!:\S|[a-z0-9._-])/gi;
+  /(?<![\w@.-])@([a-z0-9](?:[a-z0-9._-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)*)(?!:\S|[a-z0-9_/-]|\.(?=[a-z0-9]))/gi;
 
 /** Extracts normalized mention terms (actor IDs as written, handles lowercased) from prose outside code spans. */
 export function extractMentionTerms(text: string): string[] {
@@ -172,8 +172,11 @@ export function matchesMentionFilter(
 
   for (const actor of knownActors) {
     const actorHandle = actor.handle.toLowerCase();
+    const normalizedId = actor.id.includes(":")
+      ? actor.id
+      : actor.id.toLowerCase();
     if (actor.id === name || actorHandle === lower) {
-      directTerms.add(actor.id);
+      directTerms.add(normalizedId);
       directTerms.add(actorHandle);
       if (under) {
         const p = underPrefix(actor.id);
@@ -182,7 +185,7 @@ export function matchesMentionFilter(
       }
     } else if (under) {
       if (isOrUnder(name, actor.id) || actorHandle.startsWith(`${lower}/`)) {
-        directTerms.add(actor.id);
+        directTerms.add(normalizedId);
         directTerms.add(actorHandle);
       }
     }

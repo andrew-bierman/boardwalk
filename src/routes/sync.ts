@@ -490,17 +490,16 @@ export function createSyncRoutes(
         if (!written.ok) throw storeRefusalToError(written.refusal);
         store.refreshActor(authorBlob);
         if (body.mentioned && body.mentioned.length > 0) {
-          store.recordMentionedActors(
-            channel,
-            body.mentioned.map((user) => ({
-              by: {
-                actor: `${identity.principalId}+${user.id}`,
-                principal: identity.principalId,
-                profile: user.id,
-              },
-              view: externalCard(identity, user, entry.platform),
-            })),
-          );
+          const mentionedBlobs = body.mentioned.map((user) => ({
+            by: {
+              actor: `${identity.principalId}+${user.id}`,
+              principal: identity.principalId,
+              profile: user.id,
+            },
+            view: externalCard(identity, user, entry.platform),
+          }));
+          store.recordMentionedActors(channel, mentionedBlobs);
+          for (const blob of mentionedBlobs) store.refreshActor(blob);
         }
         if (origin !== null && origin.message !== undefined) {
           sync.recordImport({
@@ -548,23 +547,21 @@ export function createSyncRoutes(
           text: text!,
           ...(revision !== undefined ? { revision } : {}),
           actor: actorId,
-          author: authorBlob,
         });
         if (written.ok) {
           store.refreshActor(authorBlob);
         }
         if (written.ok && body.mentioned && body.mentioned.length > 0) {
-          store.recordMentionedActors(
-            read.value.channel,
-            body.mentioned.map((user) => ({
-              by: {
-                actor: `${identity.principalId}+${user.id}`,
-                principal: identity.principalId,
-                profile: user.id,
-              },
-              view: externalCard(identity, user, entry.platform),
-            })),
-          );
+          const mentionedBlobs = body.mentioned.map((user) => ({
+            by: {
+              actor: `${identity.principalId}+${user.id}`,
+              principal: identity.principalId,
+              profile: user.id,
+            },
+            view: externalCard(identity, user, entry.platform),
+          }));
+          store.recordMentionedActors(read.value.channel, mentionedBlobs);
+          for (const blob of mentionedBlobs) store.refreshActor(blob);
         }
         return { message: written.ok ? String(id) : null };
       }

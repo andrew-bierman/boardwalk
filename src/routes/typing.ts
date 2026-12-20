@@ -9,12 +9,16 @@ import {
 } from "@vercel/board";
 import { FULL_ACCESS, parseCan, type Access } from "@vercel/board/access";
 import { createHash } from "node:crypto";
+import { redactTombstone } from "../model/messages.ts";
 import type { BoardStore } from "../store/store.ts";
 
-const TYPING_LEASE_DEFAULT_S = 10;
+const TYPING_LEASE_DEFAULT_S = 120;
 const TYPING_LEASE_MAX_S = 120;
 const TYPING_WAIT_MAX_S = 300;
-const TYPING_STATUS_MAX = 120;
+const TYPING_STATUS_MAX = 50;
+const MAX_TYPING_ENTRIES = 1000;
+const MAX_TYPING_WAITERS = 64;
+const SATURATED_RETRY_AFTER_S = 2;
 
 interface TypingEntry {
   thread: string;
@@ -88,8 +92,9 @@ function typingCursor(typing: readonly TypingView[]): string {
 
 /**
  * Ephemeral per-DO typing indicator tracker supporting `POST /messages/:id/typing`
- * (with bounded lease and auto-clear on post) and `GET /typing` (oldest-first,
- * channel-filtered, long-pollable on start, status change, clear, and lease expiry).
+ * (with bounded integer leases up to 120s and auto-clear on post) and `GET /typing`
+ * (oldest-first, channel-filtered, long-pollable on start, status change, clear,
+ * channel rename, thread deletion, and lease expiry).
  */
 export function createTypingTracker(
   store: BoardStore,
@@ -119,6 +124,19 @@ export function createTypingTracker(
     }
   };
 
+  // Wake long-pollers when a channel is renamed or a thread root is deleted.
+  store.onCommit((seqs) => {
+    if (kept.size === 0 || seqs.length === 0) return;
+    const first = Math.min(...seqs);
+    const rows = store.eventsAfter(first - 1, seqs.length);
+    for (const row of rows) {
+      if (row.type === "channel.renamed" || row.type === "message.deleted") {
+        changed();
+        return;
+      }
+    }
+  });
+
   const clearOnPost = (thread: string, actorId: string): void => {
     if (kept.delete(keyOf(thread, actorId))) changed();
   };
@@ -130,30 +148,43 @@ export function createTypingTracker(
     expire(Date.now());
     const readVersion = version;
     const entries = [...kept.values()].sort((a, b) => a.since - b.since);
-    const typing: TypingView[] = entries.map((entry) => {
-      // Refresh channel in case the channel was renamed after typing started.
-      const current = store.getMessage(entry.thread);
-      const channel = current.ok ? current.value.channel : entry.channel;
-      return {
+    const states = store.getThreadStates(entries.map((e) => e.thread));
+    const typing: TypingView[] = [];
+    for (const entry of entries) {
+      const state = states.get(entry.thread);
+      if (state !== undefined && state.deleted) continue;
+      typing.push({
         thread: entry.thread,
-        channel,
+        channel: state?.channel ?? entry.channel,
         actor: entry.actor,
         ...(entry.status !== undefined ? { status: entry.status } : {}),
-      };
-    });
+      });
+    }
     return {
       typing,
       changed: (ms: number, signal: AbortSignal) =>
-        new Promise<void>((resolve) => {
+        new Promise<void>((resolve, reject) => {
           if (version !== readVersion || ms <= 0 || signal.aborted) {
             resolve();
             return;
           }
+          if (waiting.size >= MAX_TYPING_WAITERS) {
+            reject(
+              new HttpError(
+                503,
+                "events_saturated",
+                "this board is holding as many typing waits as it will",
+                { retryAfter: SATURATED_RETRY_AFTER_S },
+              ),
+            );
+            return;
+          }
           const now = Date.now();
-          const next = Math.min(
-            ms,
-            ...[...kept.values()].map((entry) => entry.until - now),
-          );
+          let next = ms;
+          for (const entry of kept.values()) {
+            const left = entry.until - now;
+            if (left < next) next = left;
+          }
           const done = (): void => {
             clearTimeout(timer);
             signal.removeEventListener("abort", done);
@@ -171,7 +202,11 @@ export function createTypingTracker(
     async typing(caller: Caller, body): Promise<TypingResult> {
       const { access, actor: actorView } = typingCallerOf(caller);
       const read = store.getMessage(body.id);
-      if (!read.ok || !access.readable(read.value.channel)) {
+      if (
+        !read.ok ||
+        read.value.deleted ||
+        !access.readable(read.value.channel)
+      ) {
         throw new HttpError(
           404,
           "message_not_found",
@@ -188,25 +223,37 @@ export function createTypingTracker(
       const lease = body.lease ?? TYPING_LEASE_DEFAULT_S;
       if (
         typeof lease !== "number" ||
-        !Number.isFinite(lease) ||
-        lease <= 0 ||
+        !Number.isInteger(lease) ||
+        lease < 1 ||
         lease > TYPING_LEASE_MAX_S
       ) {
         throw new HttpError(
           400,
           "invalid_request",
-          `lease must be between 1 and ${TYPING_LEASE_MAX_S} seconds`,
+          `lease must be an integer between 1 and ${TYPING_LEASE_MAX_S} seconds`,
         );
       }
+      const trimmedStatus = body.status?.trim();
       const status =
-        body.status !== undefined && body.status.length > 0
-          ? body.status.slice(0, TYPING_STATUS_MAX)
+        trimmedStatus !== undefined && trimmedStatus.length > 0
+          ? trimmedStatus.slice(0, TYPING_STATUS_MAX)
           : undefined;
       const thread = read.value.re ?? read.value.id;
       const now = Date.now();
       expire(now);
       const key = keyOf(thread, actorView.id);
       const before = kept.get(key);
+      if (before === undefined && kept.size >= MAX_TYPING_ENTRIES) {
+        let oldestKey: string | null = null;
+        let oldestSince = Number.POSITIVE_INFINITY;
+        for (const [k, entry] of kept) {
+          if (entry.since < oldestSince) {
+            oldestSince = entry.since;
+            oldestKey = k;
+          }
+        }
+        if (oldestKey !== null) kept.delete(oldestKey);
+      }
       const until = now + lease * 1000;
       kept.set(key, {
         thread,
@@ -233,8 +280,8 @@ export function createTypingTracker(
               })();
         const replies = store.getReplies(thread, { limit: 500 });
         const targets = await bound.typing(
-          [root, ...replies],
-          status ?? undefined,
+          [root, ...replies].map(redactTombstone),
+          status,
         );
         return { targets };
       }

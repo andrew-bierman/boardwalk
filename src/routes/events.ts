@@ -124,9 +124,21 @@ export function accessOf(caller: Caller): Access {
   }
 }
 
-/** Whether the caller may read a journal row: its message's channel, or readsAll for non-message rows. */
-function isReadable(access: Access, message: MessageView | null): boolean {
-  return message === null ? access.readsAll : access.readable(message.channel);
+/** Whether the caller may read a journal row: its message's channel, both renamed paths, or readsAll. */
+function isReadable(
+  access: Access,
+  row: JournalEntry,
+  message: MessageView | null,
+): boolean {
+  if (message !== null) return access.readable(message.channel);
+  if (row.type === "channel.renamed" && isRecord(row.payload)) {
+    const from = row.payload.from;
+    const to = row.payload.to;
+    if (typeof from === "string" && typeof to === "string") {
+      return access.readable(from) && access.readable(to);
+    }
+  }
+  return access.readsAll;
 }
 
 /** The thread an event's payload names, as a ref. */
@@ -152,6 +164,7 @@ function matchesFilters(
   message: MessageView | null,
   input: EventsInput,
   knownActors: ReadonlyArray<{ id: string; handle: string }>,
+  knownHandles: ReadonlyMap<string, string>,
 ): boolean {
   const payload = row.payload;
   if (input.channel !== undefined) {
@@ -165,7 +178,12 @@ function matchesFilters(
   if (input.by !== undefined) {
     const by = writerOf(payload);
     const actorId = by?.actor ?? message?.by.actor ?? null;
-    const handle = message?.author?.handle ?? null;
+    const handle =
+      actorId !== null && message !== null && actorId === message.by.actor
+        ? (message.author?.handle ?? knownHandles.get(actorId) ?? null)
+        : actorId !== null
+          ? (knownHandles.get(actorId) ?? null)
+          : null;
     const matched =
       actorId !== null && matchesActorFilter(input.by, { id: actorId, handle });
     if (!matched) return false;
@@ -343,17 +361,20 @@ export function createEventsRoutes(
     access: Access,
   ): { events: BoardEventView[]; cursor: number; full: boolean } {
     const rows = store.eventsAfter(from, pageSize);
+    const needActors =
+      (input.mentions !== undefined && input.mentions !== "") ||
+      input.by !== undefined;
+    const knownHandles = new Map<string, string>();
+    if (needActors) {
+      for (const entry of store.seenActors()) {
+        if (entry.author.view !== null) {
+          knownHandles.set(entry.author.by.actor, entry.author.view.handle);
+        }
+      }
+    }
     const knownActors =
       input.mentions !== undefined && input.mentions !== ""
-        ? (() => {
-            const byId = new Map<string, string>();
-            for (const entry of store.seenActors()) {
-              if (entry.author.view !== null) {
-                byId.set(entry.author.by.actor, entry.author.view.handle);
-              }
-            }
-            return [...byId.entries()].map(([id, handle]) => ({ id, handle }));
-          })()
+        ? [...knownHandles.entries()].map(([id, handle]) => ({ id, handle }))
         : [];
     const matched: BoardEventView[] = [];
     let cursor = from;
@@ -366,8 +387,8 @@ export function createEventsRoutes(
         read !== null && read.ok ? redactTombstone(read.value) : null,
       );
       if (
-        isReadable(access, message) &&
-        matchesFilters(row, message, input, knownActors)
+        isReadable(access, row, message) &&
+        matchesFilters(row, message, input, knownActors, knownHandles)
       ) {
         matched.push(toEventView(row, message));
       }

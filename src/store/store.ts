@@ -13,6 +13,7 @@ import {
   type ThreadBoundary,
 } from "../model/cursors.ts";
 import { createLabels } from "../model/labels.ts";
+import { isOrUnder } from "../model/profiles.ts";
 import {
   guardJsonBytes,
   messageRef,
@@ -365,7 +366,6 @@ export class BoardStore {
       revision?: number;
       actor: string;
       principal?: string;
-      author?: AuthorBlob;
     },
   ): StoreResult<MessageView> {
     const numeric = parseMessageRef(id);
@@ -385,22 +385,12 @@ export class BoardStore {
         apply: (tx) => {
           if (this.isDeleted(tx.rows, numeric))
             return { ok: false, conflict: NOT_FOUND };
-          if (input.author !== undefined) {
-            tx.run(
-              "UPDATE messages SET text = ?, author = ?, version = version + 1, revision = revision + 1, edited_at = ? WHERE id = ?",
-              input.text,
-              JSON.stringify(input.author),
-              this.now(),
-              numeric,
-            );
-          } else {
-            tx.run(
-              "UPDATE messages SET text = ?, version = version + 1, revision = revision + 1, edited_at = ? WHERE id = ?",
-              input.text,
-              this.now(),
-              numeric,
-            );
-          }
+          tx.run(
+            "UPDATE messages SET text = ?, version = version + 1, revision = revision + 1, edited_at = ? WHERE id = ?",
+            input.text,
+            this.now(),
+            numeric,
+          );
           tx.journal("message.edited", input.actor, {
             id: numeric,
             text: input.text,
@@ -417,7 +407,7 @@ export class BoardStore {
               input.principal !== undefined &&
               input.actor === input.principal &&
               input.principal === record.owner;
-            const isCreatorProfile = input.actor === record.by;
+            const isCreatorProfile = isOrUnder(input.actor, record.by);
             if (!finished && !isOwner && !isCreatorProfile) {
               const reason = "root message edited";
               tx.run(
@@ -1414,6 +1404,9 @@ export class BoardStore {
           );
           const current = this.taskStateName(tx.rows, numeric);
           const met = this.needsMet(tx.rows, numeric);
+          const byActor = input.by?.actor ?? null;
+          const byField: Record<string, JsonValue> =
+            input.by !== undefined ? { by: input.by } : {};
           if (current === "waiting" || current === "ready") {
             const state: TaskStateName = met ? "ready" : "waiting";
             if (state !== current) {
@@ -1425,24 +1418,27 @@ export class BoardStore {
               this.bumpTaskLabel(tx, numeric, state);
             }
             if (needs.length > 0 && met) {
-              tx.journal("task.needs_changed", null, {
+              tx.journal("task.needs_changed", byActor, {
                 id: numeric,
                 needs,
                 state: "waiting",
+                ...byField,
               });
               tx.journal("task.ready", null, { id: numeric, state: "ready" });
             } else {
-              tx.journal("task.needs_changed", null, {
+              tx.journal("task.needs_changed", byActor, {
                 id: numeric,
                 needs,
                 state,
+                ...byField,
               });
             }
           } else {
-            tx.journal("task.needs_changed", null, {
+            tx.journal("task.needs_changed", byActor, {
               id: numeric,
               needs,
               state: current ?? "blocked",
+              ...byField,
             });
           }
           return this.readIn(tx, numeric);
@@ -1560,6 +1556,17 @@ export class BoardStore {
             to,
             from,
           );
+          const hasSyncThreads =
+            tx.rows(
+              "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_threads'",
+            ).length > 0;
+          if (hasSyncThreads) {
+            tx.run(
+              "UPDATE sync_threads SET data = json_set(data, '$.channel', ?) WHERE thread IN (SELECT id FROM messages WHERE channel = ? AND id = thread)",
+              to,
+              to,
+            );
+          }
           tx.run("DELETE FROM channels WHERE path = ?", from);
           tx.journal("channel.renamed", by.actor, { from, to, by });
           return {
@@ -1847,16 +1854,45 @@ export class BoardStore {
     const serialized = JSON.stringify(author);
     this.storage.transactionSync(() => {
       this.storage.sql.exec(
-        "UPDATE messages SET author = ? WHERE json_extract(author, '$.by.actor') = ?",
+        "UPDATE messages SET author = ? WHERE json_extract(author, '$.by.actor') = ? AND author != ?",
         serialized,
         author.by.actor,
+        serialized,
       );
       this.storage.sql.exec(
-        "UPDATE mentioned_actors SET author = ? WHERE actor_id = ?",
+        "UPDATE mentioned_actors SET author = ? WHERE actor_id = ? AND author != ?",
         serialized,
         author.by.actor,
+        serialized,
       );
     });
+  }
+
+  /** Batch-reads `{ channel, deleted }` for a list of message refs (used by typing snapshots). */
+  getThreadStates(
+    ids: readonly string[],
+  ): Map<string, { channel: string; deleted: boolean }> {
+    const numeric: number[] = [];
+    for (const raw of ids) {
+      const parsed = parseMessageRef(raw);
+      if (parsed !== null) numeric.push(parsed);
+    }
+    const out = new Map<string, { channel: string; deleted: boolean }>();
+    if (numeric.length === 0) return out;
+    const placeholders = numeric.map(() => "?").join(", ");
+    const rows = this.storage.sql
+      .exec(
+        `SELECT id, channel, deleted FROM messages WHERE id IN (${placeholders})`,
+        ...numeric,
+      )
+      .toArray();
+    for (const row of rows) {
+      out.set(messageRef(Number(row.id)), {
+        channel: String(row.channel),
+        deleted: Number(row.deleted) !== 0,
+      });
+    }
+    return out;
   }
 
   /** Every author the board has seen, ordered oldest-to-newest so latest card (e.g. `person`) wins. */

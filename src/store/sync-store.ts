@@ -1145,17 +1145,19 @@ export class SyncStore {
     const parsed = decodeJson(row?.data ?? null);
     if (!isRecord(parsed)) return null;
     const root = parsed.root;
-    const channel = parsed.channel;
+    const storedChannel = parsed.channel;
     const targets = parsed.targets;
     const external = parsed.external;
     if (
       typeof root !== "string" ||
-      typeof channel !== "string" ||
+      typeof storedChannel !== "string" ||
       !Array.isArray(targets) ||
       !targets.every((one) => typeof one === "string") ||
       !isRecord(external)
     )
       return null;
+    const liveMessage = this.reads.message(boardThread);
+    const channel = liveMessage?.channel ?? storedChannel;
     const map: Record<string, string> = {};
     for (const [target, at] of Object.entries(external))
       if (typeof at === "string") map[target] = at;
