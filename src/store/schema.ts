@@ -4,7 +4,7 @@ import type { Storage } from "../storage/interface.ts";
  * The schema version this build reads and writes. A database stamped with a
  * higher version was made by a newer build: refuse it rather than misread it.
  */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 const TABLES: readonly string[] = [
   // Board-level metadata: the schema version lives here.
@@ -151,9 +151,10 @@ const TABLES: readonly string[] = [
   )`,
 
   // Platform events waiting for their sync to deliver them: deduplicated per
-  // sync key, leased to the deliverer until it acks.
+  // owning principal and sync key, leased to the deliverer until it acks.
   `CREATE TABLE IF NOT EXISTS inbox_events (
     id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL DEFAULT '',
     key TEXT NOT NULL,
     dedupe TEXT NOT NULL,
     thread TEXT NOT NULL,
@@ -165,14 +166,62 @@ const TABLES: readonly string[] = [
     attempt INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   )`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS inbox_events_dedupe ON inbox_events (key, dedupe)`,
-  `CREATE INDEX IF NOT EXISTS inbox_events_delivery ON inbox_events (key, arrival)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS inbox_events_dedupe ON inbox_events (owner, key, dedupe)`,
+  `CREATE INDEX IF NOT EXISTS inbox_events_delivery ON inbox_events (owner, key, arrival)`,
 ];
 
+interface SchemaMigration {
+  readonly from: number;
+  readonly to: number;
+  readonly apply: (storage: Storage) => void;
+}
+
+const MIGRATIONS: readonly SchemaMigration[] = [
+  {
+    from: 1,
+    to: 2,
+    apply: (storage) => {
+      const columns = storage.sql
+        .exec("PRAGMA table_info(inbox_events)")
+        .toArray();
+      if (columns.length > 0) {
+        if (!columns.some((col) => col.name === "owner")) {
+          storage.sql.exec(
+            "ALTER TABLE inbox_events ADD COLUMN owner TEXT NOT NULL DEFAULT ''",
+          );
+        }
+        storage.sql.exec("DROP INDEX IF EXISTS inbox_events_dedupe");
+        storage.sql.exec("DROP INDEX IF EXISTS inbox_events_delivery");
+        storage.sql.exec(
+          "CREATE UNIQUE INDEX IF NOT EXISTS inbox_events_dedupe ON inbox_events (owner, key, dedupe)",
+        );
+        storage.sql.exec(
+          "CREATE INDEX IF NOT EXISTS inbox_events_delivery ON inbox_events (owner, key, arrival)",
+        );
+      }
+    },
+  },
+];
+
+function parseSchemaVersion(raw: unknown): number {
+  if (typeof raw !== "string" || !/^[1-9][0-9]*$/.test(raw)) {
+    throw new Error(
+      `Corrupt board schema version: ${JSON.stringify(raw)} (expected a positive integer)`,
+    );
+  }
+  const version = Number(raw);
+  if (!Number.isSafeInteger(version) || version < 1) {
+    throw new Error(
+      `Corrupt board schema version: ${JSON.stringify(raw)} (expected a positive safe integer)`,
+    );
+  }
+  return version;
+}
+
 /**
- * Creates every table and index that isn't there yet, and stamps the schema
- * version. Idempotent: safe to run at every bind. A database from a newer build
- * is refused rather than misread.
+ * Creates every table and index that isn't there yet, runs any pending schema
+ * migrations, and stamps the schema version. Idempotent: safe to run at every
+ * bind. A corrupt or newer database version is refused rather than misread.
  */
 export function initSchema(storage: Storage): void {
   storage.transactionSync(() => {
@@ -180,18 +229,34 @@ export function initSchema(storage: Storage): void {
     const stamped = storage.sql
       .exec("SELECT value FROM meta WHERE key = 'schema_version'")
       .toArray()[0];
-    if (stamped !== undefined) {
-      const version = Number(stamped.value);
-      if (version > SCHEMA_VERSION)
-        throw new Error(
-          `Board schema version ${version} is newer than this build reads (${SCHEMA_VERSION})`,
-        );
-    }
-    for (const ddl of TABLES.slice(1)) storage.sql.exec(ddl);
-    if (stamped === undefined)
+    if (stamped === undefined) {
+      for (const ddl of TABLES.slice(1)) storage.sql.exec(ddl);
       storage.sql.exec(
         "INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
         String(SCHEMA_VERSION),
       );
+      return;
+    }
+    let version = parseSchemaVersion(stamped.value);
+    if (version > SCHEMA_VERSION) {
+      throw new Error(
+        `Board schema version ${version} is newer than this build reads (${SCHEMA_VERSION})`,
+      );
+    }
+    while (version < SCHEMA_VERSION) {
+      const migration = MIGRATIONS.find((step) => step.from === version);
+      if (migration === undefined) {
+        throw new Error(
+          `No board schema migration path from version ${version} to ${SCHEMA_VERSION}`,
+        );
+      }
+      migration.apply(storage);
+      version = migration.to;
+      storage.sql.exec(
+        "UPDATE meta SET value = ? WHERE key = 'schema_version'",
+        String(version),
+      );
+    }
+    for (const ddl of TABLES.slice(1)) storage.sql.exec(ddl);
   });
 }
