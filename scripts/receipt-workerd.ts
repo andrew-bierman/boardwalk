@@ -291,15 +291,37 @@ const run = async (): Promise<void> => {
       ],
       {
         cwd: scratchDir,
+        stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
-        env: wranglerEnv,
+        env: { ...wranglerEnv, CI: "true" },
       },
     );
-    const [migrateCode, migrateStdout, migrateStderr] = await Promise.all([
+    proc = migrateProc;
+    const migrateStdoutPromise = new Response(
+      migrateProc.stdout as ReadableStream<Uint8Array>,
+    ).text();
+    const migrateStderrPromise = new Response(
+      migrateProc.stderr as ReadableStream<Uint8Array>,
+    ).text();
+    let migrateTimer: ReturnType<typeof setTimeout> | undefined;
+    const migrateCode = await Promise.race([
       migrateProc.exited,
-      new Response(migrateProc.stdout as ReadableStream<Uint8Array>).text(),
-      new Response(migrateProc.stderr as ReadableStream<Uint8Array>).text(),
+      new Promise<"timeout">((resolve) => {
+        migrateTimer = setTimeout(() => resolve("timeout"), 60_000);
+      }),
+    ]);
+    if (migrateTimer !== undefined) clearTimeout(migrateTimer);
+    if (migrateCode === "timeout") {
+      await stopProcess(migrateProc);
+      proc = null;
+      record("D1 directory migrations applied", false, "timed out after 60s");
+      throw new Error("D1 local migrations timed out");
+    }
+    proc = null;
+    const [migrateStdout, migrateStderr] = await Promise.all([
+      migrateStdoutPromise,
+      migrateStderrPromise,
     ]);
     if (migrateCode !== 0) {
       record(

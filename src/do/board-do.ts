@@ -31,6 +31,13 @@ export class BoardBackendDO extends DurableObject<unknown> {
 
   /** Answers `{ method, caller, input }` JSON with the output, or the flat error. */
   async fetch(request: Request): Promise<Response> {
+    if (
+      request.method === "DELETE" &&
+      new URL(request.url).pathname === "/__purge"
+    ) {
+      await this.ctx.storage.deleteAll();
+      return Response.json({ ok: true });
+    }
     let parsed: unknown;
     try {
       parsed = await request.json();

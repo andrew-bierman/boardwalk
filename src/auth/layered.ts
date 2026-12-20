@@ -1,6 +1,6 @@
 export interface AuthenticatedPrincipal {
   id: string;
-  kind: "person" | "deployment";
+  kind: "person";
   handle: string;
   expiresAt?: Date | null;
 }
@@ -47,8 +47,12 @@ interface JwksCacheEntry {
 const BEARER_SCHEME = /^bearer\s+(.+)$/i;
 const TEAM_DOMAIN_PATTERN =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const IPV4_LITERAL = /^\d+(?:\.\d+){3}$/;
+const INTERNAL_HOST_SUFFIX =
+  /\.(?:localhost|local|internal|home|lan|corp|intranet)$/;
 const JWKS_TTL_MS = 5 * 60 * 1000;
 const JWKS_FORCED_REFRESH_COOLDOWN_MS = 30 * 1000;
+const JWKS_FETCH_TIMEOUT_MS = 5_000;
 const DEFAULT_CLOCK_SKEW_SECONDS = 30;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -104,28 +108,40 @@ async function verifyBearerToken(
 function normalizeTeamDomain(raw: string | undefined): string | null {
   const trimmed = raw?.trim();
   if (!trimmed) return null;
+  if (/^http:\/\//i.test(trimmed)) return null;
   const withoutScheme = trimmed
-    .replace(/^https?:\/\//i, "")
+    .replace(/^https:\/\//i, "")
     .replace(/\/+$/, "")
     .toLowerCase();
   if (!TEAM_DOMAIN_PATTERN.test(withoutScheme)) return null;
+  if (IPV4_LITERAL.test(withoutScheme)) return null;
+  if (INTERNAL_HOST_SUFFIX.test(withoutScheme)) return null;
   return withoutScheme;
 }
 
-function extractAccessJwt(headers: Headers): string | null {
+function unquoteCookieValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function extractAccessJwts(headers: Headers): string[] {
   const headerToken = headers.get("cf-access-jwt-assertion")?.trim();
-  if (headerToken && headerToken.length > 0) return headerToken;
+  if (headerToken && headerToken.length > 0) return [headerToken];
   const cookieHeader = headers.get("cookie");
-  if (!cookieHeader) return null;
+  if (!cookieHeader) return [];
+  const tokens: string[] = [];
   for (const part of cookieHeader.split(";")) {
     const eq = part.indexOf("=");
     if (eq === -1) continue;
     const name = part.slice(0, eq).trim();
     if (name !== "CF_Authorization") continue;
-    const value = part.slice(eq + 1).trim();
-    if (value.length > 0) return value;
+    const value = unquoteCookieValue(part.slice(eq + 1));
+    if (value.length > 0) tokens.push(value);
   }
-  return null;
+  return tokens;
 }
 
 function decodeBase64Url(segment: string): Uint8Array | null {
@@ -184,6 +200,8 @@ async function fetchJwksKeys(
   try {
     response = await fetchFn(`https://${teamDomain}/cdn-cgi/access/certs`, {
       headers: { accept: "application/json" },
+      redirect: "error",
+      signal: AbortSignal.timeout(JWKS_FETCH_TIMEOUT_MS),
     });
   } catch {
     return null;
@@ -204,6 +222,8 @@ async function fetchJwksKeys(
     const jwk = item as JsonWebKey & { kid?: unknown };
     if (typeof jwk.kid !== "string" || jwk.kid.length === 0) continue;
     if (jwk.kty !== "RSA") continue;
+    if (jwk.use !== undefined && jwk.use !== "sig") continue;
+    if (jwk.alg !== undefined && jwk.alg !== "RS256") continue;
     try {
       const imported = await crypto.subtle.importKey(
         "jwk",
@@ -217,7 +237,7 @@ async function fetchJwksKeys(
       // Ignore malformed JWK entries rather than rejecting valid sibling keys.
     }
   }
-  return keys;
+  return keys.size > 0 ? keys : null;
 }
 
 async function resolveSigningKey(
@@ -237,6 +257,8 @@ async function resolveSigningKey(
     ) {
       return null;
     }
+    // Stamp cooldown before fetching so failed forced refreshes still respect cooldown.
+    existing.lastForcedRefreshAt = nowMs;
     const refreshed = await fetchJwksKeys(teamDomain, fetchFn);
     if (!refreshed) return null;
     cache.set(teamDomain, {
@@ -299,8 +321,11 @@ async function verifyCloudflareAccessJwt(
 
   const exp = payload.exp;
   if (typeof exp !== "number" || !Number.isFinite(exp)) return null;
+  const effectiveExpSeconds = exp + options.clockSkewSeconds;
+  const expiresAt = new Date(effectiveExpSeconds * 1000);
+  if (!Number.isFinite(expiresAt.getTime())) return null;
   const nowSeconds = Math.floor(options.nowMs / 1000);
-  if (exp + options.clockSkewSeconds <= nowSeconds) return null;
+  if (effectiveExpSeconds <= nowSeconds) return null;
 
   if (payload.nbf !== undefined) {
     if (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf)) {
@@ -327,7 +352,6 @@ async function verifyCloudflareAccessJwt(
   );
   if (!valid) return null;
 
-  const expiresAt = new Date(exp * 1000);
   const email =
     typeof payload.email === "string" && payload.email.trim().length > 0
       ? payload.email.trim()
@@ -353,7 +377,7 @@ async function verifyCloudflareAccessJwt(
   if (commonName !== null) {
     return {
       id: `cf:access:service:${sanitizeIdentifier(commonName)}`,
-      kind: "deployment",
+      kind: "person",
       handle: deriveHandle(commonName),
       expiresAt,
     };
@@ -382,8 +406,11 @@ export function createLayeredAuthenticator(
   const expectedAud = config.cfAccessAud?.trim() || null;
   const fetchFn = config.fetch ?? globalThis.fetch.bind(globalThis);
   const now = config.now ?? Date.now;
+  const rawSkew = config.clockSkewSeconds;
   const clockSkewSeconds =
-    config.clockSkewSeconds ?? DEFAULT_CLOCK_SKEW_SECONDS;
+    typeof rawSkew === "number" && Number.isFinite(rawSkew) && rawSkew >= 0
+      ? rawSkew
+      : DEFAULT_CLOCK_SKEW_SECONDS;
   // Isolate test caches when custom fetch is injected; share module cache in prod.
   const cache = config.fetch
     ? new Map<string, JwksCacheEntry>()
@@ -402,8 +429,9 @@ export function createLayeredAuthenticator(
     }
 
     if (teamDomain !== null && expectedAud !== null) {
-      const jwt = extractAccessJwt(request.headers);
-      if (jwt !== null) {
+      const candidates = extractAccessJwts(request.headers);
+      const nowMs = now();
+      for (const jwt of candidates) {
         const principal = await verifyCloudflareAccessJwt(
           jwt,
           teamDomain,
@@ -411,7 +439,7 @@ export function createLayeredAuthenticator(
           {
             cache,
             fetchFn,
-            nowMs: now(),
+            nowMs,
             clockSkewSeconds,
           },
         );

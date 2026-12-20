@@ -77,20 +77,43 @@ export class ShimStorage implements Storage {
           return cachedRows;
         };
         let index = 0;
+        let consumed = false;
+        const drainRows = (): SqlRow[] => {
+          if (consumed) return [];
+          consumed = true;
+          const rows = getRows();
+          const remaining = index === 0 ? rows : rows.slice(index);
+          index = rows.length;
+          return remaining;
+        };
+        const drainRaw = (): SqlValue[][] => {
+          if (consumed) return [];
+          consumed = true;
+          const remaining = index === 0 ? rawRows : rawRows.slice(index);
+          index = rawRows.length;
+          return remaining;
+        };
         return {
-          toArray: () => getRows(),
-          raw: () => ({
-            toArray: () => rawRows,
-            [Symbol.iterator]: () => rawRows[Symbol.iterator](),
-          }),
+          toArray: () => drainRows(),
+          raw: () => {
+            const drained = drainRaw();
+            return {
+              toArray: () => drained,
+              [Symbol.iterator]: () => drained[Symbol.iterator](),
+            };
+          },
           next: (): IteratorResult<SqlRow> => {
+            if (consumed) return { value: undefined, done: true };
             const rows = getRows();
             if (index < rows.length) {
-              return { value: rows[index++]!, done: false };
+              const value = rows[index++]!;
+              if (index >= rows.length) consumed = true;
+              return { value, done: false };
             }
+            consumed = true;
             return { value: undefined, done: true };
           },
-          [Symbol.iterator]: () => getRows()[Symbol.iterator](),
+          [Symbol.iterator]: () => drainRows()[Symbol.iterator](),
         };
       },
     };

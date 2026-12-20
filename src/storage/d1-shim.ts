@@ -16,7 +16,9 @@ function normalizeBinding(value: unknown): SqlBinding {
     return value;
   }
   if (typeof value === "boolean") return value ? 1 : 0;
-  if (value === undefined) return null;
+  if (value === undefined) {
+    throw new TypeError("D1_TYPE_ERROR: Type 'undefined' not supported");
+  }
   return JSON.stringify(value);
 }
 

@@ -249,16 +249,41 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
               return Response.json({ board: withBoardUrl(updated, baseUrl) });
             }
             const deleted = await directory.delete(slug);
-            return Response.json(deleted);
+            if (!options.transportFor) {
+              // Best-effort purge of the board's Durable Object storage after removing its directory entry.
+              try {
+                const stub = env.BOARD.get(env.BOARD.idFromName(deleted.id));
+                await stub.fetch("https://do.internal/__purge", {
+                  method: "DELETE",
+                });
+              } catch {
+                // Directory removal already succeeded; avoid turning a transient purge failure into a 500.
+              }
+            }
+            return Response.json({ ok: deleted.ok, slug: deleted.slug });
           } catch (error) {
             return jsonError(error);
           }
         }
 
         // All other /boards/:slug/* requests route to that board's isolated Durable Object.
+        // Authenticate before querying D1 (except unauthenticated discovery on the board root)
+        // so unauthenticated callers cannot enumerate slugs or burn D1 reads.
+        const isDiscovery =
+          isRootOfBoard &&
+          (request.method === "GET" || request.method === "HEAD");
+        if (!isDiscovery) {
+          const denied = await requireAuth();
+          if (denied) return denied;
+        }
         if (!env.BOARDS_DB) return directoryNotConfigured();
         const directory = createBoardDirectory(env.BOARDS_DB);
-        const entry = await directory.getBySlug(slug);
+        let entry: BoardDirectoryEntry | null;
+        try {
+          entry = await directory.getBySlug(slug);
+        } catch (error) {
+          return jsonError(error);
+        }
         if (entry === null) {
           return Response.json(
             {

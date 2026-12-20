@@ -1,5 +1,5 @@
 import { HttpError } from "@vercel/board";
-import { and, asc, eq, gt, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, lt } from "drizzle-orm";
 import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
 import {
   boards,
@@ -71,7 +71,7 @@ export interface BoardDirectory {
   getBySlug(slug: string): Promise<BoardDirectoryEntry | null>;
   create(input: CreateBoardInput): Promise<BoardDirectoryEntry>;
   update(slug: string, input: UpdateBoardInput): Promise<BoardDirectoryEntry>;
-  delete(slug: string): Promise<{ ok: true; slug: string }>;
+  delete(slug: string): Promise<{ ok: true; id: string; slug: string }>;
 }
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -221,6 +221,16 @@ export async function applyDirectoryMigrations(
   }
 }
 
+function prefixUpperBound(prefix: string): string | null {
+  for (let i = prefix.length - 1; i >= 0; i -= 1) {
+    const code = prefix.charCodeAt(i);
+    if (code < 0xffff) {
+      return prefix.slice(0, i) + String.fromCharCode(code + 1);
+    }
+  }
+  return null;
+}
+
 /**
  * Creates the thin D1 board directory over `drizzle-orm/d1`. Each entry maps a
  * human-readable URL `slug` to an immutable Durable Object identity (`id`),
@@ -240,9 +250,11 @@ export function createBoardDirectory(
       const predicates = [];
       if (listOptions.prefix !== undefined && listOptions.prefix.length > 0) {
         const prefix = listOptions.prefix;
-        predicates.push(
-          sql`substr(${boards.slug}, 1, ${prefix.length}) = ${prefix}`,
-        );
+        predicates.push(gte(boards.slug, prefix));
+        const upper = prefixUpperBound(prefix);
+        if (upper !== null) {
+          predicates.push(lt(boards.slug, upper));
+        }
       }
       if (listOptions.after !== undefined && listOptions.after.length > 0) {
         predicates.push(gt(boards.slug, listOptions.after));
@@ -305,51 +317,52 @@ export function createBoardDirectory(
       input: UpdateBoardInput,
     ): Promise<BoardDirectoryEntry> {
       const validSlug = validateBoardSlug(slug);
-      const existing = await this.getBySlug(validSlug);
-      if (existing === null) {
+      const patch: Partial<{
+        title: string;
+        metadata: Record<string, unknown>;
+        updatedAt: string;
+      }> = {
+        updatedAt: now(),
+      };
+      if (input.title !== undefined) {
+        patch.title = validateTitle(input.title, validSlug);
+      }
+      if (input.metadata !== undefined) {
+        patch.metadata = validateMetadata(input.metadata);
+      }
+      const updated = await db
+        .update(boards)
+        .set(patch)
+        .where(eq(boards.slug, validSlug))
+        .returning()
+        .get();
+      if (updated === undefined) {
         throw new HttpError(
           404,
           "board_not_found",
           `board not found: ${validSlug}`,
         );
       }
-      const title =
-        input.title === undefined
-          ? existing.title
-          : validateTitle(input.title, existing.title);
-      const metadata =
-        input.metadata === undefined
-          ? existing.metadata
-          : validateMetadata(input.metadata);
-      const updatedAt = now();
-      await db
-        .update(boards)
-        .set({ title, metadata, updatedAt })
-        .where(eq(boards.slug, validSlug))
-        .run();
-      return {
-        ...existing,
-        title,
-        metadata,
-        updatedAt,
-      };
+      return normalizeEntry(updated);
     },
 
-    async delete(slug: string): Promise<{ ok: true; slug: string }> {
+    async delete(
+      slug: string,
+    ): Promise<{ ok: true; id: string; slug: string }> {
       const validSlug = validateBoardSlug(slug);
       const deleted = await db
         .delete(boards)
         .where(eq(boards.slug, validSlug))
-        .returning({ slug: boards.slug })
-        .all();
-      if (deleted.length === 0) {
+        .returning({ id: boards.id, slug: boards.slug })
+        .get();
+      if (deleted === undefined) {
         throw new HttpError(
           404,
           "board_not_found",
           `board not found: ${validSlug}`,
         );
       }
-      return { ok: true, slug: validSlug };
+      return { ok: true, id: deleted.id, slug: deleted.slug };
     },
   };
 }

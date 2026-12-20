@@ -136,11 +136,12 @@ describe("layered Cloudflare authentication (BOARD_TOKEN + CF Access JWT)", () =
       audience: "https://board.example",
       headers: new Headers({ "cf-access-jwt-assertion": humanJwt }),
     });
+    const expectedExpiresAt = new Date((exp + 30) * 1000);
     expect(humanRes).toEqual({
       id: "cf:access:user:user-42",
       kind: "person",
       handle: "andrew",
-      expiresAt: new Date(exp * 1000),
+      expiresAt: expectedExpiresAt,
     });
     expect(jwksFetches).toBe(1);
 
@@ -155,7 +156,7 @@ describe("layered Cloudflare authentication (BOARD_TOKEN + CF Access JWT)", () =
       id: "cf:access:user:user-42",
       kind: "person",
       handle: "andrew",
-      expiresAt: new Date(exp * 1000),
+      expiresAt: expectedExpiresAt,
     });
     expect(jwksFetches).toBe(1);
 
@@ -176,9 +177,9 @@ describe("layered Cloudflare authentication (BOARD_TOKEN + CF Access JWT)", () =
     });
     expect(serviceRes).toEqual({
       id: "cf:access:service:ci-runner.access",
-      kind: "deployment",
+      kind: "person",
       handle: "ci-runner.access",
-      expiresAt: new Date(exp * 1000),
+      expiresAt: expectedExpiresAt,
     });
 
     // 4. Key rotation refreshes JWKS on unknown kid
@@ -277,5 +278,139 @@ describe("layered Cloudflare authentication (BOARD_TOKEN + CF Access JWT)", () =
       kind: "person",
       handle: "operator",
     });
+
+    // 7. Out-of-range exp, empty JWKS refresh, multi-cookie, and quoted cookie handling
+    const hugeExpJwt = await signJwt(
+      key1.privateKey,
+      { alg: "RS256", kid: "kid-1" },
+      {
+        iss: "https://acme.cloudflareaccess.com",
+        aud: ["aud-board-prod"],
+        sub: "user-42",
+        email: "andrew@example.com",
+        exp: 1e14,
+      },
+    );
+    expect(
+      (
+        (await auth({
+          audience: "https://board.example",
+          headers: new Headers({ "cf-access-jwt-assertion": hugeExpJwt }),
+        })) as Response
+      ).status,
+    ).toBe(401);
+
+    // Multiple CF_Authorization cookies (first for another app, second quoted valid)
+    const multiCookieRes = await auth({
+      audience: "https://board.example",
+      headers: new Headers({
+        cookie: `CF_Authorization=${badAudJwt}; CF_Authorization="${rotatedJwt}"`,
+      }),
+    });
+    expect(multiCookieRes).toMatchObject({
+      id: "cf:access:user:user-99",
+      kind: "person",
+      handle: "ops",
+    });
+
+    // Empty JWKS on forced refresh preserves cached keys and respects cooldown
+    activeKeys = [];
+    nowMs += 40_000;
+    const unknownKidJwt = await signJwt(
+      key1.privateKey,
+      { alg: "RS256", kid: "kid-missing" },
+      {
+        iss: "https://acme.cloudflareaccess.com",
+        aud: ["aud-board-prod"],
+        sub: "user-42",
+        email: "andrew@example.com",
+        exp: Math.floor(nowMs / 1000) + 600,
+      },
+    );
+    expect(
+      (
+        (await auth({
+          audience: "https://board.example",
+          headers: new Headers({ "cf-access-jwt-assertion": unknownKidJwt }),
+        })) as Response
+      ).status,
+    ).toBe(401);
+    expect(jwksFetches).toBe(3);
+    // Second unknown kid within cooldown does not re-fetch
+    expect(
+      (
+        (await auth({
+          audience: "https://board.example",
+          headers: new Headers({ "cf-access-jwt-assertion": unknownKidJwt }),
+        })) as Response
+      ).status,
+    ).toBe(401);
+    expect(jwksFetches).toBe(3);
+    // Healthy cached key still verifies
+    expect(
+      await auth({
+        audience: "https://board.example",
+        headers: new Headers({ "cf-access-jwt-assertion": rotatedJwt }),
+      }),
+    ).toMatchObject({ id: "cf:access:user:user-99" });
+  });
+
+  test("rejects non-HTTPS, IPv4, internal team domains and non-finite clockSkewSeconds", async () => {
+    const key = await generateRsaPair("kid-1");
+    let fetches = 0;
+    const jwksFetch = (async () => {
+      fetches += 1;
+      return Response.json({ keys: [key.publicJwk] });
+    }) as unknown as typeof globalThis.fetch;
+
+    for (const domain of [
+      "http://acme.cloudflareaccess.com",
+      "127.0.0.1",
+      "169.254.169.254",
+      "metadata.google.internal",
+      "team.localhost",
+    ]) {
+      const auth = createLayeredAuthenticator({
+        cfAccessTeamDomain: domain,
+        cfAccessAud: "aud",
+        fetch: jwksFetch,
+      });
+      const res = await auth({
+        audience: "https://board.example",
+        headers: new Headers({ "cf-access-jwt-assertion": "a.b.c" }),
+      });
+      expect(res).toBeInstanceOf(Response);
+      expect((res as Response).status).toBe(401);
+    }
+    expect(fetches).toBe(0);
+
+    // NaN / Infinity clockSkewSeconds fall back to 30s and still reject expired tokens
+    const nowMs = Date.parse("2026-12-20T00:00:00.000Z");
+    const expired = await signJwt(
+      key.privateKey,
+      { alg: "RS256", kid: "kid-1" },
+      {
+        iss: "https://acme.cloudflareaccess.com",
+        aud: "aud",
+        sub: "u",
+        email: "u@example.com",
+        exp: Math.floor(nowMs / 1000) - 60,
+      },
+    );
+    const nanSkewAuth = createLayeredAuthenticator({
+      cfAccessTeamDomain: "acme.cloudflareaccess.com",
+      cfAccessAud: "aud",
+      clockSkewSeconds: Number.NaN,
+      fetch: jwksFetch,
+      now: () => nowMs,
+    });
+    expect(
+      (
+        (await nanSkewAuth({
+          audience: "https://board.example",
+          headers: new Headers({ "cf-access-jwt-assertion": expired }),
+        })) as Response
+      ).status,
+    ).toBe(401);
   });
 });

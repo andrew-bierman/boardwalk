@@ -80,7 +80,11 @@ describe("D1 BoardDirectory over drizzle-orm/d1", () => {
       expect(await dir.getBySlug("../bad")).toBeNull();
 
       // Delete removes board; re-creating same slug allocates a new DO id
-      expect(await dir.delete("beta")).toEqual({ ok: true, slug: "beta" });
+      expect(await dir.delete("beta")).toEqual({
+        ok: true,
+        id: beta.id,
+        slug: "beta",
+      });
       expect(await dir.getBySlug("beta")).toBeNull();
 
       const recreated = await dir.create({ slug: "beta", title: "Beta v2" });

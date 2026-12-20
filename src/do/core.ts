@@ -336,6 +336,13 @@ export function storageFromContext(context: DoStorageContext): Storage {
       exec: (query, ...bindings) => {
         const cursor = sql.exec(query, ...bindings);
         if (typeof cursor.raw === "function") {
+          let fallback: ReturnType<typeof createSqlCursor> | null = null;
+          const getFallback = (): ReturnType<typeof createSqlCursor> => {
+            if (fallback === null) {
+              fallback = createSqlCursor(cursor.toArray() as SqlRow[]);
+            }
+            return fallback;
+          };
           return {
             toArray: () => cursor.toArray() as SqlRow[],
             raw: () => {
@@ -357,12 +364,12 @@ export function storageFromContext(context: DoStorageContext): Storage {
                   ? { value: undefined, done: true }
                   : { value: step.value as SqlRow, done: false };
               }
-              return createSqlCursor(cursor.toArray() as SqlRow[]).next();
+              return getFallback().next();
             },
             [Symbol.iterator]: () =>
               typeof cursor[Symbol.iterator] === "function"
                 ? (cursor[Symbol.iterator]!() as IterableIterator<SqlRow>)
-                : (cursor.toArray() as SqlRow[])[Symbol.iterator](),
+                : getFallback()[Symbol.iterator](),
           };
         }
         return createSqlCursor(cursor.toArray() as SqlRow[]);

@@ -150,7 +150,19 @@ describe("multi-board router (DO SQLite + thin D1 directory)", () => {
         url: "https://boards.example/boards/alpha",
       });
 
-      // Unknown board returns 404 board_not_found
+      // Unauthenticated /boards/:slug/tasks fails closed with 401 before D1 lookup (no slug enumeration)
+      const unauthMissing = await worker.fetch(
+        new Request("https://boards.example/boards/nonexistent-slug/tasks"),
+        env,
+      );
+      expect(unauthMissing.status).toBe(401);
+      const unauthExisting = await worker.fetch(
+        new Request("https://boards.example/boards/alpha/tasks"),
+        env,
+      );
+      expect(unauthExisting.status).toBe(401);
+
+      // Unknown board returns 404 board_not_found when authenticated
       const missing = await worker.fetch(
         new Request("https://boards.example/boards/unknown/tasks", {
           headers: authHeaders,
@@ -244,6 +256,131 @@ describe("multi-board router (DO SQLite + thin D1 directory)", () => {
         env,
       );
       expect(betaAfter.status).toBe(404);
+    } finally {
+      d1.close();
+    }
+  });
+
+  test("authenticates both human and service token Cloudflare Access JWTs end-to-end through board()", async () => {
+    const encoder = new TextEncoder();
+    const b64u = (bytes: Uint8Array): string => {
+      let binary = "";
+      for (const byte of bytes) binary += String.fromCharCode(byte);
+      return btoa(binary)
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_")
+        .replace(/=+$/, "");
+    };
+    const pair = (await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+    const jwk = (await crypto.subtle.exportKey(
+      "jwk",
+      pair.publicKey,
+    )) as JsonWebKey;
+    const sign = async (payload: Record<string, unknown>): Promise<string> => {
+      const h = b64u(
+        encoder.encode(JSON.stringify({ alg: "RS256", kid: "k1" })),
+      );
+      const p = b64u(encoder.encode(JSON.stringify(payload)));
+      const sig = new Uint8Array(
+        await crypto.subtle.sign(
+          "RSASSA-PKCS1-v1_5",
+          pair.privateKey,
+          encoder.encode(`${h}.${p}`),
+        ),
+      );
+      return `${h}.${p}.${b64u(sig)}`;
+    };
+
+    const nowMs = Date.now();
+    const exp = Math.floor(nowMs / 1000) + 600;
+    const humanJwt = await sign({
+      iss: "https://acme.cloudflareaccess.com",
+      aud: ["aud-e2e"],
+      sub: "u-1",
+      email: "ada@acme.test",
+      exp,
+    });
+    const serviceJwt = await sign({
+      iss: "https://acme.cloudflareaccess.com",
+      aud: "aud-e2e",
+      common_name: "deploy-bot.access",
+      exp,
+    });
+
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      await applyDirectoryMigrations(d1);
+      const cluster = createInProcessCluster();
+      const worker = createBoardWorker({
+        transportFor: cluster.transportFor,
+        jwksFetch: (async () =>
+          Response.json({
+            keys: [{ ...jwk, kid: "k1", use: "sig", alg: "RS256" }],
+          })) as unknown as typeof globalThis.fetch,
+        now: () => nowMs,
+      });
+      const env: BoardWorkerEnv = {
+        BOARD: cluster.binding,
+        BOARDS_DB: d1,
+        BOARD_URL: "https://boards.example",
+        CF_ACCESS_TEAM_DOMAIN: "acme.cloudflareaccess.com",
+        CF_ACCESS_AUD: "aud-e2e",
+      };
+
+      const created = await worker.fetch(
+        new Request("https://boards.example/boards", {
+          method: "POST",
+          headers: {
+            "cf-access-jwt-assertion": serviceJwt,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ slug: "ops", title: "Ops" }),
+        }),
+        env,
+      );
+      expect(created.status).toBe(201);
+
+      const servicePost = await worker.fetch(
+        new Request("https://boards.example/boards/ops/messages", {
+          method: "POST",
+          headers: {
+            "cf-access-jwt-assertion": serviceJwt,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            channel: "general",
+            text: "posted by service token",
+          }),
+        }),
+        env,
+      );
+      expect(servicePost.status).toBe(201);
+
+      const humanRead = await worker.fetch(
+        new Request(
+          "https://boards.example/boards/ops/messages?channel=general",
+          {
+            headers: { cookie: `CF_Authorization="${humanJwt}"` },
+          },
+        ),
+        env,
+      );
+      expect(humanRead.status).toBe(200);
+      const body = (await humanRead.json()) as {
+        messages: Array<{ text: string }>;
+      };
+      expect(body.messages.map((m) => m.text)).toEqual([
+        "posted by service token",
+      ]);
     } finally {
       d1.close();
     }
