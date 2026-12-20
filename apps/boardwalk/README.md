@@ -120,3 +120,10 @@ Set any of these Worker secrets to automatically mount the matching `/webhooks/*
 | `POST /webhooks/github-projects` | `GITHUB_PROJECTS_WEBHOOK_SECRET` | `projects`      |
 | `POST /webhooks/slack`           | `SLACK_SIGNING_SECRET`           | `slack`         |
 | `POST /webhooks/linear`          | `LINEAR_WEBHOOK_SECRET`          | `linear`        |
+
+### Managed syncs
+
+An active managed sync (created with `createSync`, listed by `syncs`) chooses the channel for a webhook when no channel is configured for that route: connector `github/boardwalk` for `/webhooks/github`, connector `linear/boardwalk` for `/webhooks/linear`, and Slack app `slack/boardwalk` plus the Slack channel id for `/webhooks/slack`. A delivery that matches no active sync is ignored with `unmapped_channel`.
+
+- **Team board only.** The webhook routes read syncs from the team board (`BOARD_NAME`). `createSync` on any other board Durable Object still stores an `active` row, but no webhook reads it, so nothing is ever imported for it.
+- **A configured channel wins.** If `GITHUB_WEBHOOK_CHANNEL`, `SLACK_WEBHOOK_CHANNEL`, or `LINEAR_WEBHOOK_CHANNEL` is set, every delivery for that route goes to that channel and stored syncs for the route are not consulted. Unset the variable to let managed syncs route.
