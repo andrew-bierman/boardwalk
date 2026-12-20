@@ -437,6 +437,13 @@ export function createBoardwalkApp(options: BoardwalkAppOptions = {}): {
     ): Promise<void> {
       await baseWorker.scheduled(controller, env, ctx);
 
+      // Dispatching runners needs the URL they call back to; never point them at a placeholder.
+      if (boardUrlRequired(env.BOARD_URL)) {
+        console.error(
+          "boardwalk: BOARD_URL is not set, so scheduled runner dispatch is skipped",
+        );
+        return;
+      }
       const baseUrl = resolveBaseUrl(env.BOARD_URL);
       const boardName = resolveBoardName(env.BOARD_NAME);
       const defaultRunnerKind = resolveRunnerKind(env.RUNNER_KIND);

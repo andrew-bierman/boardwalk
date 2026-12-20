@@ -3,6 +3,7 @@
 // so Bun tests can exercise the exact same handler in-process with zero mocks.
 import { board } from "@vercel/board";
 import {
+  boardUrlRequired,
   cf,
   createBoardDirectory,
   createInspectHandler,
@@ -265,6 +266,8 @@ export function createInspectorWorker(options: InspectorWorkerOptions = {}): {
 
   return {
     async fetch(request: Request, env: InspectorEnv): Promise<Response> {
+      const refused = boardUrlRequired(env.BOARD_URL);
+      if (refused) return refused;
       const url = new URL(request.url);
       const publicOrigin = url.origin;
       const authenticate = createLayeredAuthenticator({

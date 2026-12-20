@@ -14,6 +14,7 @@ import {
   type ThreadView,
 } from "@vercel/board";
 import {
+  boardUrlRequired,
   cf,
   createLayeredAuthenticator,
   type AuthenticatedPrincipal,
@@ -1528,6 +1529,8 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
 
   return {
     async fetch(request: Request, env: FactoryEnv): Promise<Response> {
+      const refused = boardUrlRequired(env.BOARD_URL);
+      if (refused) return refused;
       const url = new URL(request.url);
       const publicOrigin = url.origin;
       const authenticate = createLayeredAuthenticator({

@@ -205,15 +205,16 @@ function jsonError(error: unknown): Response {
 /**
  * A production Worker must know the URL people reach it at: Board checks token audiences against it,
  * and a request's Host is its sender's to choose. Without `BOARD_URL` every request fails closed
- * here, naming the var, rather than inside Board with advice that fits `board()` callers.
+ * here, naming the var, rather than inside Board with advice that fits `board()` callers. Only a
+ * build whose `NODE_ENV` is `development` or `test` (`wrangler dev`, `bun test`) may go without it.
  */
 export function boardUrlRequired(
   boardUrl: string | undefined,
 ): Response | null {
   if (boardUrl?.trim()) return null;
-  if (typeof process === "undefined" || process.env.NODE_ENV !== "production") {
-    return null;
-  }
+  const mode =
+    typeof process === "undefined" ? undefined : process.env.NODE_ENV;
+  if (mode === "development" || mode === "test") return null;
   return Response.json(
     {
       error: {
