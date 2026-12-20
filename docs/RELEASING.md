@@ -21,9 +21,10 @@ git status -sb
 
 Use a fresh checkout of the release candidate with Node.js 22.18 or newer,
 npm, and the Bun version pinned in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
-(currently 1.4.4). Use a checkout free of local Worker credentials and keep
-port `18790` available. The workerd receipt writes and removes
-`templates/worker/.dev.vars`.
+(currently 1.4.4). `bun run receipt:workerd` allocates free ephemeral loopback
+ports (or uses `WORKERD_PORT` when set), injects its test `BOARD_TOKEN` via
+`--var`, and persists state to a disposable scratch directory under `TMPDIR`,
+so it never writes or deletes `templates/worker/.dev.vars`.
 
 Run these commands from the repository root. Use a disk-backed scratch
 directory for the receipts and bundle output.
@@ -41,32 +42,26 @@ bun install --frozen-lockfile
 ./node_modules/.bin/wrangler --version
 bun fmt --check
 bun check
+./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit
 bun test
 bun run conformance "--json out=$release_scratch/conformance.json"
 bun run receipt:workerd "--json out=$release_scratch/workerd.json"
 bun run build
 bun run prepublishOnly
+bun run scripts/verify-package.ts
 npm pack --dry-run --json > "$release_scratch/pack.json"
 node -e 'const [pack] = require(process.argv[1]); for (const file of pack.files) console.log(file.path)' "$release_scratch/pack.json"
 ```
 
 Confirm each command exits successfully, both receipts report `"ok": true`,
-and the `dist/` entries exist on disk (`index.js`, `index.d.ts`, `do.js`, `do.d.ts`, and any shared chunk). Compare the printed package paths
-with the `exports` and `files` in [`package.json`](../package.json). The
-report must contain all required paths:
+and the `dist/` entries exist on disk (`index.js`, `index.d.ts`, `do.js`, `do.d.ts`, and any shared chunk). `bun run scripts/verify-package.ts` validates the `npm pack --dry-run --json` manifest against [`package.json`](../package.json) and repeats the check in a disposable scratch copy with canary `.wrangler`, `.dev.vars*`, and `.env*` files to verify exclusions automatically. The printed package paths must include:
 
 - `dist/index.js`, `dist/index.d.ts`, `dist/do.js`, `dist/do.d.ts` (plus any shared `dist/*.js` chunk)
 - `package.json`, `README.md`, and `LICENSE`
 - `templates/worker/src/index.ts`, `templates/worker/src/worker.ts`,
   `templates/worker/tsconfig.json`, and `templates/worker/wrangler.jsonc`
 
-Review any additional paths against the manifest. Under `templates/`, the
-package must exclude `.wrangler` and its contents, along with files whose names
-start with `.dev.vars` or `.env`. To exercise the exclusions, use a disposable
-copy of the built checkout. Add dummy files at `.wrangler/state/local`,
-`.dev.vars`, `.dev.vars.staging`, `.env`, `.env.staging`, `.env.local`, and
-`.env.staging.local` inside `templates/worker/`. Repeat the pack inspection and
-confirm that all required paths remain and every dummy path is absent.
+Review any additional paths against the manifest and confirm `.wrangler`, `.dev.vars*`, and `.env*` paths are absent.
 
 From the same shell, bundle the Worker using the installed Wrangler CLI and the
 template's working directory and config.
@@ -122,7 +117,7 @@ Once prerequisites, local verification, and credentials are confirmed:
    git push origin v0.1.0
    ```
 
-3. Monitor the `release` workflow run until all steps (install, format check, typecheck, tests, conformance, workerd receipt, build, `npm publish --provenance`, and GitHub Release creation) succeed:
+3. Monitor the `release` workflow run until all steps (install, format check, typecheck, Worker template typecheck, tests, conformance, workerd receipt, build, Worker dry-run bundle, package verification, `npm publish --provenance`, and GitHub Release creation) succeed:
 
    ```bash
    gh run list --workflow=release.yml --limit 5
@@ -144,7 +139,7 @@ If headless automation lacks permission to merge PRs, push tags to `origin`, or 
 
    ```bash
    gh pr list --state open
-   gh pr merge <pr-number> --squash
+   gh pr merge <pr-number> --merge --auto --delete-branch
    ```
 
 2. **Sync `main`** from a clean checkout.

@@ -7,7 +7,7 @@
 - **Package exports & DO transport**:
   - `board-cloudflare` exports `cf()` and its option/transport types (`CfBinding`, `CfObjectStub`, `CfOptions`, `CfTransport`).
   - `board-cloudflare/do` exports `BoardBackendDO`, a thin `DurableObject` wrapper over `src/do/core.ts` that preserves `HttpError` status codes, error codes, hints, and `VerifiedCaller` fields (`access`, `expiresAt`) across the Worker → Durable Object boundary.
-- **Single synchronous SQLite storage seam**: `src/storage/interface.ts` and `src/storage/shim.ts` isolate all SQL engine calls behind a synchronous transaction interface (`ctx.storage.transactionSync` in workerd, `bun:sqlite` in local tests), backing `src/store/` (`schema.ts`, `store.ts`, `commit.ts`, `sync-store.ts`).
+- **Single synchronous SQLite storage seam**: `src/storage/interface.ts` and `src/storage/shim.ts` isolate all SQL engine calls behind a synchronous transaction interface (`ctx.storage.transactionSync` in workerd, `bun:sqlite` in local tests), backing `src/store/` (`schema.ts` with versioned, idempotent `v1` → `v2` migrations, `store.ts`, `commit.ts`, `sync-store.ts`).
 - **Implemented Board protocol surface**:
   - `core`: discovery, caller identity (`me`), channels, actors, threads, messages, replies, edits, tombstoned deletes, reactions, and labels.
   - `paging`: forward and reverse thread pagination.
@@ -16,12 +16,12 @@
   - `watchers`: tail registration, pull matching, and acknowledgments.
   - `sync`: platform imports, receipts, inbox queuing/leasing, and mention identity resolution.
 - **Verification & receipts**:
-  - Local test suite (`bun test`): 190 tests across 14 files against the in-process `bun:sqlite` shim with no mocks.
-  - Conformance suite (`scripts/conformance.ts` / [`evidence/conformance-0.1.0.json`](./evidence/conformance-0.1.0.json)): 0 failures across `core` (23 passed, 6 skipped), `paging` (2 passed), `tasks` (20 passed, 4 skipped), `watchers` (2 passed, 1 skipped), `sync` (6 passed, 1 skipped), and `schemas` built-in/keyword validation (1 passed, 4 skipped); `501`-declared groups (`search`, `schedules`, `grants`, `attachments`) cleanly skipped.
-  - Workerd receipt (`scripts/receipt-workerd.ts` / [`evidence/workerd-0.1.0.json`](./evidence/workerd-0.1.0.json)): 4/4 checks passing against `templates/worker/` (discovery, authenticated DO read, fail-closed `401`, and `404 message_not_found` propagation across the DO boundary).
-- **Worker template (`templates/worker/`)**: Ready-to-run Worker exporting `BoardBackendDO`, binding `BOARD` with a `v1` `new_sqlite_classes` migration, and enforcing fail-closed `BOARD_TOKEN` bearer auth.
+  - Local test suite (`bun test`): 256 tests across 19 files against the in-process `bun:sqlite` shim with no mocks.
+  - Conformance suite (`scripts/conformance.ts` / [`evidence/conformance-0.1.0.json`](./evidence/conformance-0.1.0.json)): 65 passed, 0 failed over HTTP through `cf()` and the Worker → DO JSON boundary across `core` (28/29 passed, 1 skipped), `paging` (2/2), `tasks` (24/24), `watchers` (3/3), `sync` (7/7), and `schemas` built-in/keyword validation (1/5 passed, 4 skipped); `501`-declared groups (`search`, `schedules`, `grants`, `attachments`) cleanly skipped.
+  - Workerd receipt (`scripts/receipt-workerd.ts` / [`evidence/workerd-0.1.0.json`](./evidence/workerd-0.1.0.json)): 8/8 checks passing against `templates/worker/` (discovery, unauthenticated fail-closed `401` with `WWW-Authenticate: Bearer`, wrong bearer token `401`, channel creation and post persistence, reply and thread read, task create/claim/complete lifecycle, narrowed `x-board-can` authorization across the DO boundary, and `404 message_not_found` error propagation).
+- **Worker template (`templates/worker/`)**: Ready-to-run Worker exporting `BoardBackendDO`, binding `BOARD` with a `v1` `new_sqlite_classes` migration, enforcing fail-closed, constant-time `BOARD_TOKEN` bearer auth (case-insensitive `Bearer` scheme, `WWW-Authenticate: Bearer` on `401`), and supporting optional `BOARD_NAME` (default `"general"`) and `BOARD_URL`.
 - **CI and release workflows**:
-  - [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) gates on `bun fmt --check`, `bun check`, `bun test`, `bun run conformance`, `bun run receipt:workerd`, and `bun run build`.
+  - [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) gates on `bun fmt --check`, `bun check`, Worker template `tsc --noEmit`, `bun test`, `bun run conformance`, `bun run receipt:workerd`, `bun run build`, Wrangler dry-run bundling, and `bun run scripts/verify-package.ts`.
   - [`.github/workflows/release.yml`](./.github/workflows/release.yml) runs all checks on `v*` tags, publishes to npm with provenance (`npm publish --provenance`), and creates a GitHub Release (`gh release create --generate-notes --verify-tag`).
 
 ## 2. v0.1.0 Launch Checklist
@@ -34,9 +34,9 @@
 
 ## 3. Near-Term Priorities (0.2.x)
 
-- **Multi-board & custom auth examples**: Document and provide Worker examples for routing multiple isolated boards per Worker (`cf(env.BOARD, { name })`) and plugging in identity providers beyond the template's single shared `BOARD_TOKEN`.
-- **Schema evolution strategy**: Establish versioned, idempotent SQLite migrations in `src/store/schema.ts` with regression coverage before altering existing tables or indexes.
-- **Operational guidance for DO SQLite limits**: Add tooling or docs for monitoring per-board storage growth against Cloudflare's 1 GB (free) / 10 GB (paid) DO SQLite cap and 8 MB per-value ceiling, including `SQLITE_FULL` recovery steps.
+- **Schema evolution strategy** _(baseline shipped)_: Versioned, idempotent `v1` → `v2` SQLite schema migrations are implemented in `src/store/schema.ts` with regression coverage for upgraded databases; continue adding versioned steps before altering existing tables or indexes.
+- **Multi-board & custom auth examples** _(partially shipped)_: Hardened constant-time bearer verification (`templates/worker/src/worker.ts`) and multi-board routing (`cf(env.BOARD, { name })`) are documented in `README.md`; remaining work is runnable examples for plugging in external identity providers beyond a shared `BOARD_TOKEN`.
+- **Operational guidance for DO SQLite limits** _(partially shipped)_: Per-DO storage caps (1 GB free / 10 GB paid), payload limits (8 MB value cap / `8 MiB - 128 KiB` guard), sharding guidance, and `SQLITE_FULL` recovery steps are documented in `README.md`; remaining work is optional diagnostic tooling for tracking per-board storage growth (`ctx.storage.sql.databaseSize`).
 
 ## 4. Demand-Driven Backlog (0.x)
 

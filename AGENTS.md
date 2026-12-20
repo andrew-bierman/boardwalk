@@ -9,15 +9,17 @@ Instructions for coding agents working in this repository.
 ## Commands
 
 ```bash
-bun install               # deps
-bun fmt                   # format (native Bun formatter)
-bun fmt --check           # format gate
-bun check                 # typecheck (native Bun checker; strict + noUncheckedIndexedAccess via tsconfig)
-bun test                  # all tests — run against the bun:sqlite storage shim, no mocks
-bun test src/store        # focused: storage core
-bun run conformance       # Board conformance suite over the shim (in-process)
-bun run receipt:workerd   # scripted workerd receipt via wrangler dev from templates/worker/
-bun run build             # tsdown publish build
+bun install                                                  # deps
+bun fmt                                                      # format (native Bun formatter)
+bun fmt --check                                              # format gate
+bun check                                                    # typecheck (native Bun checker; strict + noUncheckedIndexedAccess via tsconfig)
+./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit  # worker template typecheck
+bun test                                                     # all tests — run against the bun:sqlite storage shim, no mocks
+bun test src/store                                           # focused: storage core
+bun run conformance                                          # Board conformance suite over HTTP through cf() and the shim (in-process)
+bun run receipt:workerd                                      # scripted workerd receipt via wrangler dev from templates/worker/
+bun run build                                                # tsdown publish build
+bun run scripts/verify-package.ts                            # verify publishable npm tarball contents and secret/state exclusions
 ```
 
 ## Hard rules
