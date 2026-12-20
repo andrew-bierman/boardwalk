@@ -1164,6 +1164,13 @@ for (const kind of ["memory", "file"] as const) {
         expect(ids).not.toContain(absent.value.id);
         expect(ids).not.toContain(deletedLabeled.value.id);
         expect(ids).toHaveLength(3);
+
+        const protoKey = store.threadsPage({
+          channel: "dev",
+          labels: [["constructor", null]],
+        });
+        if (!protoKey.ok) throw new Error("threads page failed");
+        expect(protoKey.value.threads).toEqual([]);
       } finally {
         close();
       }

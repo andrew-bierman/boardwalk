@@ -351,6 +351,13 @@ describe("the events long-poll", () => {
       expect(labeled.events).toHaveLength(1);
       expect(labeled.events[0]!.message?.labels).toMatchObject({ triage: "" });
 
+      const protoKey = await fx.events(
+        CALLER,
+        { after: "0", label: [["constructor", null]] },
+        new AbortController().signal,
+      );
+      expect(protoKey.events).toEqual([]);
+
       const text = await fx.events(
         CALLER,
         { after: "0", text: "TAGGED" },
@@ -565,8 +572,6 @@ describe("the events long-poll", () => {
                 : null),
           })),
         ).toEqual([
-          { type: "channel.created", id: null, channel: "dev" },
-          { type: "channel.created", id: null, channel: "dev/sub" },
           { type: "message.posted", id: devPost, channel: "dev" },
           { type: "message.posted", id: devSubPost, channel: "dev/sub" },
           {
@@ -584,6 +589,16 @@ describe("the events long-poll", () => {
         );
         expect(forbiddenChannel.events).toEqual([]);
       }
+
+      // A malformed self-caller scope answers 400 invalid_scope instead of throwing an unhandled error.
+      const badScope: SelfCaller = {
+        self: null,
+        can: "bad*=read",
+        origin: {},
+      };
+      await expect(
+        events(badScope, { after: "0" }, new AbortController().signal),
+      ).rejects.toMatchObject({ status: 400, code: "invalid_scope" });
 
       // Full-access callers (both VerifiedCaller and SelfCaller) see every event.
       for (const caller of [fullVerified, CALLER] as const) {

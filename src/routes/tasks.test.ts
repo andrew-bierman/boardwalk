@@ -1401,6 +1401,13 @@ for (const kind of ["memory", "file"] as const) {
           valued,
         ]);
         expect(found.tasks.map((one) => one.message.id)).not.toContain(absent);
+
+        const protoKey = await routes.tasks(
+          caller,
+          { channel: "dev", label: [["constructor", null]], state: "all" },
+          signal(),
+        );
+        expect(protoKey.tasks).toEqual([]);
       } finally {
         fixture.close();
       }

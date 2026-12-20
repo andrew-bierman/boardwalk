@@ -32,7 +32,7 @@ import {
   type EventsPage,
   type MessageView,
 } from "@vercel/board";
-import { FULL_ACCESS, parseCan } from "@vercel/board/access";
+import { FULL_ACCESS, InvalidCan, parseCan } from "@vercel/board/access";
 import type { Access } from "@vercel/board/access";
 import { decodeEventCursor } from "../model/cursors.ts";
 import { createLabels } from "../model/labels.ts";
@@ -119,22 +119,20 @@ function isRecord(value: unknown): value is { [key: string]: JsonValue } {
 /** What channels this caller may read, normalized across both caller shapes. */
 function accessOf(caller: Caller): Access {
   if ("identity" in caller) return caller.identity.principal.access;
-  return caller.can === undefined
-    ? FULL_ACCESS
-    : FULL_ACCESS.narrow(parseCan(caller.can));
+  if (caller.can === undefined) return FULL_ACCESS;
+  try {
+    return FULL_ACCESS.narrow(parseCan(caller.can));
+  } catch (error) {
+    if (error instanceof InvalidCan) {
+      throw new HttpError(400, "invalid_scope", error.message);
+    }
+    throw error;
+  }
 }
 
-/** Whether the caller may read a journal row based on its message or payload channel. */
-function isReadable(
-  access: Access,
-  row: JournalEntry,
-  message: MessageView | null,
-): boolean {
-  if (message !== null) return access.readable(message.channel);
-  if (isRecord(row.payload) && typeof row.payload.channel === "string") {
-    return access.readable(row.payload.channel);
-  }
-  return access.readsAll;
+/** Whether the caller may read a journal row: its message's channel, or readsAll for non-message rows. */
+function isReadable(access: Access, message: MessageView | null): boolean {
+  return message === null ? access.readsAll : access.readable(message.channel);
 }
 
 function isLabelMap(value: JsonValue): value is BoardLabels {
@@ -214,7 +212,9 @@ function matchesFilters(
       ) {
         continue;
       }
-      const carried = message.labels[name];
+      const carried = Object.hasOwn(message.labels, name)
+        ? message.labels[name]
+        : undefined;
       if (values === null) {
         if (carried === undefined) return false;
       } else if (!values.some((value) => carried === value)) {
@@ -385,10 +385,7 @@ export function createEventsRoutes(
         row,
         read !== null && read.ok ? read.value : null,
       );
-      if (
-        isReadable(access, row, message) &&
-        matchesFilters(row, message, input)
-      ) {
+      if (isReadable(access, message) && matchesFilters(row, message, input)) {
         matched.push(toEventView(row, message));
       }
     }

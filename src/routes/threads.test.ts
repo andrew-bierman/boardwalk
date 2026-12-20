@@ -978,6 +978,13 @@ for (const kind of ["memory", "file"] as const) {
         expect(ids).toContain(valued);
         expect(ids).not.toContain(absent);
         expect(ids).toHaveLength(2);
+
+        const protoKey = await routes.threads(
+          caller,
+          { channel: "dev", label: [["constructor", null]] },
+          signal(),
+        );
+        expect(protoKey.threads).toEqual([]);
       } finally {
         close();
       }
