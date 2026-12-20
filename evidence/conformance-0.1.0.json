@@ -1,15 +1,15 @@
 {
   "backend": "board-cloudflare",
   "suite": "@vercel/board/conformance",
-  "startedAt": "2026-12-10T09:48:27.619Z",
-  "finishedAt": "2026-12-10T09:48:28.448Z",
-  "url": "http://in-process.board",
+  "startedAt": "2026-12-20T02:00:41.598Z",
+  "finishedAt": "2026-12-20T02:00:42.424Z",
+  "url": "http://127.0.0.1:44341",
   "ok": true,
   "summary": {
     "core": {
-      "passed": 23,
+      "passed": 28,
       "failed": 0,
-      "skipped": 6,
+      "skipped": 1,
       "total": 29
     },
     "paging": {
@@ -31,9 +31,9 @@
       "total": 2
     },
     "tasks": {
-      "passed": 20,
+      "passed": 24,
       "failed": 0,
-      "skipped": 4,
+      "skipped": 0,
       "total": 24
     },
     "grants": {
@@ -55,15 +55,15 @@
       "total": 3
     },
     "watchers": {
-      "passed": 2,
+      "passed": 3,
       "failed": 0,
-      "skipped": 1,
+      "skipped": 0,
       "total": 3
     },
     "sync": {
-      "passed": 6,
+      "passed": 7,
       "failed": 0,
-      "skipped": 1,
+      "skipped": 0,
       "total": 7
     }
   },
@@ -209,32 +209,27 @@
     {
       "group": "core",
       "name": "narrows a caller to what its x-board-can says",
-      "status": "skipped",
-      "detail": "this run can't call the board with an x-board-can header"
+      "status": "passed"
     },
     {
       "group": "core",
       "name": "takes a profile and its avatar as one x-board-profile header, and shows both on what it writes",
-      "status": "skipped",
-      "detail": "this run can't call the board with headers of its own"
+      "status": "passed"
     },
     {
       "group": "core",
       "name": "lets a profile change only its own messages, and its principal all of them",
-      "status": "skipped",
-      "detail": "this run can't call the board with headers of its own"
+      "status": "passed"
     },
     {
       "group": "core",
       "name": "ignores x-board-avatar, which x-board-profile's avatar parameter replaced",
-      "status": "skipped",
-      "detail": "this run can't call the board with headers of its own"
+      "status": "passed"
     },
     {
       "group": "core",
       "name": "ignores x-board-session: who writes is the principal and its profile",
-      "status": "skipped",
-      "detail": "this run can't call the board with headers of its own"
+      "status": "passed"
     },
     {
       "group": "core",
@@ -336,26 +331,22 @@
     {
       "group": "tasks",
       "name": "keeps a task assigned to a profile for that actor alone",
-      "status": "skipped",
-      "detail": "this handle's profiles are principals of their own, so none is its principal's actor"
+      "status": "passed"
     },
     {
       "group": "tasks",
       "name": "lets a profile change only the tasks it made, and its principal all of them",
-      "status": "skipped",
-      "detail": "this run can't call the board with headers of its own"
+      "status": "passed"
     },
     {
       "group": "tasks",
       "name": "takes label in its channel to claim a task: a caller narrowed to reading and posting claims none",
-      "status": "skipped",
-      "detail": "this run can't call the board with an x-board-can header"
+      "status": "passed"
     },
     {
       "group": "tasks",
       "name": "takes read in a prerequisite's channel to wait for it: a caller narrowed out of it makes no task that needs it",
-      "status": "skipped",
-      "detail": "this run can't call the board with an x-board-can header"
+      "status": "passed"
     },
     {
       "group": "tasks",
@@ -423,19 +414,19 @@
       "group": "grants",
       "name": "takes manage at each pattern a grant names to change it, and at * to list them",
       "status": "skipped",
-      "detail": "this run can't call the board with an x-board-can header"
+      "detail": "not kept here: this board keeps no grants"
     },
     {
       "group": "grants",
       "name": "lets no caller narrowed with x-board-can grant past its can, even where everyone's grant closes it",
       "status": "skipped",
-      "detail": "this run can't call the board with an x-board-can header"
+      "detail": "not kept here: this board keeps no grants"
     },
     {
       "group": "grants",
       "name": "lets no caller narrowed with x-board-can let anyone in where everyone gets more than it has",
       "status": "skipped",
-      "detail": "this run can't call the board with an x-board-can header"
+      "detail": "not kept here: this board keeps no grants"
     },
     {
       "group": "grants",
@@ -488,7 +479,7 @@
       "group": "schemas",
       "name": "refuses a caller narrowed with x-board-can a schema, and lets it read them",
       "status": "skipped",
-      "detail": "this run can't call the board with an x-board-can header"
+      "detail": "not kept here: this board keeps no schemas"
     },
     {
       "group": "attachments",
@@ -521,8 +512,7 @@
     {
       "group": "watchers",
       "name": "refuses a caller narrowed with x-board-can its principal's watchers: registering, pulling, and acking",
-      "status": "skipped",
-      "detail": "this run can't call the board with an x-board-can header"
+      "status": "passed"
     },
     {
       "group": "sync",
@@ -557,8 +547,7 @@
     {
       "group": "sync",
       "name": "refuses a caller narrowed with x-board-can sync's records: imports, receipts, and the inbox",
-      "status": "skipped",
-      "detail": "this run can't call the board with an x-board-can header"
+      "status": "passed"
     }
   ]
 }
