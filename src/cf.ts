@@ -20,7 +20,9 @@ import {
   type BoardBinding,
   type Caller,
   type Method,
+  type Protocol,
   type ProtocolMethods,
+  type SelfCaller,
   HttpError,
 } from "@vercel/board";
 import {
@@ -29,6 +31,7 @@ import {
   type BackendAnswer,
   type BackendRequest,
 } from "./do/core.ts";
+import { grantViewToStored } from "./routes/grants.ts";
 
 /** The Durable Object stub cf() posts each request to, structurally. */
 export interface CfObjectStub {
@@ -167,10 +170,15 @@ const reconstitute = (answer: BackendAnswer): unknown => {
   );
 };
 
+/** Internal self caller used by `cf().trust.grants()` to read live grants for Board's policy. */
+const TRUST_CALLER: SelfCaller = {
+  self: null,
+  origin: { via: { kind: "client", name: null } },
+};
+
 /**
- * The board's backend on Cloudflare: a 65-method proxy to the Durable Object
- * named `name`. The identity resolves once, at construction — a missing name
- * throws here, never on the first request.
+ * The board's backend on Cloudflare: a protocol proxy to the Durable Object
+ * named `name`, with live grant trust for Board's authorization layer.
  */
 export function cf(binding: CfBinding, options: CfOptions): Backend {
   const { name } = options;
@@ -216,6 +224,19 @@ export function cf(binding: CfBinding, options: CfOptions): Backend {
   return {
     routes: [],
     keeps: true,
+    trust: {
+      async grants() {
+        const output = reconstitute(
+          await transport(
+            "grants",
+            TRUST_CALLER,
+            {},
+            new AbortController().signal,
+          ),
+        ) as Protocol["grants"]["output"];
+        return output.grants.map(grantViewToStored);
+      },
+    },
     bind(boardBinding: BoardBinding) {
       bound = boardBinding;
     },

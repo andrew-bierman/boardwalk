@@ -50,6 +50,7 @@ import {
 } from "../model/profiles.ts";
 import { parseMessageRef, redactTombstone } from "../model/messages.ts";
 import type { AuthorBlob, LabelRefusal, StoreRefusal } from "../model/types.ts";
+import type { Tx } from "../store/commit.ts";
 import type { BoardStore } from "../store/store.ts";
 
 /** The backend's own version, as discovery answers it. */
@@ -117,6 +118,18 @@ export interface ThreadsRoutesOptions {
   validateBlocks?: (text: string) => void;
   /** Returns pending schedules replying in `rootId` for ThreadView inclusion. */
   schedulesForThread?: (rootId: string) => ScheduleView[];
+  /**
+   * Validates and prepares grant rewrites for an atomic channel rename;
+   * returns a hook invoked inside the rename transaction before commit.
+   */
+  prepareRename?: (
+    caller: Caller,
+    rename: {
+      from: string;
+      to: string;
+      under: { from: boolean; to: boolean };
+    },
+  ) => Promise<(tx: Tx) => void>;
 }
 
 /** The methods of the Backend's method table this module fills. */
@@ -518,7 +531,7 @@ export function createThreadsRoutes(
       return { channel: made.channel, created: made.created };
     },
 
-    /** Renames an existing channel atomically with its messages and metadata. */
+    /** Renames an existing channel atomically with its messages, grants, and metadata. */
     async renameChannel(
       caller,
       body,
@@ -531,10 +544,30 @@ export function createThreadsRoutes(
       if (from === to) {
         throw badRequest(`${from} is already its path`);
       }
+      if (store.channelView(from) === null) {
+        throw refusalToError({ code: "channel_not_found", path: from });
+      }
+      if (store.channelView(to) !== null) {
+        throw refusalToError({ code: "channel_exists", path: to });
+      }
+      let onBeforeCommit: ((tx: Tx) => void) | undefined;
+      if (options.prepareRename !== undefined) {
+        const paths = store.listChannelPaths();
+        const others = paths.filter((path) => path !== from && path !== to);
+        onBeforeCommit = await options.prepareRename(caller, {
+          from,
+          to,
+          under: {
+            from: others.some((path) => path.startsWith(`${from}/`)),
+            to: others.some((path) => path.startsWith(`${to}/`)),
+          },
+        });
+      }
       const renamed = store.renameChannel(
         from,
         to,
         authorOf(identity, caller).by,
+        onBeforeCommit ? { onBeforeCommit } : {},
       );
       if (!renamed.ok) throw refusalToError(renamed.refusal);
       return { channel: renamed.value };

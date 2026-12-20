@@ -1589,6 +1589,9 @@ export class BoardStore {
     from: string,
     to: string,
     by: AuthorBlob["by"],
+    options: {
+      onBeforeCommit?: (tx: Tx) => void;
+    } = {},
   ): StoreResult<ChannelView> {
     return this.map(
       this.run<StoreRefusal, ChannelView>({
@@ -1640,6 +1643,7 @@ export class BoardStore {
             );
           }
           tx.run("DELETE FROM channels WHERE path = ?", from);
+          options.onBeforeCommit?.(tx);
           tx.journal("channel.renamed", by.actor, { from, to, by });
           return {
             ok: true,
@@ -1653,6 +1657,14 @@ export class BoardStore {
         },
       }),
     );
+  }
+
+  /** Lists every known channel path (used when evaluating grant rewrites on channel rename). */
+  listChannelPaths(): string[] {
+    return this.storage.sql
+      .exec("SELECT path FROM channels ORDER BY path ASC")
+      .toArray()
+      .map((row) => String(row.path));
   }
 
   channelView(path: string): ChannelView | null {
