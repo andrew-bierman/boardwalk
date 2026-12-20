@@ -6,18 +6,21 @@
  *   (`POST /tasks/claim`) with zero inbound ports needed.
  * - `"push"`: lightweight loopback (`127.0.0.1`) HTTP receiver intended behind
  *   a `cloudflared` tunnel + Cloudflare Access Service Token, protected by
- *   constant-time Web Crypto HMAC-SHA256 verification and replay rejection.
+ *   constant-time Web Crypto HMAC-SHA256 verification bound to method + path
+ *   + body, replay cache, and duplicate-job conflict guards.
  *
  * IMPORTANT: Never import this file from Worker entrypoints (`src/index.ts`,
  * `src/worker.ts`). It relies on Bun/Node filesystem and subprocess APIs.
  */
+import { existsSync, realpathSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
-import { resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { readBoundedBody } from "boardwalk-cf/sync";
 import {
   BOARDWALK_SIGNATURE_HEADER,
   BOARDWALK_TIMESTAMP_HEADER,
   DEFAULT_PUSH_TOLERANCE_SECONDS,
+  normalizePushPathname,
   verifyPushDispatchSignature,
 } from "./push.ts";
 import {
@@ -32,11 +35,39 @@ const DEFAULT_WAIT_SECONDS = 25;
 const DEFAULT_POLL_IDLE_MS = 1_500;
 const DEFAULT_POLL_ERROR_MS = 3_000;
 const DEFAULT_PUSH_MAX_BODY_BYTES = 262_144;
+const DEFAULT_MAX_OUTPUT_BYTES = 65_536;
+const DEFAULT_KILL_GRACE_MS = 2_000;
+const DEFAULT_MAX_TRACKED_RUNS = 500;
+const DEFAULT_MAX_REPLAY_ENTRIES = 10_000;
 const MAX_REPLY_CHARS = 9_000;
 const MAX_SETTLE_CHARS = 900;
 
 const SAFE_JOB_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_REPO_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
+const TERMINAL_RENEW_STATUSES: ReadonlySet<number> = new Set([
+  400, 404, 409, 410,
+]);
+
+/** Host daemon secrets stripped from `process.env` before spawning agent children. */
+const SENSITIVE_HOST_ENV_KEYS: readonly string[] = [
+  "RUNNER_PUSH_SECRET",
+  "CF_ACCESS_CLIENT_ID",
+  "CF_ACCESS_CLIENT_SECRET",
+  "RUNNER_CF_ACCESS_CLIENT_ID",
+  "RUNNER_CF_ACCESS_CLIENT_SECRET",
+  "BOARD_TOKEN",
+];
+
+class BoardHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "BoardHttpError";
+    this.status = status;
+  }
+}
 
 export interface LocalAgentExecutionContext {
   job: RunnerJob;
@@ -79,12 +110,16 @@ export interface LocalRunnerBaseConfig {
    * Example: `["claude", "--print"]` or `["bun", "run", "agent.ts"]`.
    */
   command: readonly string[];
-  /** Extra environment variables passed to the agent subprocess. */
+  /** Extra environment variables explicitly granted to the agent subprocess. */
   env?: Record<string, string>;
   /** Claim lease length in seconds (defaults to 180). */
   leaseSeconds?: number;
   /** Lease renewal interval override in milliseconds (defaults to half the lease). */
   renewIntervalMs?: number;
+  /** Hard byte cap captured per stream (`stdout` / `stderr`, defaults to 65,536). */
+  maxOutputBytes?: number;
+  /** Grace period in ms between `SIGTERM` and `SIGKILL` escalation (defaults to 2,000). */
+  killGraceMs?: number;
   /** Whether to clean up the worktree directory after job settlement (defaults to `true`). */
   cleanupWorktree?: boolean;
   /** Injectable `fetch` for Boardwalk HTTP calls (used by in-process tests). */
@@ -119,6 +154,8 @@ export interface LocalPushConfig extends LocalRunnerBaseConfig {
   toleranceSeconds?: number;
   /** Max accepted push payload size in bytes (defaults to 262,144). */
   maxBodyBytes?: number;
+  /** Max finished run records retained in memory (defaults to 500). */
+  maxTrackedRuns?: number;
   /** Hostname to bind when starting `createLocalPushServer` (defaults to `"127.0.0.1"`). */
   hostname?: string;
   /** Port to listen on for `createLocalPushServer` (defaults to `8788`). */
@@ -139,6 +176,7 @@ export interface LocalPullResult {
   worktreePath?: string;
   summary?: string;
   renewals?: number;
+  claimLost?: boolean;
 }
 
 interface ClaimedTaskPayload {
@@ -157,12 +195,42 @@ interface ClaimedTaskPayload {
 }
 
 function isInsideTmpfs(resolvedPath: string): boolean {
-  return resolvedPath === "/tmp" || resolvedPath.startsWith("/tmp/");
+  return (
+    resolvedPath === "/tmp" ||
+    resolvedPath.startsWith("/tmp/") ||
+    resolvedPath === "/private/tmp" ||
+    resolvedPath.startsWith("/private/tmp/")
+  );
+}
+
+/**
+ * Resolves the realpath of `targetPath` or its nearest existing ancestor so
+ * symlinks pointing into `/tmp` or `/private/tmp` are detected even before
+ * leaf directories are created.
+ */
+function resolveNearestRealpath(targetPath: string): string {
+  const absolute = resolve(targetPath);
+  const trailing: string[] = [];
+  let cursor = absolute;
+
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    const base = cursor.slice(
+      parent.endsWith(sep) ? parent.length : parent.length + 1,
+    );
+    trailing.unshift(base);
+    cursor = parent;
+  }
+
+  const realBase = existsSync(cursor) ? realpathSync(cursor) : cursor;
+  return trailing.length > 0 ? join(realBase, ...trailing) : realBase;
 }
 
 /**
  * Computes an isolated worktree directory strictly inside `worktreesDir`,
- * rejecting `/tmp` targets and any path-traversal attempts in `repo` or `jobId`.
+ * rejecting `/tmp`, `/private/tmp`, symlinked tmpfs paths, and any
+ * path-traversal attempts in `repo` or `jobId`.
  */
 export function buildWorktreePath(
   worktreesDir: string,
@@ -177,6 +245,12 @@ export function buildWorktreePath(
   if (isInsideTmpfs(resolvedBase)) {
     throw new Error(
       `worktreesDir must not reside in /tmp (tmpfs): ${resolvedBase}`,
+    );
+  }
+  const realBase = resolveNearestRealpath(resolvedBase);
+  if (isInsideTmpfs(realBase)) {
+    throw new Error(
+      `worktreesDir resolves to /tmp (tmpfs) via symlink: ${realBase}`,
     );
   }
 
@@ -223,6 +297,22 @@ function truncateText(text: string, maxChars: number): string {
   return `${trimmed.slice(0, Math.max(0, maxChars - 3))}...`;
 }
 
+function buildSanitizedChildEnv(
+  baseEnv: Record<string, string | undefined>,
+  explicitEnv: Record<string, string> | undefined,
+  jobEnv: Record<string, string>,
+): Record<string, string | undefined> {
+  const sanitized: Record<string, string | undefined> = { ...baseEnv };
+  for (const key of SENSITIVE_HOST_ENV_KEYS) {
+    delete sanitized[key];
+  }
+  return {
+    ...sanitized,
+    ...explicitEnv,
+    ...jobEnv,
+  };
+}
+
 function createBoardClient(config: LocalRunnerBaseConfig) {
   const baseUrl = config.boardUrl.replace(/\/+$/, "");
   const fetchFn = config.fetch ?? globalThis.fetch.bind(globalThis);
@@ -254,6 +344,7 @@ function createBoardClient(config: LocalRunnerBaseConfig) {
       method: "POST",
       headers: buildHeaders(true),
       body: JSON.stringify(body),
+      redirect: "error",
       signal,
     });
     const text = await response.text();
@@ -273,7 +364,7 @@ function createBoardClient(config: LocalRunnerBaseConfig) {
           "string"
           ? (parsed as { error: { message: string } }).error.message
           : `Boardwalk HTTP ${response.status} on ${path}`;
-      throw new Error(errorMessage);
+      throw new BoardHttpError(response.status, errorMessage);
     }
     return parsed as T;
   };
@@ -376,17 +467,71 @@ function createBoardClient(config: LocalRunnerBaseConfig) {
   };
 }
 
+/**
+ * Reads up to `maxBytes` from a stream while continuing to drain any remaining
+ * chunks so a noisy child process cannot OOM the host daemon or deadlock on a
+ * full pipe buffer.
+ */
+async function readBoundedStream(
+  stream: ReadableStream<Uint8Array> | number | null | undefined,
+  maxBytes: number,
+): Promise<string> {
+  if (!stream || typeof stream === "number") return "";
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let captured = 0;
+  let truncated = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (captured < maxBytes) {
+        const remaining = maxBytes - captured;
+        if (value.byteLength <= remaining) {
+          chunks.push(value);
+          captured += value.byteLength;
+        } else {
+          chunks.push(value.subarray(0, remaining));
+          captured += remaining;
+          truncated = true;
+        }
+      } else {
+        truncated = true;
+      }
+    }
+  } catch {
+    // Stream closed early when process was killed.
+  } finally {
+    reader.releaseLock();
+  }
+
+  const merged = new Uint8Array(captured);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const decoded = new TextDecoder().decode(merged);
+  return truncated ? `${decoded}\n[output truncated]` : decoded;
+}
+
 async function runSubprocessArgv(
   argv: readonly string[],
   options: {
     cwd: string;
     env: Record<string, string | undefined>;
     signal?: AbortSignal;
+    maxOutputBytes?: number;
+    killGraceMs?: number;
   },
 ): Promise<LocalAgentExecutionResult> {
   if (argv.length === 0) {
     throw new Error("Agent command argv array must not be empty");
   }
+  const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+  const killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
+
   const proc = Bun.spawn([...argv], {
     cwd: options.cwd,
     env: options.env,
@@ -394,13 +539,24 @@ async function runSubprocessArgv(
     stderr: "pipe",
   });
 
+  let killTimer: ReturnType<typeof setTimeout> | null = null;
   const onAbort = () => {
     try {
       proc.kill("SIGTERM");
     } catch {
-      // Process may have already exited.
+      return;
+    }
+    if (killTimer === null) {
+      killTimer = setTimeout(() => {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }, killGraceMs);
     }
   };
+
   if (options.signal) {
     if (options.signal.aborted) {
       onAbort();
@@ -411,20 +567,37 @@ async function runSubprocessArgv(
 
   try {
     const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
+      readBoundedStream(proc.stdout, maxOutputBytes),
+      readBoundedStream(proc.stderr, maxOutputBytes),
       proc.exited,
     ]);
     return { exitCode, stdout, stderr };
   } finally {
+    if (killTimer !== null) {
+      clearTimeout(killTimer);
+    }
     options.signal?.removeEventListener("abort", onAbort);
   }
 }
 
 async function prepareWorktree(
+  worktreesDir: string,
   worktreePath: string,
   repoDir: string | undefined,
 ): Promise<{ usedGitWorktree: boolean }> {
+  const realBase = resolveNearestRealpath(worktreesDir);
+  if (isInsideTmpfs(realBase)) {
+    throw new Error(
+      `worktreesDir resolves to /tmp (tmpfs) via symlink: ${realBase}`,
+    );
+  }
+  const realTarget = resolveNearestRealpath(worktreePath);
+  if (isInsideTmpfs(realTarget)) {
+    throw new Error(
+      `worktreePath resolves to /tmp (tmpfs) via symlink: ${realTarget}`,
+    );
+  }
+
   const parentDir = resolve(worktreePath, "..");
   await mkdir(parentDir, { recursive: true });
 
@@ -482,63 +655,92 @@ async function executeLocalJob(
   config: LocalRunnerBaseConfig,
   job: RunnerJob,
   claim: { epoch: number; token: string },
-  signal: AbortSignal,
+  outerSignal: AbortSignal,
 ): Promise<{
   ok: boolean;
   exitCode: number;
-  worktreePath: string;
+  worktreePath: string | undefined;
   summary: string;
   renewals: number;
+  claimLost: boolean;
 }> {
   const client = createBoardClient(config);
   const leaseSeconds = config.leaseSeconds ?? DEFAULT_LEASE_SECONDS;
   const renewIntervalMs =
     config.renewIntervalMs ?? Math.max(1_000, Math.floor(leaseSeconds * 500));
-  const worktreePath = buildWorktreePath(config.worktreesDir, job.repo, job.id);
 
+  const jobAbort = new AbortController();
+  const onOuterAbort = () => jobAbort.abort();
+  if (outerSignal.aborted) {
+    jobAbort.abort();
+  } else {
+    outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+  }
+
+  let worktreePath: string | null = null;
   let usedGitWorktree = false;
   let renewals = 0;
+  let claimLost = false;
   let renewTimer: ReturnType<typeof setInterval> | null = null;
   let renewing = false;
 
   try {
-    const prepared = await prepareWorktree(worktreePath, config.repoDir);
+    worktreePath = buildWorktreePath(config.worktreesDir, job.repo, job.id);
+    const prepared = await prepareWorktree(
+      config.worktreesDir,
+      worktreePath,
+      config.repoDir,
+    );
     usedGitWorktree = prepared.usedGitWorktree;
 
     renewTimer = setInterval(() => {
-      if (renewing || signal.aborted) return;
+      if (renewing || jobAbort.signal.aborted) return;
       renewing = true;
       void client
-        .renewTask(job.taskId, claim.epoch, claim.token, leaseSeconds, signal)
+        .renewTask(
+          job.taskId,
+          claim.epoch,
+          claim.token,
+          leaseSeconds,
+          jobAbort.signal,
+        )
         .then(() => {
           renewals += 1;
         })
-        .catch(() => {
-          // Next renewal or final settle will observe claim state.
+        .catch((error: unknown) => {
+          if (
+            error instanceof BoardHttpError &&
+            TERMINAL_RENEW_STATUSES.has(error.status)
+          ) {
+            claimLost = true;
+            jobAbort.abort();
+          }
         })
         .finally(() => {
           renewing = false;
         });
     }, renewIntervalMs);
 
+    const childEnv = buildSanitizedChildEnv(process.env, config.env, {
+      BOARD_URL: config.boardUrl,
+      BOARD_NAME: job.board,
+      BOARD_CHANNEL: job.channel,
+      BOARD_TASK_ID: job.taskId,
+      BOARD_JOB_ID: job.id,
+      BOARD_REPO: job.repo,
+      BOARD_ROLE: job.role,
+      BOARD_PROMPT: job.prompt,
+      BOARD_WORKTREE: worktreePath,
+    });
+
     const execResult = config.executor
-      ? await config.executor({ job, worktreePath, signal })
+      ? await config.executor({ job, worktreePath, signal: jobAbort.signal })
       : await runSubprocessArgv(config.command, {
           cwd: worktreePath,
-          env: {
-            ...process.env,
-            ...config.env,
-            BOARD_URL: config.boardUrl,
-            BOARD_NAME: job.board,
-            BOARD_CHANNEL: job.channel,
-            BOARD_TASK_ID: job.taskId,
-            BOARD_JOB_ID: job.id,
-            BOARD_REPO: job.repo,
-            BOARD_ROLE: job.role,
-            BOARD_PROMPT: job.prompt,
-            BOARD_WORKTREE: worktreePath,
-          },
-          signal,
+          env: childEnv,
+          signal: jobAbort.signal,
+          maxOutputBytes: config.maxOutputBytes,
+          killGraceMs: config.killGraceMs,
         });
 
     if (renewTimer !== null) {
@@ -546,7 +748,18 @@ async function executeLocalJob(
       renewTimer = null;
     }
 
-    const ok = execResult.exitCode === 0 && !signal.aborted;
+    if (claimLost) {
+      return {
+        ok: false,
+        exitCode: execResult.exitCode,
+        worktreePath,
+        summary: "claim lost or task canceled while running",
+        renewals,
+        claimLost: true,
+      };
+    }
+
+    const ok = execResult.exitCode === 0 && !jobAbort.signal.aborted;
     const rawOutput = [execResult.stdout.trim(), execResult.stderr.trim()]
       .filter((chunk) => chunk.length > 0)
       .join("\n");
@@ -576,7 +789,7 @@ async function executeLocalJob(
         settleSummary,
       );
     } else {
-      const reason = signal.aborted
+      const reason = jobAbort.signal.aborted
         ? "job stopped by runner"
         : settleSummary || `command exited with code ${execResult.exitCode}`;
       await client.failTask(job.taskId, claim.epoch, claim.token, reason);
@@ -588,6 +801,7 @@ async function executeLocalJob(
       worktreePath,
       summary: settleSummary,
       renewals,
+      claimLost: false,
     };
   } catch (error) {
     if (renewTimer !== null) {
@@ -598,24 +812,28 @@ async function executeLocalJob(
       error instanceof Error ? error.message : "local runner execution failed",
       MAX_SETTLE_CHARS,
     );
-    await client
-      .reply(job.taskId, `Runner (${job.role}) failed: ${reason}`)
-      .catch(() => {});
-    await client
-      .failTask(job.taskId, claim.epoch, claim.token, reason)
-      .catch(() => {});
+    if (!claimLost) {
+      await client
+        .reply(job.taskId, `Runner (${job.role}) failed: ${reason}`)
+        .catch(() => {});
+      await client
+        .failTask(job.taskId, claim.epoch, claim.token, reason)
+        .catch(() => {});
+    }
     return {
       ok: false,
       exitCode: 1,
-      worktreePath,
+      worktreePath: worktreePath ?? undefined,
       summary: reason,
       renewals,
+      claimLost,
     };
   } finally {
+    outerSignal.removeEventListener("abort", onOuterAbort);
     if (renewTimer !== null) {
       clearInterval(renewTimer);
     }
-    if (config.cleanupWorktree !== false) {
+    if (worktreePath !== null && config.cleanupWorktree !== false) {
       await cleanupWorktreeDir(worktreePath, config.repoDir, usedGitWorktree);
     }
   }
@@ -694,6 +912,7 @@ export async function runLocalPullOnce(
     worktreePath: outcome.worktreePath,
     summary: outcome.summary,
     renewals: outcome.renewals,
+    claimLost: outcome.claimLost,
   };
 }
 
@@ -749,28 +968,67 @@ interface LocalTrackedRun {
 const RUN_STATUS_ROUTE = /^\/runs\/([^/]+)$/;
 const RUN_STOP_ROUTE = /^\/runs\/([^/]+)\/stop$/;
 
+function decodeRouteSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+export interface LocalPushHandler {
+  (request: Request): Promise<Response>;
+  abortAll(): void;
+}
+
 /**
  * Creates the HTTP request handler for local `"push"` mode (intended behind
  * `cloudflared` tunnel + Cloudflare Access Service Token). Verifies
- * `X-Boardwalk-Signature-256` + `X-Boardwalk-Timestamp` with a bounded body
- * read before invoking the same worktree/agent execution pipeline.
+ * method+path+body-bound `X-Boardwalk-Signature-256` + `X-Boardwalk-Timestamp`
+ * with a bounded body read, replay cache, and active-run conflict protection.
  */
 export function createLocalPushHandler(
   config: LocalPushConfig,
-): (request: Request) => Promise<Response> {
+): LocalPushHandler {
   if (config.signingSecret.trim().length === 0) {
     throw new Error("Local push handler requires a non-empty signingSecret");
   }
   const maxBodyBytes = config.maxBodyBytes ?? DEFAULT_PUSH_MAX_BODY_BYTES;
   const toleranceSeconds =
     config.toleranceSeconds ?? DEFAULT_PUSH_TOLERANCE_SECONDS;
+  const maxTrackedRuns = config.maxTrackedRuns ?? DEFAULT_MAX_TRACKED_RUNS;
   const now = config.now ?? Date.now;
   const runs = new Map<string, LocalTrackedRun>();
+  const seenSignatures = new Map<string, number>();
   const client = createBoardClient(config);
 
-  return async (request: Request): Promise<Response> => {
+  const pruneReplayCache = (nowSeconds: number): void => {
+    const cutoff = nowSeconds - toleranceSeconds;
+    for (const [sig, ts] of seenSignatures) {
+      if (ts < cutoff) {
+        seenSignatures.delete(sig);
+      }
+    }
+    while (seenSignatures.size > DEFAULT_MAX_REPLAY_ENTRIES) {
+      const oldestKey = seenSignatures.keys().next().value;
+      if (oldestKey === undefined) break;
+      seenSignatures.delete(oldestKey);
+    }
+  };
+
+  const pruneFinishedRuns = (): void => {
+    if (runs.size <= maxTrackedRuns) return;
+    for (const [id, entry] of runs) {
+      if (runs.size <= maxTrackedRuns) break;
+      if (entry.status !== "running") {
+        runs.delete(id);
+      }
+    }
+  };
+
+  const handler = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
-    const pathname = url.pathname.replace(/\/+$/, "") || "/";
+    const pathname = normalizePushPathname(url.pathname);
 
     const bodyRead =
       request.method === "GET" || request.method === "HEAD"
@@ -780,12 +1038,21 @@ export function createLocalPushHandler(
       return bodyRead.response;
     }
 
+    const timestampHeader = request.headers.get(BOARDWALK_TIMESTAMP_HEADER);
+    const signatureHeader = request.headers.get(BOARDWALK_SIGNATURE_HEADER);
+    const nowMs = now();
+
     const valid = await verifyPushDispatchSignature(
       config.signingSecret,
       bodyRead.bytes,
-      request.headers.get(BOARDWALK_TIMESTAMP_HEADER),
-      request.headers.get(BOARDWALK_SIGNATURE_HEADER),
-      { nowMs: now(), toleranceSeconds },
+      timestampHeader,
+      signatureHeader,
+      {
+        nowMs,
+        toleranceSeconds,
+        method: request.method,
+        pathname,
+      },
     );
     if (!valid) {
       return Response.json(
@@ -794,10 +1061,30 @@ export function createLocalPushHandler(
       );
     }
 
+    // Replay cache for mutating signed requests (POST /dispatch, POST /runs/:id/stop).
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      const nowSeconds = Math.floor(nowMs / 1000);
+      pruneReplayCache(nowSeconds);
+      const replayKey = `${request.method.toUpperCase()}:${pathname}:${timestampHeader ?? ""}:${signatureHeader ?? ""}`;
+      if (seenSignatures.has(replayKey)) {
+        return Response.json(
+          { ok: false, error: "replayed_signature" },
+          { status: 401 },
+        );
+      }
+      seenSignatures.set(replayKey, Number(timestampHeader));
+    }
+
     // GET /runs/:runId
     const statusMatch = RUN_STATUS_ROUTE.exec(pathname);
     if (statusMatch && request.method === "GET") {
-      const runId = decodeURIComponent(statusMatch[1]!);
+      const runId = decodeRouteSegment(statusMatch[1]!);
+      if (runId === null) {
+        return Response.json(
+          { ok: false, error: "invalid_request" },
+          { status: 400 },
+        );
+      }
       const tracked = runs.get(runId);
       if (!tracked) {
         return Response.json(
@@ -816,7 +1103,32 @@ export function createLocalPushHandler(
     // POST /runs/:runId/stop
     const stopMatch = RUN_STOP_ROUTE.exec(pathname);
     if (stopMatch && request.method === "POST") {
-      const runId = decodeURIComponent(stopMatch[1]!);
+      const runId = decodeRouteSegment(stopMatch[1]!);
+      if (runId === null) {
+        return Response.json(
+          { ok: false, error: "invalid_request" },
+          { status: 400 },
+        );
+      }
+      let stopBody: unknown;
+      try {
+        stopBody = JSON.parse(new TextDecoder().decode(bodyRead.bytes));
+      } catch {
+        return Response.json(
+          { ok: false, error: "invalid_json" },
+          { status: 400 },
+        );
+      }
+      if (
+        typeof stopBody !== "object" ||
+        stopBody === null ||
+        (stopBody as { runId?: unknown }).runId !== runId
+      ) {
+        return Response.json(
+          { ok: false, error: "run_id_mismatch" },
+          { status: 400 },
+        );
+      }
       const tracked = runs.get(runId);
       if (!tracked) {
         return Response.json({ ok: true, runId, stopped: false });
@@ -863,6 +1175,20 @@ export function createLocalPushHandler(
       );
     }
 
+    // Reject duplicate active run ID so we never overwrite an active AbortController or delete its worktree.
+    const existingRun = runs.get(rawJob.id);
+    if (existingRun?.status === "running") {
+      return Response.json(
+        {
+          ok: false,
+          runId: rawJob.id,
+          error: "conflict",
+          detail: "run is already active",
+        },
+        { status: 409 },
+      );
+    }
+
     // Validate worktree path up front before acknowledging dispatch.
     try {
       buildWorktreePath(config.worktreesDir, rawJob.repo, rawJob.id);
@@ -877,6 +1203,7 @@ export function createLocalPushHandler(
       );
     }
 
+    pruneFinishedRuns();
     const controller = new AbortController();
     const record: LocalTrackedRun = {
       runId: rawJob.id,
@@ -915,6 +1242,8 @@ export function createLocalPushHandler(
           record.detail =
             error instanceof Error ? error.message : "push job failed";
         }
+      } finally {
+        pruneFinishedRuns();
       }
     };
 
@@ -939,6 +1268,18 @@ export function createLocalPushHandler(
       { status: 202 },
     );
   };
+
+  return Object.assign(handler, {
+    abortAll(): void {
+      for (const tracked of runs.values()) {
+        if (tracked.status === "running") {
+          tracked.controller.abort();
+          tracked.status = "stopped";
+          tracked.detail = "server shutting down";
+        }
+      }
+    },
+  });
 }
 
 /**
@@ -962,6 +1303,7 @@ export function createLocalPushServer(config: LocalPushConfig): {
     server,
     url: `http://${server.hostname}:${server.port}`,
     stop: () => {
+      handler.abortAll();
       server.stop(true);
     },
   };

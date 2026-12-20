@@ -1,7 +1,8 @@
 /**
  * Worker-side HTTPS push runner (`kind: "local", mode: "push"`) with Web Crypto
- * HMAC-SHA256 dispatch signing, replay protection, strict HTTPS enforcement,
- * and optional Cloudflare Access Service Token headers for `cloudflared` tunnels.
+ * HMAC-SHA256 dispatch signing bound to HTTP method + pathname + body, replay
+ * protection, strict HTTPS & SSRF enforcement, and optional Cloudflare Access
+ * Service Token headers for `cloudflared` tunnels.
  *
  * 100% `workerd`-compatible — zero Node/Bun-only imports.
  */
@@ -24,6 +25,11 @@ export const DEFAULT_PUSH_TIMEOUT_MS = 15_000;
 
 const SIGNATURE_FORMAT = /^sha256=[0-9a-fA-F]{64}$/;
 const UNIX_SECONDS_FORMAT = /^\d+$/;
+const HOSTNAME_PATTERN =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const IPV4_LITERAL = /^\d+(?:\.\d+){3}$/;
+const INTERNAL_HOST_SUFFIX =
+  /(?:^|\.)(?:localhost|local|internal|home|lan|corp|intranet)$/i;
 const encoder = new TextEncoder();
 
 export interface PushSignatureOptions {
@@ -31,6 +37,10 @@ export interface PushSignatureOptions {
   nowMs?: number;
   /** Replay window tolerance in seconds (defaults to 300 = 5 minutes). */
   toleranceSeconds?: number;
+  /** HTTP method bound into the HMAC payload (defaults to `"POST"`). */
+  method?: string;
+  /** Request pathname bound into the HMAC payload (defaults to `"/dispatch"`). */
+  pathname?: string;
 }
 
 export interface SignedPushHeaders {
@@ -38,11 +48,23 @@ export interface SignedPushHeaders {
   signature: string;
 }
 
+export function normalizePushPathname(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  const withLeading = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  return withLeading.length > 1 ? withLeading.replace(/\/+$/, "") : withLeading;
+}
+
 function buildSigningBytes(
   timestamp: string,
+  method: string,
+  pathname: string,
   rawBody: string | Uint8Array,
 ): Uint8Array {
-  const prefix = encoder.encode(`${timestamp}.`);
+  const normalizedMethod = method.trim().toUpperCase();
+  const normalizedPath = normalizePushPathname(pathname);
+  const prefix = encoder.encode(
+    `${timestamp}.${normalizedMethod}.${normalizedPath}.`,
+  );
   const bodyBytes =
     typeof rawBody === "string" ? encoder.encode(rawBody) : rawBody;
   const combined = new Uint8Array(prefix.byteLength + bodyBytes.byteLength);
@@ -53,19 +75,22 @@ function buildSigningBytes(
 
 /**
  * Computes `X-Boardwalk-Timestamp` (Unix seconds) and
- * `X-Boardwalk-Signature-256` (`sha256=<hex>` over `${timestamp}.${rawBody}`).
+ * `X-Boardwalk-Signature-256` (`sha256=<hex>` over
+ * `${timestamp}.${METHOD}.${pathname}.${rawBody}`).
  */
 export async function signPushDispatch(
   secret: string,
   rawBody: string | Uint8Array,
-  options?: Pick<PushSignatureOptions, "nowMs">,
+  options?: Pick<PushSignatureOptions, "nowMs" | "method" | "pathname">,
 ): Promise<SignedPushHeaders> {
   if (secret.trim().length === 0) {
     throw new Error("Push runner signing secret must not be empty");
   }
   const nowMs = options?.nowMs ?? Date.now();
   const timestamp = String(Math.floor(nowMs / 1000));
-  const signingInput = buildSigningBytes(timestamp, rawBody);
+  const method = options?.method ?? "POST";
+  const pathname = options?.pathname ?? "/dispatch";
+  const signingInput = buildSigningBytes(timestamp, method, pathname, rawBody);
   const digest = await computeHmacSha256Hex(secret, signingInput);
   return {
     timestamp,
@@ -75,7 +100,8 @@ export async function signPushDispatch(
 
 /**
  * Constant-time Web Crypto verification for `X-Boardwalk-Signature-256` and
- * `X-Boardwalk-Timestamp` with a 5-minute replay window by default.
+ * `X-Boardwalk-Timestamp` bound to HTTP method + pathname + body, with a
+ * 5-minute replay window by default.
  */
 export async function verifyPushDispatchSignature(
   secret: string,
@@ -113,14 +139,22 @@ export async function verifyPushDispatchSignature(
     return false;
   }
 
-  const signingInput = buildSigningBytes(timestampHeader, rawBody);
+  const method = options?.method ?? "POST";
+  const pathname = options?.pathname ?? "/dispatch";
+  const signingInput = buildSigningBytes(
+    timestampHeader,
+    method,
+    pathname,
+    rawBody,
+  );
   const expectedHex = signatureHeader.slice("sha256=".length);
   return verifyHmacSha256Hex(secret, signingInput, expectedHex);
 }
 
 /**
- * Validates that `pushUrl` is a strict `https://` URL without embedded
- * credentials (intended for a `cloudflared` tunnel hostname).
+ * Validates that `pushUrl` is a strict public `https://` URL without embedded
+ * credentials, query strings, fragments, IPv4/IPv6 literals, `localhost`, or
+ * private/internal suffixes (intended for a `cloudflared` tunnel hostname).
  */
 export function validatePushUrl(rawUrl: string): URL {
   const trimmed = rawUrl.trim();
@@ -138,8 +172,23 @@ export function validatePushUrl(rawUrl: string): URL {
   if (parsed.username !== "" || parsed.password !== "") {
     throw new Error("Runner pushUrl must not contain embedded credentials");
   }
-  if (parsed.hostname.trim().length === 0) {
-    throw new Error("Runner pushUrl must specify a hostname");
+  if (parsed.search !== "" || parsed.hash !== "") {
+    throw new Error(
+      "Runner pushUrl must not contain query strings or URL fragments",
+    );
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (
+    hostname.length === 0 ||
+    hostname.startsWith("[") ||
+    hostname.includes(":") ||
+    IPV4_LITERAL.test(hostname) ||
+    INTERNAL_HOST_SUFFIX.test(hostname) ||
+    !HOSTNAME_PATTERN.test(hostname)
+  ) {
+    throw new Error(
+      `Runner pushUrl must target a public DNS hostname (rejected: ${hostname || "empty"})`,
+    );
   }
   return parsed;
 }
@@ -219,11 +268,16 @@ export class PushRunner implements Runner {
     this.now = options.now ?? Date.now;
   }
 
-  private async signedHeaders(rawBody: string): Promise<Headers> {
+  private async signedHeaders(
+    method: string,
+    targetUrl: string,
+    rawBody: string,
+  ): Promise<Headers> {
+    const pathname = new URL(targetUrl).pathname;
     const { timestamp, signature } = await signPushDispatch(
       this.signingSecret,
       rawBody,
-      { nowMs: this.now() },
+      { nowMs: this.now(), method, pathname },
     );
     const headers = new Headers({
       accept: "application/json",
@@ -242,11 +296,11 @@ export class PushRunner implements Runner {
     signal?: AbortSignal,
   ): Promise<RunnerDispatchResult> {
     const rawBody = JSON.stringify({ job });
-    const headers = await this.signedHeaders(rawBody);
-    headers.set("content-type", "application/json");
     const targetUrl = this.baseUrl.endsWith("/dispatch")
       ? this.baseUrl
       : `${this.baseUrl}/dispatch`;
+    const headers = await this.signedHeaders("POST", targetUrl, rawBody);
+    headers.set("content-type", "application/json");
 
     let response: Response;
     try {
@@ -306,7 +360,7 @@ export class PushRunner implements Runner {
   ): Promise<RunnerStatusResult> {
     const pathBase = this.baseUrl.replace(/\/dispatch$/, "");
     const targetUrl = `${pathBase}/runs/${encodeURIComponent(runId)}`;
-    const headers = await this.signedHeaders("");
+    const headers = await this.signedHeaders("GET", targetUrl, "");
 
     try {
       const response = await this.fetchFn(targetUrl, {
@@ -342,7 +396,7 @@ export class PushRunner implements Runner {
     const pathBase = this.baseUrl.replace(/\/dispatch$/, "");
     const targetUrl = `${pathBase}/runs/${encodeURIComponent(runId)}/stop`;
     const rawBody = JSON.stringify({ runId });
-    const headers = await this.signedHeaders(rawBody);
+    const headers = await this.signedHeaders("POST", targetUrl, rawBody);
     headers.set("content-type", "application/json");
 
     try {

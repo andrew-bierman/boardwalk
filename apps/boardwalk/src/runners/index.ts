@@ -8,6 +8,7 @@ export {
   BOARDWALK_TIMESTAMP_HEADER,
   DEFAULT_PUSH_TIMEOUT_MS,
   DEFAULT_PUSH_TOLERANCE_SECONDS,
+  normalizePushPathname,
   PushRunner,
   signPushDispatch,
   validatePushUrl,

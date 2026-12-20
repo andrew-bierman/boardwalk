@@ -6,6 +6,10 @@
  * so Workers can execute isolated cloud jobs with scoped runtime env vars
  * without baking credentials into source code or files on disk.
  *
+ * Supports both awaited execution and non-blocking `waitUntil` background
+ * execution, persisting non-secret status metadata in the sandbox so status
+ * probes work across Worker isolates.
+ *
  * 100% `workerd`-compatible — zero Node/Bun-only imports.
  */
 import type {
@@ -38,6 +42,8 @@ export interface CloudflareSandboxInstance {
     options?: CloudflareSandboxExecOptions,
   ): Promise<CloudflareSandboxExecResult>;
   writeFile(path: string, content: string): Promise<void>;
+  /** Optional file read used to recover durable status across Worker isolates. */
+  readFile?(path: string): Promise<string>;
   destroy(): Promise<void>;
 }
 
@@ -63,6 +69,12 @@ export interface CloudflareSandboxRunnerOptions {
   sandboxPrefix?: string;
   /** Execution timeout in milliseconds (defaults to 300,000 ms). */
   execTimeoutMs?: number;
+  /**
+   * Optional Worker `ctx.waitUntil` callback. When supplied, `dispatch()` writes
+   * the job + initial status file and returns promptly with `runId` while
+   * `sandbox.exec(...)` runs in the background.
+   */
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 const DEFAULT_AGENT_COMMAND =
@@ -86,6 +98,34 @@ function summarizeOutput(stdout: string, stderr: string): string {
   return combined.length > 500 ? `${combined.slice(0, 497)}...` : combined;
 }
 
+function parsePersistedStatus(raw: string): {
+  status: RunnerRunStatus;
+  detail?: string;
+} | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const record = parsed as Record<string, unknown>;
+    const status = record.status;
+    if (
+      status !== "queued" &&
+      status !== "running" &&
+      status !== "completed" &&
+      status !== "failed" &&
+      status !== "stopped" &&
+      status !== "unknown"
+    ) {
+      return null;
+    }
+    return {
+      status,
+      ...(typeof record.detail === "string" ? { detail: record.detail } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export class CloudflareSandboxRunner implements Runner {
   readonly kind: RunnerKind = "sandbox";
   readonly mode: RunnerMode = "push";
@@ -98,6 +138,7 @@ export class CloudflareSandboxRunner implements Runner {
   private readonly cwd: string;
   private readonly sandboxPrefix: string;
   private readonly execTimeoutMs: number;
+  private readonly waitUntil: ((promise: Promise<unknown>) => void) | undefined;
   private readonly runStates = new Map<
     string,
     { status: RunnerRunStatus; detail?: string }
@@ -119,29 +160,48 @@ export class CloudflareSandboxRunner implements Runner {
       options.execTimeoutMs > 0
         ? options.execTimeoutMs
         : DEFAULT_EXEC_TIMEOUT_MS;
+    this.waitUntil = options.waitUntil;
   }
 
-  private sandboxNameFor(jobId: string): string {
+  private statusPath(): string {
+    return `${this.cwd}/.boardwalk/status.json`;
+  }
+
+  sandboxNameFor(jobId: string): string {
     return `${this.sandboxPrefix}-${sanitizeSandboxSegment(jobId)}`;
+  }
+
+  private async persistStatus(
+    sandbox: CloudflareSandboxInstance,
+    runId: string,
+    status: RunnerRunStatus,
+    detail?: string,
+  ): Promise<void> {
+    this.runStates.set(runId, { status, ...(detail ? { detail } : {}) });
+    await sandbox
+      .writeFile(
+        this.statusPath(),
+        JSON.stringify({ runId, status, ...(detail ? { detail } : {}) }),
+      )
+      .catch(() => {});
   }
 
   async dispatch(
     job: RunnerJob,
     signal?: AbortSignal,
   ): Promise<RunnerDispatchResult> {
+    const runId = this.sandboxNameFor(job.id);
     if (signal?.aborted) {
       return {
         ok: false,
         runner: this.kind,
         mode: this.mode,
-        runId: this.sandboxNameFor(job.id),
+        runId,
         detail: "dispatch aborted before sandbox start",
       };
     }
 
-    const runId = this.sandboxNameFor(job.id);
     const sandbox = this.namespace.get(this.namespace.idFromName(runId));
-    this.runStates.set(runId, { status: "running" });
 
     // Write only non-secret job metadata to disk; keep credentials strictly in exec env.
     const safeJobDescriptor = {
@@ -156,55 +216,35 @@ export class CloudflareSandboxRunner implements Runner {
       createdAt: job.createdAt,
     };
 
+    const scopedEnv: Record<string, string> = {
+      ...this.extraEnv,
+      BOARD_URL: this.boardUrl,
+      BOARD_NAME: job.board,
+      BOARD_CHANNEL: job.channel,
+      BOARD_TASK_ID: job.taskId,
+      BOARD_JOB_ID: job.id,
+      BOARD_REPO: job.repo,
+      BOARD_ROLE: job.role,
+    };
+    if (this.boardToken) {
+      scopedEnv.BOARD_TOKEN = this.boardToken;
+    }
+    if (job.claimEpoch !== null) {
+      scopedEnv.BOARD_CLAIM_EPOCH = String(job.claimEpoch);
+    }
+    if (job.claimToken !== null) {
+      scopedEnv.BOARD_CLAIM_TOKEN = job.claimToken;
+    }
+
     try {
       await sandbox.writeFile(
         `${this.cwd}/.boardwalk/job.json`,
         JSON.stringify(safeJobDescriptor, null, 2),
       );
-
-      const scopedEnv: Record<string, string> = {
-        ...this.extraEnv,
-        BOARD_URL: this.boardUrl,
-        BOARD_NAME: job.board,
-        BOARD_CHANNEL: job.channel,
-        BOARD_TASK_ID: job.taskId,
-        BOARD_JOB_ID: job.id,
-        BOARD_REPO: job.repo,
-        BOARD_ROLE: job.role,
-      };
-      if (this.boardToken) {
-        scopedEnv.BOARD_TOKEN = this.boardToken;
-      }
-      if (job.claimEpoch !== null) {
-        scopedEnv.BOARD_CLAIM_EPOCH = String(job.claimEpoch);
-      }
-      if (job.claimToken !== null) {
-        scopedEnv.BOARD_CLAIM_TOKEN = job.claimToken;
-      }
-
-      const result = await sandbox.exec(this.agentCommand, {
-        cwd: this.cwd,
-        env: scopedEnv,
-        timeout: this.execTimeoutMs,
-      });
-
-      const ok = result.exitCode === 0 && result.success !== false;
-      const detail = summarizeOutput(result.stdout, result.stderr);
-      this.runStates.set(runId, {
-        status: ok ? "completed" : "failed",
-        detail,
-      });
-
-      return {
-        ok,
-        runner: this.kind,
-        mode: this.mode,
-        runId,
-        detail,
-      };
+      await this.persistStatus(sandbox, runId, "running", "executing");
     } catch (error) {
       const detail =
-        error instanceof Error ? error.message : "sandbox execution failed";
+        error instanceof Error ? error.message : "sandbox setup failed";
       this.runStates.set(runId, { status: "failed", detail });
       return {
         ok: false,
@@ -214,6 +254,55 @@ export class CloudflareSandboxRunner implements Runner {
         detail,
       };
     }
+
+    const executeInSandbox = async (): Promise<RunnerDispatchResult> => {
+      try {
+        const result = await sandbox.exec(this.agentCommand, {
+          cwd: this.cwd,
+          env: scopedEnv,
+          timeout: this.execTimeoutMs,
+        });
+        const ok = result.exitCode === 0 && result.success !== false;
+        const detail = summarizeOutput(result.stdout, result.stderr);
+        await this.persistStatus(
+          sandbox,
+          runId,
+          ok ? "completed" : "failed",
+          detail,
+        );
+        return {
+          ok,
+          runner: this.kind,
+          mode: this.mode,
+          runId,
+          detail,
+        };
+      } catch (error) {
+        const detail =
+          error instanceof Error ? error.message : "sandbox execution failed";
+        await this.persistStatus(sandbox, runId, "failed", detail);
+        return {
+          ok: false,
+          runner: this.kind,
+          mode: this.mode,
+          runId,
+          detail,
+        };
+      }
+    };
+
+    if (this.waitUntil) {
+      this.waitUntil(executeInSandbox());
+      return {
+        ok: true,
+        runner: this.kind,
+        mode: this.mode,
+        runId,
+        detail: "sandbox execution started",
+      };
+    }
+
+    return executeInSandbox();
   }
 
   async status(runId: string): Promise<RunnerStatusResult> {
@@ -224,6 +313,24 @@ export class CloudflareSandboxRunner implements Runner {
         status: tracked.status,
         ...(tracked.detail ? { detail: tracked.detail } : {}),
       };
+    }
+
+    const sandbox = this.namespace.get(this.namespace.idFromName(runId));
+    if (typeof sandbox.readFile === "function") {
+      try {
+        const raw = await sandbox.readFile(this.statusPath());
+        const parsed = parsePersistedStatus(raw);
+        if (parsed) {
+          this.runStates.set(runId, parsed);
+          return {
+            runId,
+            status: parsed.status,
+            ...(parsed.detail ? { detail: parsed.detail } : {}),
+          };
+        }
+      } catch {
+        // Status file missing or sandbox not provisioned yet.
+      }
     }
     return { runId, status: "unknown" };
   }

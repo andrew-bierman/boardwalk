@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { symlinkSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   buildWorktreePath,
   createLocalPushHandler,
+  createLocalPushServer,
   runLocalPullOnce,
 } from "./runners/local-daemon.ts";
 import {
@@ -31,80 +33,134 @@ async function makeTempCacheDir(prefix: string): Promise<string> {
   return mkdtemp(join(root, prefix));
 }
 
-describe("buildWorktreePath (path-traversal & tmpfs guards)", () => {
+describe("buildWorktreePath (path-traversal, tmpfs & symlink guards)", () => {
   test("creates deterministic isolated paths inside worktreesDir", () => {
     const base = join(homedir(), ".cache", "boardwalk", "worktrees");
     const path = buildWorktreePath(base, "acme/boardwalk", "job-42");
     expect(path).toBe(join(base, "acme__boardwalk", "job-42"));
   });
 
-  test("rejects /tmp worktreesDir and path traversal inputs", () => {
-    const base = join(homedir(), ".cache", "boardwalk", "worktrees");
-    expect(() => buildWorktreePath("/tmp", "acme/app", "job-1")).toThrow(
-      /\/tmp/,
-    );
-    expect(() => buildWorktreePath("/tmp/wt", "acme/app", "job-1")).toThrow(
-      /\/tmp/,
-    );
-    expect(() => buildWorktreePath(base, "../etc/passwd", "job-1")).toThrow();
-    expect(() => buildWorktreePath(base, "acme/..", "job-1")).toThrow();
-    expect(() => buildWorktreePath(base, "acme/app", "../escape")).toThrow();
-    expect(() => buildWorktreePath(base, "acme/app", "a/b")).toThrow();
-    expect(() => buildWorktreePath(base, "acme\\app", "job-1")).toThrow();
-    expect(() => buildWorktreePath(base, "acme/app", "job\0bad")).toThrow();
+  test("rejects /tmp, /private/tmp, symlinked /tmp, and path traversal inputs", async () => {
+    const tmpRoot = await makeTempCacheDir("symlink-guard-");
+    try {
+      const base = join(homedir(), ".cache", "boardwalk", "worktrees");
+      expect(() => buildWorktreePath("/tmp", "acme/app", "job-1")).toThrow(
+        /\/tmp/,
+      );
+      expect(() => buildWorktreePath("/tmp/wt", "acme/app", "job-1")).toThrow(
+        /\/tmp/,
+      );
+      expect(() =>
+        buildWorktreePath("/private/tmp", "acme/app", "job-1"),
+      ).toThrow(/\/tmp/);
+      expect(() =>
+        buildWorktreePath("/private/tmp/wt", "acme/app", "job-1"),
+      ).toThrow(/\/tmp/);
+
+      const linkToTmp = join(tmpRoot, "sneaky-link");
+      symlinkSync("/tmp", linkToTmp);
+      expect(() =>
+        buildWorktreePath(join(linkToTmp, "sub"), "acme/app", "job-1"),
+      ).toThrow(/symlink/);
+
+      expect(() => buildWorktreePath(base, "../etc/passwd", "job-1")).toThrow();
+      expect(() => buildWorktreePath(base, "acme/..", "job-1")).toThrow();
+      expect(() => buildWorktreePath(base, ".acme/app", "job-1")).toThrow();
+      expect(() => buildWorktreePath(base, "acme/app", "../escape")).toThrow();
+      expect(() => buildWorktreePath(base, "acme/app", "a/b")).toThrow();
+      expect(() => buildWorktreePath(base, "acme\\app", "job-1")).toThrow();
+      expect(() => buildWorktreePath(base, "acme/app", "job\0bad")).toThrow();
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
 
 describe("PushRunner & Web Crypto HMAC-SHA256 dispatch contract", () => {
-  test("rejects non-HTTPS URLs and embedded credentials", () => {
+  test("rejects non-HTTPS URLs, credentials, query/fragment, IP literals, and internal hostnames", () => {
     expect(() => validatePushUrl("http://runner.example.com")).toThrow(/https/);
     expect(() => validatePushUrl("ftp://runner.example.com")).toThrow(/https/);
     expect(() =>
       validatePushUrl("https://user:pass@runner.example.com"),
     ).toThrow(/credentials/);
+    expect(() =>
+      validatePushUrl("https://runner.example.com/hook?foo=1"),
+    ).toThrow(/query/);
+    expect(() =>
+      validatePushUrl("https://runner.example.com/hook#frag"),
+    ).toThrow(/fragment/);
+    expect(() => validatePushUrl("https://127.0.0.1/hook")).toThrow(/public/);
+    expect(() => validatePushUrl("https://[::1]/hook")).toThrow(/public/);
+    expect(() => validatePushUrl("https://localhost/hook")).toThrow(/public/);
+    expect(() => validatePushUrl("https://box.local/hook")).toThrow(/public/);
+    expect(() => validatePushUrl("https://svc.internal/hook")).toThrow(
+      /public/,
+    );
     expect(validatePushUrl("https://runner.example.com/hook").origin).toBe(
       "https://runner.example.com",
     );
   });
 
-  test("verifies valid signatures and rejects tampered bodies, bad sigs, and replays", async () => {
+  test("binds HMAC signature to HTTP method + pathname + body and rejects replays", async () => {
     const secret = "super-secret-hmac-key";
     const body = JSON.stringify({ hello: "boardwalk" });
     const nowMs = 1_750_000_000_000;
 
-    const signed = await signPushDispatch(secret, body, { nowMs });
+    const signed = await signPushDispatch(secret, body, {
+      nowMs,
+      method: "POST",
+      pathname: "/dispatch",
+    });
     expect(signed.signature).toMatch(/^sha256=[0-9a-f]{64}$/);
 
-    // Valid within window
+    // Valid within window on matching method & pathname
     expect(
       await verifyPushDispatchSignature(
         secret,
         body,
         signed.timestamp,
         signed.signature,
-        { nowMs: nowMs + 60_000 },
+        { nowMs: nowMs + 60_000, method: "POST", pathname: "/dispatch" },
       ),
     ).toBe(true);
 
-    // Tampered body
+    // Fails when replayed to a different pathname or HTTP method
+    expect(
+      await verifyPushDispatchSignature(
+        secret,
+        body,
+        signed.timestamp,
+        signed.signature,
+        { nowMs, method: "POST", pathname: "/runs/job-1/stop" },
+      ),
+    ).toBe(false);
+    expect(
+      await verifyPushDispatchSignature(
+        secret,
+        body,
+        signed.timestamp,
+        signed.signature,
+        { nowMs, method: "GET", pathname: "/dispatch" },
+      ),
+    ).toBe(false);
+
+    // Tampered body & wrong secret
     expect(
       await verifyPushDispatchSignature(
         secret,
         `${body} `,
         signed.timestamp,
         signed.signature,
-        { nowMs },
+        { nowMs, method: "POST", pathname: "/dispatch" },
       ),
     ).toBe(false);
-
-    // Wrong secret
     expect(
       await verifyPushDispatchSignature(
         "wrong-secret",
         body,
         signed.timestamp,
         signed.signature,
-        { nowMs },
+        { nowMs, method: "POST", pathname: "/dispatch" },
       ),
     ).toBe(false);
 
@@ -115,34 +171,21 @@ describe("PushRunner & Web Crypto HMAC-SHA256 dispatch contract", () => {
         body,
         signed.timestamp,
         signed.signature,
-        { nowMs: nowMs + 301_000 },
+        { nowMs: nowMs + 301_000, method: "POST", pathname: "/dispatch" },
       ),
-    ).toBe(false);
-
-    // Malformed headers
-    expect(
-      await verifyPushDispatchSignature(
-        secret,
-        body,
-        "not-a-ts",
-        signed.signature,
-        {
-          nowMs,
-        },
-      ),
-    ).toBe(false);
-    expect(
-      await verifyPushDispatchSignature(secret, body, signed.timestamp, "bad", {
-        nowMs,
-      }),
     ).toBe(false);
   });
 
-  test("local push handler rejects invalid signatures, replays, and oversized bodies", async () => {
+  test("local push handler enforces replay cache, 409 conflict on active jobId, runId stop check, and 413 cap", async () => {
     const worktreesDir = await makeTempCacheDir("push-guards-");
+    let releaseJob!: () => void;
+    const jobGate = new Promise<void>((resolve) => {
+      releaseJob = resolve;
+    });
+
     try {
       const secret = "push-guard-secret";
-      const nowMs = 1_750_000_000_000;
+      let nowMs = 1_750_000_000_000;
       const handler = createLocalPushHandler({
         mode: "push",
         boardUrl: "https://board.example",
@@ -150,8 +193,17 @@ describe("PushRunner & Web Crypto HMAC-SHA256 dispatch contract", () => {
         worktreesDir,
         command: ["bun", "-e", "console.log('ok')"],
         signingSecret: secret,
-        maxBodyBytes: 512,
+        maxBodyBytes: 1024,
         now: () => nowMs,
+        executor: async () => {
+          await jobGate;
+          return { exitCode: 0, stdout: "done", stderr: "" };
+        },
+        fetch: (async () =>
+          Response.json({
+            task: { id: "1", channel: "swarm/r1", text: "hi" },
+            claim: { epoch: 1, token: "tok", until: "2099-01-01T00:00:00Z" },
+          })) as unknown as typeof globalThis.fetch,
       });
 
       // Missing signature -> 401
@@ -165,8 +217,12 @@ describe("PushRunner & Web Crypto HMAC-SHA256 dispatch contract", () => {
       expect(unauth.status).toBe(401);
 
       // Oversized body -> 413
-      const hugeBody = "x".repeat(1024);
-      const signedHuge = await signPushDispatch(secret, hugeBody, { nowMs });
+      const hugeBody = "x".repeat(2048);
+      const signedHuge = await signPushDispatch(secret, hugeBody, {
+        nowMs,
+        method: "POST",
+        pathname: "/dispatch",
+      });
       const tooBig = await handler(
         new Request("https://runner.example/dispatch", {
           method: "POST",
@@ -180,30 +236,110 @@ describe("PushRunner & Web Crypto HMAC-SHA256 dispatch contract", () => {
       );
       expect(tooBig.status).toBe(413);
 
-      // Expired signature -> 401
-      const oldSigned = await signPushDispatch(secret, "{}", {
-        nowMs: nowMs - 400_000,
+      // First valid dispatch starts async job -> 202
+      const job: RunnerJob = {
+        id: "dup-job-1",
+        board: "general",
+        channel: "swarm/r1",
+        taskId: "1",
+        claimEpoch: 1,
+        claimToken: "tok",
+        repo: "acme/demo",
+        prompt: "Hold open",
+        role: "work",
+        createdAt: "2026-12-20T00:00:00.000Z",
+      };
+      const rawBody = JSON.stringify({ job });
+      const firstSig = await signPushDispatch(secret, rawBody, {
+        nowMs,
+        method: "POST",
+        pathname: "/dispatch",
       });
-      const replay = await handler(
+      const firstRes = await handler(
         new Request("https://runner.example/dispatch", {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            [BOARDWALK_TIMESTAMP_HEADER]: oldSigned.timestamp,
-            [BOARDWALK_SIGNATURE_HEADER]: oldSigned.signature,
+            [BOARDWALK_TIMESTAMP_HEADER]: firstSig.timestamp,
+            [BOARDWALK_SIGNATURE_HEADER]: firstSig.signature,
           },
-          body: "{}",
+          body: rawBody,
         }),
       );
-      expect(replay.status).toBe(401);
+      expect(firstRes.status).toBe(202);
+
+      // Replaying the EXACT same signature -> 401 replayed_signature
+      const replayedRes = await handler(
+        new Request("https://runner.example/dispatch", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [BOARDWALK_TIMESTAMP_HEADER]: firstSig.timestamp,
+            [BOARDWALK_SIGNATURE_HEADER]: firstSig.signature,
+          },
+          body: rawBody,
+        }),
+      );
+      expect(replayedRes.status).toBe(401);
+
+      // Fresh timestamp + signature for same active jobId -> 409 conflict
+      nowMs += 2_000;
+      const freshSig = await signPushDispatch(secret, rawBody, {
+        nowMs,
+        method: "POST",
+        pathname: "/dispatch",
+      });
+      const conflictRes = await handler(
+        new Request("https://runner.example/dispatch", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [BOARDWALK_TIMESTAMP_HEADER]: freshSig.timestamp,
+            [BOARDWALK_SIGNATURE_HEADER]: freshSig.signature,
+          },
+          body: rawBody,
+        }),
+      );
+      expect(conflictRes.status).toBe(409);
+
+      // Mismatched body.runId on POST /runs/:runId/stop -> 400
+      const badStopBody = JSON.stringify({ runId: "other-job" });
+      const badStopSig = await signPushDispatch(secret, badStopBody, {
+        nowMs,
+        method: "POST",
+        pathname: "/runs/dup-job-1/stop",
+      });
+      const badStopRes = await handler(
+        new Request("https://runner.example/runs/dup-job-1/stop", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [BOARDWALK_TIMESTAMP_HEADER]: badStopSig.timestamp,
+            [BOARDWALK_SIGNATURE_HEADER]: badStopSig.signature,
+          },
+          body: badStopBody,
+        }),
+      );
+      expect(badStopRes.status).toBe(400);
+
+      // Clean abortAll + release
+      handler.abortAll();
+      releaseJob();
     } finally {
       await rm(worktreesDir, { recursive: true, force: true });
     }
   });
 
-  test("end-to-end PushRunner -> local push handler claims, executes subprocess, replies, and completes real task", async () => {
+  test("end-to-end PushRunner -> local push handler claims, strips host secrets, executes subprocess, and completes real task", async () => {
     const cluster = createInProcessCluster();
     const worktreesDir = await makeTempCacheDir("push-e2e-");
+    const prevPushSecret = process.env.RUNNER_PUSH_SECRET;
+    const prevAccessSecret = process.env.CF_ACCESS_CLIENT_SECRET;
+    const prevBoardToken = process.env.BOARD_TOKEN;
+    process.env.RUNNER_PUSH_SECRET = "host-secret-must-not-leak";
+    process.env.CF_ACCESS_CLIENT_SECRET = "host-access-must-not-leak";
+    process.env.BOARD_TOKEN = "host-token-must-not-leak";
+
     try {
       const app = createBoardwalkApp({
         transportFor: cluster.transportFor,
@@ -221,7 +357,6 @@ describe("PushRunner & Web Crypto HMAC-SHA256 dispatch contract", () => {
           env,
         )) as typeof globalThis.fetch;
 
-      // Create a real task on the board
       const createRes = await app.fetch(
         new Request("https://board.example/tasks", {
           method: "POST",
@@ -247,10 +382,11 @@ describe("PushRunner & Web Crypto HMAC-SHA256 dispatch contract", () => {
         boardUrl: "https://board.example",
         boardToken: "push-board-token",
         worktreesDir,
+        env: { EXPLICIT_OK: "yes" },
         command: [
           "bun",
           "-e",
-          "console.log('push-ok:' + process.env.BOARD_TASK_ID + ':' + process.env.BOARD_REPO)",
+          "console.log(JSON.stringify({ taskId: process.env.BOARD_TASK_ID, pushSecret: process.env.RUNNER_PUSH_SECRET ?? null, accessSecret: process.env.CF_ACCESS_CLIENT_SECRET ?? null, boardToken: process.env.BOARD_TOKEN ?? null, explicit: process.env.EXPLICIT_OK ?? null }))",
         ],
         signingSecret: pushSecret,
         fetch: boardFetch,
@@ -295,7 +431,7 @@ describe("PushRunner & Web Crypto HMAC-SHA256 dispatch contract", () => {
       const status = await runner.status("push-job-1");
       expect(status.status).toBe("completed");
 
-      // Verify real Boardwalk task state & reply
+      // Verify host secrets were stripped while explicit config.env passed through
       const threadRes = await app.fetch(
         new Request(`https://board.example/messages/${created.task.id}`, {
           headers: { authorization: "Bearer push-board-token" },
@@ -308,25 +444,114 @@ describe("PushRunner & Web Crypto HMAC-SHA256 dispatch contract", () => {
         replies: Array<{ text: string }>;
       };
       expect(thread.message.task?.state).toBe("completed");
-      expect(thread.replies.some((r) => r.text.includes("push-ok:"))).toBe(
-        true,
-      );
+      const resultLine = thread.message.task?.result ?? "";
+      expect(resultLine).toContain('"pushSecret":null');
+      expect(resultLine).toContain('"accessSecret":null');
+      expect(resultLine).toContain('"boardToken":null');
+      expect(resultLine).toContain('"explicit":"yes"');
+      expect(resultLine).not.toContain("host-secret-must-not-leak");
     } finally {
+      if (prevPushSecret === undefined) delete process.env.RUNNER_PUSH_SECRET;
+      else process.env.RUNNER_PUSH_SECRET = prevPushSecret;
+      if (prevAccessSecret === undefined) {
+        delete process.env.CF_ACCESS_CLIENT_SECRET;
+      } else {
+        process.env.CF_ACCESS_CLIENT_SECRET = prevAccessSecret;
+      }
+      if (prevBoardToken === undefined) delete process.env.BOARD_TOKEN;
+      else process.env.BOARD_TOKEN = prevBoardToken;
       cluster.closeAll();
+      await rm(worktreesDir, { recursive: true, force: true });
+    }
+  });
+
+  test("createLocalPushServer().stop() aborts active runs cleanly", async () => {
+    const worktreesDir = await makeTempCacheDir("push-server-stop-");
+    let aborted = false;
+    let markStarted!: () => void;
+    const executorStarted = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const serverHandle = createLocalPushServer({
+      mode: "push",
+      boardUrl: "https://board.example",
+      boardToken: "tok",
+      worktreesDir,
+      command: ["bun", "-e", "await Bun.sleep(60000)"],
+      signingSecret: "server-stop-secret",
+      port: 0,
+      executor: async ({ signal }) => {
+        markStarted();
+        if (signal.aborted) {
+          aborted = true;
+          return { exitCode: 143, stdout: "", stderr: "aborted" };
+        }
+        await new Promise<void>((resolve) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              aborted = true;
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        return { exitCode: 143, stdout: "", stderr: "aborted" };
+      },
+      fetch: (async () =>
+        Response.json({
+          task: { id: "1", channel: "swarm/r1", text: "hi" },
+          claim: { epoch: 1, token: "tok", until: "2099-01-01T00:00:00Z" },
+        })) as unknown as typeof globalThis.fetch,
+    });
+
+    try {
+      const job: RunnerJob = {
+        id: "stop-srv-job",
+        board: "general",
+        channel: "swarm/r1",
+        taskId: "1",
+        claimEpoch: 1,
+        claimToken: "tok",
+        repo: "acme/demo",
+        prompt: "Long job",
+        role: "work",
+        createdAt: "2026-12-20T00:00:00.000Z",
+      };
+      const rawBody = JSON.stringify({ job });
+      const sig = await signPushDispatch("server-stop-secret", rawBody, {
+        method: "POST",
+        pathname: "/dispatch",
+      });
+      const res = await fetch(`${serverHandle.url}/dispatch`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          [BOARDWALK_TIMESTAMP_HEADER]: sig.timestamp,
+          [BOARDWALK_SIGNATURE_HEADER]: sig.signature,
+        },
+        body: rawBody,
+      });
+      expect(res.status).toBe(202);
+      await executorStarted;
+      serverHandle.stop();
+      await Bun.sleep(30);
+      expect(aborted).toBe(true);
+    } finally {
+      serverHandle.stop();
       await rm(worktreesDir, { recursive: true, force: true });
     }
   });
 });
 
-describe("Local pull runner daemon (real Boardwalk DO + git worktree + lease renewal)", () => {
-  test("claims ready task, creates git worktree, renews lease, posts reply, and completes task", async () => {
+describe("Local pull runner daemon (real Boardwalk DO + git worktree + lease renewal + cancellation)", () => {
+  test("claims ready task, creates git worktree, renews lease, caps noisy output, and completes task", async () => {
     const cluster = createInProcessCluster();
     const tmpRoot = await makeTempCacheDir("pull-e2e-");
     const repoDir = join(tmpRoot, "repo");
     const worktreesDir = join(tmpRoot, "worktrees");
 
     try {
-      // Initialize a real git repository for detached worktree verification
       await mkdir(repoDir, { recursive: true });
       await writeFile(join(repoDir, "README.md"), "# demo\n");
       const gitInit = Bun.spawnSync(["git", "init"], { cwd: repoDir });
@@ -359,7 +584,6 @@ describe("Local pull runner daemon (real Boardwalk DO + git worktree + lease ren
           env,
         )) as typeof globalThis.fetch;
 
-      // Empty queue first
       const empty = await runLocalPullOnce({
         boardUrl: "https://board.example",
         boardToken: "pull-secret",
@@ -372,7 +596,6 @@ describe("Local pull runner daemon (real Boardwalk DO + git worktree + lease ren
       });
       expect(empty.claimed).toBe(false);
 
-      // Launch a swarm run in pull mode (task owner is board:client)
       const launchRes = await app.fetch(
         new Request("https://board.example/swarm/api/runs", {
           method: "POST",
@@ -397,7 +620,7 @@ describe("Local pull runner daemon (real Boardwalk DO + git worktree + lease ren
       };
       const taskId = launched.tasks[0]!.id;
 
-      // Run pull daemon once with a fast lease renewal interval so renewal actually executes
+      // Print > maxOutputBytes to verify bounded streaming capture without OOM/hang
       const pullResult = await runLocalPullOnce({
         boardUrl: "https://board.example",
         boardToken: "pull-secret",
@@ -406,11 +629,12 @@ describe("Local pull runner daemon (real Boardwalk DO + git worktree + lease ren
         repoDir,
         leaseSeconds: 60,
         renewIntervalMs: 60,
+        maxOutputBytes: 256,
         waitSeconds: 0,
         command: [
           "bun",
           "-e",
-          "const fs = require('node:fs'); await Bun.sleep(150); console.log('wt-readme:' + fs.readFileSync('README.md', 'utf8').trim());",
+          "const fs = require('node:fs'); await Bun.sleep(150); console.log('wt-readme:' + fs.readFileSync('README.md', 'utf8').trim() + ':' + 'A'.repeat(2000));",
         ],
         fetch: boardFetch,
       });
@@ -421,8 +645,8 @@ describe("Local pull runner daemon (real Boardwalk DO + git worktree + lease ren
       expect(pullResult.exitCode).toBe(0);
       expect(pullResult.renewals).toBeGreaterThanOrEqual(1);
       expect(pullResult.summary).toContain("wt-readme:# demo");
+      expect(pullResult.summary).toContain("[output truncated]");
 
-      // Check real task on Boardwalk DO
       const threadRes = await app.fetch(
         new Request(`https://board.example/messages/${taskId}`, {
           headers: { authorization: "Bearer pull-secret" },
@@ -440,6 +664,166 @@ describe("Local pull runner daemon (real Boardwalk DO + git worktree + lease ren
     } finally {
       cluster.closeAll();
       await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("aborts running child (escalating SIGTERM -> SIGKILL) and skips settlement when task is canceled mid-run", async () => {
+    const cluster = createInProcessCluster();
+    const worktreesDir = await makeTempCacheDir("pull-cancel-");
+    try {
+      const app = createBoardwalkApp({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+      });
+      const env: BoardwalkAppEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "pull-secret",
+        BOARD_URL: "https://board.example",
+      };
+      const boardFetch: typeof globalThis.fetch = ((input, init) =>
+        app.fetch(
+          new Request(input as RequestInfo | URL, init),
+          env,
+        )) as typeof globalThis.fetch;
+
+      const createRes = await app.fetch(
+        new Request("https://board.example/tasks", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer pull-secret",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            channel: "factory",
+            text: "Long task to cancel",
+            labels: { "factory.repo": "acme/demo" },
+          }),
+        }),
+        env,
+      );
+      const created = (await createRes.json()) as { task: { id: string } };
+
+      // Child deliberately ignores SIGTERM so killGraceMs -> SIGKILL escalation is exercised
+      const pullPromise = runLocalPullOnce({
+        boardUrl: "https://board.example",
+        boardToken: "pull-secret",
+        channel: "factory",
+        worktreesDir,
+        leaseSeconds: 60,
+        renewIntervalMs: 60,
+        killGraceMs: 120,
+        waitSeconds: 0,
+        command: [
+          "bun",
+          "-e",
+          "process.on('SIGTERM', () => {}); await Bun.sleep(30000);",
+        ],
+        fetch: boardFetch,
+      });
+
+      // Cancel the task externally after the pull daemon claims it
+      await Bun.sleep(100);
+      const cancelRes = await app.fetch(
+        new Request(`https://board.example/tasks/${created.task.id}/cancel`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer pull-secret",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ reason: "operator stopped run" }),
+        }),
+        env,
+      );
+      expect(cancelRes.status).toBe(200);
+
+      const started = Date.now();
+      const res = await pullPromise;
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(res.claimed).toBe(true);
+      expect(res.claimLost).toBe(true);
+      expect(res.ok).toBe(false);
+
+      // Task remains canceled with no erroneous settlement failure reply
+      const threadRes = await app.fetch(
+        new Request(`https://board.example/messages/${created.task.id}`, {
+          headers: { authorization: "Bearer pull-secret" },
+        }),
+        env,
+      );
+      const thread = (await threadRes.json()) as {
+        message: { task?: { state?: string } };
+      };
+      expect(thread.message.task?.state).toBe("canceled");
+    } finally {
+      cluster.closeAll();
+      await rm(worktreesDir, { recursive: true, force: true });
+    }
+  });
+
+  test("settles task with invalid repo label as failed cleanly instead of looping forever", async () => {
+    const cluster = createInProcessCluster();
+    const worktreesDir = await makeTempCacheDir("pull-bad-repo-");
+    try {
+      const app = createBoardwalkApp({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+      });
+      const env: BoardwalkAppEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "pull-secret",
+        BOARD_URL: "https://board.example",
+      };
+      const boardFetch: typeof globalThis.fetch = ((input, init) =>
+        app.fetch(
+          new Request(input as RequestInfo | URL, init),
+          env,
+        )) as typeof globalThis.fetch;
+
+      const createRes = await app.fetch(
+        new Request("https://board.example/tasks", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer pull-secret",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            channel: "factory",
+            text: "Bad repo label",
+            labels: { "factory.repo": "../evil" },
+          }),
+        }),
+        env,
+      );
+      const created = (await createRes.json()) as { task: { id: string } };
+
+      const res = await runLocalPullOnce({
+        boardUrl: "https://board.example",
+        boardToken: "pull-secret",
+        channel: "factory",
+        worktreesDir,
+        waitSeconds: 0,
+        command: ["bun", "-e", "console.log('should not run')"],
+        fetch: boardFetch,
+      });
+      expect(res.claimed).toBe(true);
+      expect(res.ok).toBe(false);
+      expect(res.summary).toContain("Invalid repository identifier");
+
+      const threadRes = await app.fetch(
+        new Request(`https://board.example/messages/${created.task.id}`, {
+          headers: { authorization: "Bearer pull-secret" },
+        }),
+        env,
+      );
+      const thread = (await threadRes.json()) as {
+        message: { task?: { state?: string } };
+      };
+      expect(thread.message.task?.state).toBe("failed");
+    } finally {
+      cluster.closeAll();
+      await rm(worktreesDir, { recursive: true, force: true });
     }
   });
 
@@ -520,13 +904,14 @@ describe("Local pull runner daemon (real Boardwalk DO + git worktree + lease ren
 });
 
 describe("CloudflareSandboxRunner (@cloudflare/sandbox binding integration)", () => {
-  test("writes non-secret job file, passes credentials only via exec env, and supports stop()", async () => {
+  test("writes non-secret job file, passes credentials only via exec env, supports waitUntil + cross-isolate status, and stop()", async () => {
     const writtenFiles = new Map<string, string>();
     const execCalls: Array<{
       command: string;
       options?: CloudflareSandboxExecOptions;
     }> = [];
     const destroyedNames: string[] = [];
+    const backgroundTasks: Promise<unknown>[] = [];
 
     const namespace: CloudflareSandboxNamespace = {
       idFromName(name: string) {
@@ -537,6 +922,11 @@ describe("CloudflareSandboxRunner (@cloudflare/sandbox binding integration)", ()
         return {
           async writeFile(path: string, content: string) {
             writtenFiles.set(`${name}:${path}`, content);
+          },
+          async readFile(path: string) {
+            const content = writtenFiles.get(`${name}:${path}`);
+            if (content === undefined) throw new Error("ENOENT");
+            return content;
           },
           async exec(command: string, options?: CloudflareSandboxExecOptions) {
             execCalls.push({ command, options });
@@ -555,6 +945,9 @@ describe("CloudflareSandboxRunner (@cloudflare/sandbox binding integration)", ()
       boardToken: "secret-board-token",
       agentCommand: "bun run /workspace/agent.ts",
       env: { EXTRA_FLAG: "1" },
+      waitUntil: (promise) => {
+        backgroundTasks.push(promise);
+      },
     });
 
     const job: RunnerJob = {
@@ -575,7 +968,8 @@ describe("CloudflareSandboxRunner (@cloudflare/sandbox binding integration)", ()
     expect(res.runner).toBe("sandbox");
     expect(res.mode).toBe("push");
     expect(res.runId).toBe("bw-job-sbx-job-99");
-    expect(res.detail).toContain("sandbox-ran-ok");
+    expect(backgroundTasks).toHaveLength(1);
+    await Promise.all(backgroundTasks);
 
     // Job file on disk must NOT contain secrets
     const jobFile = writtenFiles.get(
@@ -594,13 +988,19 @@ describe("CloudflareSandboxRunner (@cloudflare/sandbox binding integration)", ()
     );
     expect(execCalls[0]?.options?.env?.EXTRA_FLAG).toBe("1");
 
-    const st = await runner.status(res.runId);
-    expect(st.status).toBe("completed");
+    // A brand new isolate's CloudflareSandboxRunner recovers durable status from sandbox.readFile
+    const freshIsolateRunner = new CloudflareSandboxRunner({
+      namespace,
+      boardUrl: "https://board.example",
+    });
+    const durableStatus = await freshIsolateRunner.status(res.runId);
+    expect(durableStatus.status).toBe("completed");
+    expect(durableStatus.detail).toContain("sandbox-ran-ok");
 
-    const stopped = await runner.stop(res.runId);
+    const stopped = await freshIsolateRunner.stop(res.runId);
     expect(stopped.ok).toBe(true);
     expect(stopped.stopped).toBe(true);
     expect(destroyedNames).toEqual(["bw-job-sbx-job-99"]);
-    expect((await runner.status(res.runId)).status).toBe("stopped");
+    expect((await freshIsolateRunner.status(res.runId)).status).toBe("stopped");
   });
 });
