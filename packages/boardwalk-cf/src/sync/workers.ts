@@ -13,6 +13,7 @@ import {
   HttpError,
   type Board,
   type LeasedSourceEvent,
+  type ManagedSyncView,
 } from "@vercel/board";
 import {
   hasValidGitHubSignatureFormat,
@@ -105,6 +106,31 @@ function resolveChannelMap<TPayload>(
     configured: true,
     channel: trimmed.length > 0 ? trimmed : null,
   };
+}
+
+/**
+ * An active managed sync whose connector or Slack app is this handler's sync
+ * key. A configured channel map stays authoritative and skips this lookup.
+ * When the lookup hits, delivery imports into that board channel.
+ */
+async function resolveDeliveryChannel(
+  board: Board,
+  mapped: { configured: boolean; channel: string | null },
+  mode: SyncDeliveryMode,
+  match: (sync: ManagedSyncView) => boolean,
+): Promise<{ channel: string | null; mode: SyncDeliveryMode }> {
+  if (mapped.configured) return { channel: mapped.channel, mode };
+  try {
+    const syncs = await board.syncs();
+    const found = syncs.find((sync) => sync.state === "active" && match(sync));
+    if (found === undefined) return { channel: null, mode };
+    return { channel: found.channel, mode: "import" };
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 501) {
+      return { channel: null, mode };
+    }
+    throw error;
+  }
 }
 
 interface SyncEntrySpec {
@@ -744,7 +770,16 @@ export function createGitHubWebhookHandler(
     }
 
     const mapped = resolveChannelMap(options.channelForRepo, repo, parsed);
-    if ((mapped.configured || mode === "import") && mapped.channel === null) {
+    const delivery = await resolveDeliveryChannel(
+      options.board,
+      mapped,
+      mode,
+      (sync) => sync.connect?.connector === options.syncKey,
+    );
+    if (
+      (mapped.configured || delivery.mode === "import") &&
+      delivery.channel === null
+    ) {
       return jsonResponse({
         ok: true,
         ignored: true,
@@ -914,9 +949,9 @@ export function createGitHubWebhookHandler(
       board: options.board,
       syncKey: options.syncKey,
       platform: "github",
-      mode,
+      mode: delivery.mode,
       autoRegister,
-      boardChannel: mapped.channel,
+      boardChannel: delivery.channel,
       eventId,
       event,
       raw: parsed,
@@ -1276,7 +1311,23 @@ export function createSlackWebhookHandler(
       slackChannelId,
       parsed,
     );
-    if ((mapped.configured || mode === "import") && mapped.channel === null) {
+    const delivery = await resolveDeliveryChannel(
+      options.board,
+      mapped,
+      mode,
+      (sync) => {
+        const slack = sync.slack;
+        return (
+          slack !== undefined &&
+          slack.app === options.syncKey &&
+          (slack.channel === slackChannelId || slack.name === slackChannelId)
+        );
+      },
+    );
+    if (
+      (mapped.configured || delivery.mode === "import") &&
+      delivery.channel === null
+    ) {
       return jsonResponse({
         ok: true,
         ignored: true,
@@ -1289,9 +1340,9 @@ export function createSlackWebhookHandler(
       board: options.board,
       syncKey: options.syncKey,
       platform: "slack",
-      mode,
+      mode: delivery.mode,
       autoRegister,
-      boardChannel: mapped.channel,
+      boardChannel: delivery.channel,
       eventId,
       event: normalized,
       raw: parsed,
@@ -1652,9 +1703,18 @@ export function createLinearWebhookHandler(
     }
 
     const mapped = resolveChannelMap(options.channelForTeam, teamKey, parsed);
-    if ((mapped.configured || mode === "import") && mapped.channel === null) {
+    const delivery = await resolveDeliveryChannel(
+      options.board,
+      mapped,
+      mode,
+      (sync) => sync.connect?.connector === options.syncKey,
+    );
+    if (
+      (mapped.configured || delivery.mode === "import") &&
+      delivery.channel === null
+    ) {
       let allowExistingSyncedThread = false;
-      if (mode === "import") {
+      if (delivery.mode === "import") {
         const existing = await options.board.syncFind({
           thread: normalized.thread,
         });
@@ -1674,9 +1734,9 @@ export function createLinearWebhookHandler(
       board: options.board,
       syncKey: options.syncKey,
       platform: "linear",
-      mode,
+      mode: delivery.mode,
       autoRegister,
-      boardChannel: mapped.channel,
+      boardChannel: delivery.channel,
       eventId,
       event: normalized,
       raw: parsed,

@@ -42,20 +42,31 @@ const fakeBinding = (): CfBinding => ({
 
 describe("cf() reconstitutes a serialized HttpError exactly", () => {
   test("a declared-501 family refusal crosses the boundary with status and code intact", async () => {
+    const backend = createBackend({ blobs: null });
     const proxy = cf(fakeBinding(), {
       name: "dev",
-      transport: coreTransport(),
+      transport: async (method, caller, input, signal) => {
+        const request = JSON.parse(
+          JSON.stringify({ method, caller: serializeCaller(caller), input }),
+        ) as BackendRequest;
+        const answer = await handleBackendRequest(backend, request, signal);
+        return JSON.parse(JSON.stringify(answer)) as BackendAnswer;
+      },
     });
     const caller = { self: null, origin: {} };
     try {
-      await proxy.syncs(caller, {}, new AbortController().signal);
+      await proxy.upload(
+        caller,
+        { name: "a.txt", type: "text/plain", data: new Uint8Array([1]) },
+        new AbortController().signal,
+      );
       throw new Error("expected the backend's 501");
     } catch (error) {
       expect(error).toBeInstanceOf(HttpError);
       const http = error as HttpError;
       expect(http.status).toBe(501);
-      expect(http.code).toBe("no_managed_sync");
-      expect(http.message).toBe("this board keeps no managed syncs");
+      expect(http.code).toBe("no_files");
+      expect(http.message).toBe("this board keeps no files");
     }
   });
 

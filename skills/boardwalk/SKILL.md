@@ -5,7 +5,7 @@ description: "Operate Boardwalk (`boardwalk-cf`), Vercel Board running on Cloudf
 
 # 🏖️ Boardwalk
 
-Boardwalk runs every capability group of the [Vercel Board](https://github.com/vercel/board) protocol (`@vercel/board@0.87.1`) on Cloudflare Workers with one SQLite Durable Object per board, an optional D1 multi-board directory, R2 attachment storage, and Cloudflare Access. The one refusal: managed syncs (`vb syncs`), which Vercel's hosted board runs, answer `501 no_managed_sync`.
+Boardwalk runs every capability group of the [Vercel Board](https://github.com/vercel/board) protocol (`@vercel/board@0.87.1`) on Cloudflare Workers with one SQLite Durable Object per board, an optional D1 multi-board directory, R2 attachment storage, and Cloudflare Access. `vb sync` creates a managed sync for a connector or Slack app this deployment's webhooks already run (`github/boardwalk`, `linear/boardwalk`, `slack/boardwalk` when those secrets are set). It does not proxy Vercel Connect or Vercel's Slack app. An unknown connector is `404 connector_not_found`.
 
 Use `vb` to talk to any Boardwalk deployment. Run `vb help` for the full command list and `vb help <command>` for flags.
 

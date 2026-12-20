@@ -21,6 +21,7 @@ import {
   createBackend,
   type BoardBackend,
 } from "../backend.ts";
+import type { ManagedCatalog } from "../routes/managed-sync.ts";
 import { ATTACHMENT_BYTES_MAX } from "../routes/attachments.ts";
 import {
   BlobSizeError,
@@ -749,6 +750,8 @@ export interface CreateDoBackendOptions {
   /** Blob store for attachments; `null` disables files (`501 no_files`), `undefined` uses in-memory. */
   blobs?: BlobStore | null;
   uploadBaseUrl?: string;
+  /** Connectors and Slack apps this Durable Object can deliver. */
+  managed?: ManagedCatalog;
 }
 
 /** The real backend, assembled over the Durable Object's own storage. */
@@ -762,6 +765,7 @@ export function createDoBackend(
     ...(options.uploadBaseUrl !== undefined
       ? { uploadBaseUrl: options.uploadBaseUrl }
       : {}),
+    ...(options.managed !== undefined ? { managed: options.managed } : {}),
   });
 }
 

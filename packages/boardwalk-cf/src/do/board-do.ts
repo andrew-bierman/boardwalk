@@ -17,11 +17,18 @@ import {
   isBackendRequest,
   storageFromContext,
 } from "./core.ts";
+import { managedCatalogFromEnv } from "../routes/managed-sync.ts";
 import { R2BlobStore } from "../storage/blob.ts";
 import type { Storage } from "../storage/interface.ts";
 
 export interface BoardDoEnv {
   BOARD_BLOBS?: R2Bucket;
+  /** When set, `createSync` can name connector `github/boardwalk`. */
+  GITHUB_WEBHOOK_SECRET?: string;
+  /** When set, `createSync` can name connector `linear/boardwalk`. */
+  LINEAR_WEBHOOK_SECRET?: string;
+  /** When set, `createSync` can name Slack app `slack/boardwalk`. */
+  SLACK_SIGNING_SECRET?: string;
 }
 
 const INVALID_REQUEST = {
@@ -47,7 +54,11 @@ export class BoardBackendDO extends DurableObject<BoardDoEnv> {
       : null;
     // Never pass a Worker-wide BOARD_URL here: uploadStart emits a relative `/uploads/:id`
     // path so `cf()` resolves it against the active single-board or `/boards/:slug` base URL.
-    this.#backend = createDoBackend(ctx, { blobs: this.#blobs });
+    const managed = managedCatalogFromEnv(env ?? {});
+    this.#backend = createDoBackend(ctx, {
+      blobs: this.#blobs,
+      ...(managed !== undefined ? { managed } : {}),
+    });
   }
 
   /** Fires any schedules due at or before now and re-arms the next alarm. */

@@ -64,7 +64,10 @@ export interface BoardwalkAppEnv extends BoardWorkerEnv {
   FACTORY_CHANNEL?: string;
   /** Optional GitHub Issues & PRs webhook secret enabling `/webhooks/github`. */
   GITHUB_WEBHOOK_SECRET?: string;
-  /** Target board channel for GitHub webhooks (defaults to `"github"`). */
+  /**
+   * Board channel for every GitHub repo. When unset, an active managed sync
+   * whose connector is `github/boardwalk` chooses the channel.
+   */
   GITHUB_WEBHOOK_CHANNEL?: string;
   /** Delivery mode for GitHub webhooks (`"inbox"` or `"import"`, defaults to `"inbox"`). */
   GITHUB_WEBHOOK_MODE?: string;
@@ -76,13 +79,19 @@ export interface BoardwalkAppEnv extends BoardWorkerEnv {
   GITHUB_PROJECTS_CHANNEL?: string;
   /** Optional Slack Events API signing secret enabling `/webhooks/slack`. */
   SLACK_SIGNING_SECRET?: string;
-  /** Target board channel for Slack webhooks (defaults to `"slack"`). */
+  /**
+   * Board channel for every Slack channel. When unset, an active managed sync
+   * for app `slack/boardwalk` chooses the channel by Slack channel id.
+   */
   SLACK_WEBHOOK_CHANNEL?: string;
   /** Delivery mode for Slack webhooks (`"inbox"` or `"import"`, defaults to `"inbox"`). */
   SLACK_WEBHOOK_MODE?: string;
   /** Optional Linear webhook secret enabling `/webhooks/linear`. */
   LINEAR_WEBHOOK_SECRET?: string;
-  /** Target board channel for Linear webhooks (defaults to `"linear"`). */
+  /**
+   * Board channel for every Linear team. When unset, an active managed sync
+   * whose connector is `linear/boardwalk` chooses the channel.
+   */
   LINEAR_WEBHOOK_CHANNEL?: string;
   /** Delivery mode for Linear webhooks (`"inbox"` or `"import"`, defaults to `"inbox"`). */
   LINEAR_WEBHOOK_MODE?: string;
@@ -318,13 +327,15 @@ export function createBoardwalkApp(options: BoardwalkAppOptions = {}): {
 
         const ghSecret = env.GITHUB_WEBHOOK_SECRET?.trim();
         if (ghSecret) {
-          const ghChannel = env.GITHUB_WEBHOOK_CHANNEL?.trim() || "github";
+          const ghChannel = env.GITHUB_WEBHOOK_CHANNEL?.trim();
           routerOpts.github = {
             secret: ghSecret,
             board: teamBoard,
             syncKey: "github/boardwalk",
             mode: resolveDeliveryMode(env.GITHUB_WEBHOOK_MODE),
-            channelForRepo: () => ghChannel,
+            ...(ghChannel !== undefined && ghChannel.length > 0
+              ? { channelForRepo: () => ghChannel }
+              : {}),
           };
         }
 
@@ -342,25 +353,29 @@ export function createBoardwalkApp(options: BoardwalkAppOptions = {}): {
 
         const slackSecret = env.SLACK_SIGNING_SECRET?.trim();
         if (slackSecret) {
-          const slackChannel = env.SLACK_WEBHOOK_CHANNEL?.trim() || "slack";
+          const slackChannel = env.SLACK_WEBHOOK_CHANNEL?.trim();
           routerOpts.slack = {
             signingSecret: slackSecret,
             board: teamBoard,
             syncKey: "slack/boardwalk",
             mode: resolveDeliveryMode(env.SLACK_WEBHOOK_MODE),
-            channelForSlackChannel: () => slackChannel,
+            ...(slackChannel !== undefined && slackChannel.length > 0
+              ? { channelForSlackChannel: () => slackChannel }
+              : {}),
           };
         }
 
         const linearSecret = env.LINEAR_WEBHOOK_SECRET?.trim();
         if (linearSecret) {
-          const linearChannel = env.LINEAR_WEBHOOK_CHANNEL?.trim() || "linear";
+          const linearChannel = env.LINEAR_WEBHOOK_CHANNEL?.trim();
           routerOpts.linear = {
             secret: linearSecret,
             board: teamBoard,
             syncKey: "linear/boardwalk",
             mode: resolveDeliveryMode(env.LINEAR_WEBHOOK_MODE),
-            channelForTeam: () => linearChannel,
+            ...(linearChannel !== undefined && linearChannel.length > 0
+              ? { channelForTeam: () => linearChannel }
+              : {}),
           };
         }
 

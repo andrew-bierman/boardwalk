@@ -454,16 +454,20 @@ describe("handleBackendRequest", () => {
   });
 
   test("omits hint and retryAfter when HttpError does not set them", async () => {
-    const backend = createBackend();
+    const backend = createBackend({ blobs: null });
     const answer = await handleBackendRequest(backend, {
-      method: "syncs",
+      method: "upload",
       caller: SELF_CALLER,
-      input: {},
+      input: {
+        name: "a.txt",
+        type: "text/plain",
+        data: new Uint8Array([1]),
+      },
     });
     expect(answer.ok).toBe(false);
-    if (answer.ok) throw new Error("expected 501 no_managed_sync");
+    if (answer.ok) throw new Error("expected 501 no_files");
     expect(answer.status).toBe(501);
-    expect(answer.code).toBe("no_managed_sync");
+    expect(answer.code).toBe("no_files");
     expect("hint" in answer).toBe(false);
     expect("retryAfter" in answer).toBe(false);
   });
