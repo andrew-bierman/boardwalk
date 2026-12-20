@@ -1,8 +1,8 @@
 {
   "backend": "board-cloudflare",
   "suite": "scripts/receipt-workerd.ts",
-  "startedAt": "2026-12-20T01:47:44.158Z",
-  "finishedAt": "2026-12-20T01:47:46.467Z",
+  "startedAt": "2026-12-20T03:38:53.371Z",
+  "finishedAt": "2026-12-20T03:39:13.817Z",
   "ok": true,
   "checks": [
     {
@@ -44,6 +44,31 @@
       "name": "error status and code cross the DO boundary",
       "ok": true,
       "detail": "status 404 code message_not_found"
+    },
+    {
+      "name": "D1 /boards endpoint fails closed without auth",
+      "ok": true,
+      "detail": "status 401 www-authenticate=Bearer"
+    },
+    {
+      "name": "D1 board directory CRUD",
+      "ok": true,
+      "detail": "create 201, dup 409, bad 400, patch 200, missing 404"
+    },
+    {
+      "name": "multi-board DO SQLite isolation across /boards/:slug",
+      "ok": true,
+      "detail": "alpha=1 beta=1 root=0"
+    },
+    {
+      "name": "D1 board delete removes directory entry and blocks routing",
+      "ok": true,
+      "detail": "delete 200, post-delete route 404, remaining=alpha"
+    },
+    {
+      "name": "live @vercel/board/conformance over workerd /boards/:slug",
+      "ok": true,
+      "detail": "passed=65 failed=0 skipped=26"
     }
   ]
 }

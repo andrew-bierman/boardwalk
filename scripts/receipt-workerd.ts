@@ -10,6 +10,8 @@
  *
  * Flags: `--json out=<path>` writes the receipt JSON to `path` (default evidence/).
  */
+import { board, type Board } from "@vercel/board";
+import { conformance, type ConformanceReport } from "@vercel/board/conformance";
 import {
   mkdirSync,
   mkdtempSync,
@@ -31,6 +33,15 @@ const defaultReceiptPath = join(evidenceDir, "workerd-0.1.0.json");
 const templateDir = here("../templates/worker/");
 const wranglerBin = here("../node_modules/wrangler/bin/wrangler.js");
 const RECEIPT_TOKEN = "receipt-test-token";
+const HEADER_PREFIX = /^\/__h\/([^/]+)(\/.*)?$/;
+const MANAGED_ENV_KEYS = [
+  "BOARD_URL",
+  "BOARD_TOKEN",
+  "BOARD_PROFILE",
+  "BOARD_AVATAR",
+  "VERCEL",
+  "VERCEL_AUTOMATION_BYPASS_SECRET",
+] as const;
 
 const parseOut = (argv: readonly string[]): string => {
   for (const arg of argv) {
@@ -54,6 +65,12 @@ type MessagePayload = {
     state?: string;
     result?: string;
   };
+};
+
+type BoardEntryPayload = {
+  id?: string;
+  slug?: string;
+  title?: string;
 };
 
 type EventPayload = {
@@ -247,7 +264,52 @@ const run = async (): Promise<void> => {
   ): Record<string, string> =>
     authHeaders({ "content-type": "application/json", ...extra });
 
+  const wranglerEnv = {
+    ...process.env,
+    TMPDIR: scratchDir,
+    WRANGLER_CACHE_DIR: join(scratchDir, "cache"),
+    WRANGLER_SEND: "false",
+    WRANGLER_SEND_METRICS: "false",
+  };
+  const stateDir = join(scratchDir, "state");
+
   try {
+    // Apply D1 directory migrations into the disposable local state directory before starting workerd.
+    const migrateProc = Bun.spawn(
+      [
+        "node",
+        wranglerBin,
+        "d1",
+        "migrations",
+        "apply",
+        "BOARDS_DB",
+        "--local",
+        "--config",
+        join(templateDir, "wrangler.jsonc"),
+        "--persist-to",
+        stateDir,
+      ],
+      {
+        cwd: scratchDir,
+        stdout: "pipe",
+        stderr: "pipe",
+        env: wranglerEnv,
+      },
+    );
+    const [migrateCode, migrateStdout, migrateStderr] = await Promise.all([
+      migrateProc.exited,
+      new Response(migrateProc.stdout as ReadableStream<Uint8Array>).text(),
+      new Response(migrateProc.stderr as ReadableStream<Uint8Array>).text(),
+    ]);
+    if (migrateCode !== 0) {
+      record(
+        "D1 directory migrations applied",
+        false,
+        `exit ${migrateCode}: ${(migrateStderr || migrateStdout).slice(-500)}`,
+      );
+      throw new Error("D1 local migrations failed");
+    }
+
     proc = Bun.spawn(
       [
         "node",
@@ -266,19 +328,13 @@ const run = async (): Promise<void> => {
         "--var",
         `BOARD_TOKEN:${RECEIPT_TOKEN}`,
         "--persist-to",
-        join(scratchDir, "state"),
+        stateDir,
       ],
       {
         cwd: scratchDir,
         stdout: "pipe",
         stderr: "pipe",
-        env: {
-          ...process.env,
-          TMPDIR: scratchDir,
-          WRANGLER_CACHE_DIR: join(scratchDir, "cache"),
-          WRANGLER_SEND: "false",
-          WRANGLER_SEND_METRICS: "false",
-        },
+        env: wranglerEnv,
       },
     );
     const stderrPromise = new Response(
@@ -552,6 +608,275 @@ const run = async (): Promise<void> => {
         missing.status === 404 &&
           missingBody?.error?.code === "message_not_found",
         `status ${missing.status} code ${missingBody?.error?.code ?? "none"}`,
+      );
+
+      // 9. D1 /boards directory fails closed without auth.
+      const unauthedBoards = await fetchWithTimeout(`${base}/boards`);
+      const unauthedBoardsChallenge =
+        unauthedBoards.headers.get("www-authenticate") ?? "";
+      record(
+        "D1 /boards endpoint fails closed without auth",
+        unauthedBoards.status === 401 &&
+          unauthedBoardsChallenge.includes("Bearer"),
+        `status ${unauthedBoards.status} www-authenticate=${unauthedBoardsChallenge || "none"}`,
+      );
+
+      // 10. D1 board directory CRUD (list, create, conflict, validation, rename, 404).
+      const initialBoards = await fetchWithTimeout(`${base}/boards`, {
+        headers: authHeaders(),
+      });
+      const initialBoardsBody = await readJson<{
+        boards?: BoardEntryPayload[];
+      }>(initialBoards);
+      const createAlpha = await fetchWithTimeout(`${base}/boards`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ slug: "alpha", title: "Alpha Board" }),
+      });
+      const createAlphaBody = await readJson<{ board?: BoardEntryPayload }>(
+        createAlpha,
+      );
+      const duplicateAlpha = await fetchWithTimeout(`${base}/boards`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ slug: "alpha", title: "Duplicate" }),
+      });
+      const invalidSlug = await fetchWithTimeout(`${base}/boards`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ slug: "Bad_Slug!", title: "Invalid" }),
+      });
+      const renameAlpha = await fetchWithTimeout(`${base}/boards/alpha`, {
+        method: "PATCH",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ title: "Alpha Renamed" }),
+      });
+      const renameAlphaBody = await readJson<{ board?: BoardEntryPayload }>(
+        renameAlpha,
+      );
+      const renameMissing = await fetchWithTimeout(`${base}/boards/missing`, {
+        method: "PATCH",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ title: "Nope" }),
+      });
+      record(
+        "D1 board directory CRUD",
+        initialBoards.status === 200 &&
+          Array.isArray(initialBoardsBody?.boards) &&
+          initialBoardsBody.boards.length === 0 &&
+          createAlpha.status === 201 &&
+          createAlphaBody?.board?.slug === "alpha" &&
+          duplicateAlpha.status === 409 &&
+          invalidSlug.status === 400 &&
+          renameAlpha.status === 200 &&
+          renameAlphaBody?.board?.title === "Alpha Renamed" &&
+          renameMissing.status === 404,
+        `create ${createAlpha.status}, dup ${duplicateAlpha.status}, bad ${invalidSlug.status}, patch ${renameAlpha.status}, missing ${renameMissing.status}`,
+      );
+
+      // 11. Multi-board Durable Object SQLite isolation across /boards/:slug and root.
+      const createBeta = await fetchWithTimeout(`${base}/boards`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ slug: "beta", title: "Beta Board" }),
+      });
+      const alphaChannel = await fetchWithTimeout(
+        `${base}/boards/alpha/channels`,
+        {
+          method: "POST",
+          headers: jsonHeaders(),
+          body: JSON.stringify({ path: "ops" }),
+        },
+      );
+      const betaChannel = await fetchWithTimeout(
+        `${base}/boards/beta/channels`,
+        {
+          method: "POST",
+          headers: jsonHeaders(),
+          body: JSON.stringify({ path: "ops" }),
+        },
+      );
+      const alphaPost = await fetchWithTimeout(
+        `${base}/boards/alpha/messages`,
+        {
+          method: "POST",
+          headers: jsonHeaders(),
+          body: JSON.stringify({ channel: "ops", text: "only-in-alpha" }),
+        },
+      );
+      const betaPost = await fetchWithTimeout(`${base}/boards/beta/messages`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({ channel: "ops", text: "only-in-beta" }),
+      });
+      const alphaList = await fetchWithTimeout(
+        `${base}/boards/alpha/messages?channel=ops`,
+        { headers: authHeaders() },
+      );
+      const betaList = await fetchWithTimeout(
+        `${base}/boards/beta/messages?channel=ops`,
+        { headers: authHeaders() },
+      );
+      const rootOpsList = await fetchWithTimeout(
+        `${base}/messages?channel=ops`,
+        {
+          headers: authHeaders(),
+        },
+      );
+      const alphaMessages =
+        (await readJson<{ messages?: MessagePayload[] }>(alphaList))
+          ?.messages ?? [];
+      const betaMessages =
+        (await readJson<{ messages?: MessagePayload[] }>(betaList))?.messages ??
+        [];
+      const rootOpsMessages =
+        (await readJson<{ messages?: MessagePayload[] }>(rootOpsList))
+          ?.messages ?? [];
+      record(
+        "multi-board DO SQLite isolation across /boards/:slug",
+        createBeta.status === 201 &&
+          (alphaChannel.status === 200 || alphaChannel.status === 201) &&
+          (betaChannel.status === 200 || betaChannel.status === 201) &&
+          alphaPost.status === 201 &&
+          betaPost.status === 201 &&
+          alphaMessages.map((m) => m.text).join(",") === "only-in-alpha" &&
+          betaMessages.map((m) => m.text).join(",") === "only-in-beta" &&
+          rootOpsMessages.length === 0,
+        `alpha=${alphaMessages.length} beta=${betaMessages.length} root=${rootOpsMessages.length}`,
+      );
+
+      // 12. D1 board delete removes directory entry and blocks routing.
+      const deleteBeta = await fetchWithTimeout(`${base}/boards/beta`, {
+        method: "DELETE",
+        headers: authHeaders(),
+      });
+      const betaAfterDelete = await fetchWithTimeout(
+        `${base}/boards/beta/messages?channel=ops`,
+        { headers: authHeaders() },
+      );
+      const boardsAfterDelete = await fetchWithTimeout(`${base}/boards`, {
+        headers: authHeaders(),
+      });
+      const boardsAfterDeleteBody = await readJson<{
+        boards?: BoardEntryPayload[];
+      }>(boardsAfterDelete);
+      const remainingSlugs = (boardsAfterDeleteBody?.boards ?? []).map(
+        (entry) => entry.slug,
+      );
+      record(
+        "D1 board delete removes directory entry and blocks routing",
+        deleteBeta.status === 200 &&
+          betaAfterDelete.status === 404 &&
+          remainingSlugs.length === 1 &&
+          remainingSlugs[0] === "alpha",
+        `delete ${deleteBeta.status}, post-delete route ${betaAfterDelete.status}, remaining=${remainingSlugs.join(",")}`,
+      );
+
+      // 13. Full @vercel/board/conformance suite running live against workerd /boards/conformance-e2e.
+      const createConfBoard = await fetchWithTimeout(`${base}/boards`, {
+        method: "POST",
+        headers: jsonHeaders(),
+        body: JSON.stringify({
+          slug: "conformance-e2e",
+          title: "Conformance E2E",
+        }),
+      });
+      const headerRoutes = new Map<string, Record<string, string>>();
+      const proxyServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        idleTimeout: 30,
+        async fetch(request) {
+          const parsed = new URL(request.url);
+          const match = HEADER_PREFIX.exec(parsed.pathname);
+          let targetPath = parsed.pathname;
+          const headers = new Headers(request.headers);
+          if (match !== null) {
+            const routeId = match[1];
+            const extra = routeId ? headerRoutes.get(routeId) : undefined;
+            if (extra === undefined) {
+              return new Response("not found", { status: 404 });
+            }
+            targetPath = match[2] || "/";
+            for (const [name, value] of Object.entries(extra)) {
+              headers.set(name, value);
+            }
+          }
+          const upstreamUrl = `${base}/boards/conformance-e2e${targetPath}${parsed.search}`;
+          const hasBody = request.method !== "GET" && request.method !== "HEAD";
+          const body = hasBody ? await request.arrayBuffer() : undefined;
+          return fetch(upstreamUrl, {
+            method: request.method,
+            headers,
+            ...(body !== undefined ? { body } : {}),
+            signal: request.signal,
+          });
+        },
+      });
+      const proxyUrl = `http://127.0.0.1:${proxyServer.port}`;
+      const savedEnv = new Map<
+        (typeof MANAGED_ENV_KEYS)[number],
+        string | undefined
+      >();
+      for (const key of MANAGED_ENV_KEYS) {
+        savedEnv.set(key, process.env[key]);
+        delete process.env[key];
+      }
+      process.env.BOARD_URL = proxyUrl;
+      process.env.BOARD_TOKEN = RECEIPT_TOKEN;
+
+      const clientAt = (url: string): Board => {
+        const previousUrl = process.env.BOARD_URL;
+        process.env.BOARD_URL = url;
+        try {
+          return board();
+        } finally {
+          if (previousUrl === undefined) delete process.env.BOARD_URL;
+          else process.env.BOARD_URL = previousUrl;
+        }
+      };
+
+      const withHeaders = (headers: Record<string, string>): Board => {
+        const id = crypto.randomUUID();
+        headerRoutes.set(id, { ...headers });
+        return clientAt(`${proxyUrl}/__h/${id}`);
+      };
+
+      let confReport: ConformanceReport | null = null;
+      try {
+        if (createConfBoard.status === 201) {
+          confReport = await conformance(clientAt(proxyUrl), {
+            withHeaders,
+            withCan: (can) => withHeaders({ "x-board-can": can }),
+          });
+        }
+      } finally {
+        proxyServer.stop(true);
+        for (const [key, value] of savedEnv) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+      const confPassed =
+        confReport?.checks.filter((check) => check.status === "passed")
+          .length ?? 0;
+      const confFailed =
+        confReport?.checks.filter((check) => check.status === "failed") ?? [];
+      const confSkipped =
+        confReport?.checks.filter((check) => check.status === "skipped")
+          .length ?? 0;
+      const failureSummary =
+        confFailed.length > 0
+          ? ` failures=[${confFailed.map((c) => `${c.group}:${c.name}`).join("; ")}]`
+          : "";
+      record(
+        "live @vercel/board/conformance over workerd /boards/:slug",
+        createConfBoard.status === 201 &&
+          confReport !== null &&
+          confReport.ok &&
+          confFailed.length === 0 &&
+          confPassed >= 60,
+        `passed=${confPassed} failed=${confFailed.length} skipped=${confSkipped}${failureSummary}`,
       );
     }
   } catch (error) {
