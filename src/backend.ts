@@ -17,10 +17,12 @@ import {
   type Permission,
 } from "@vercel/board/access";
 import { BoardStore } from "./store/store.ts";
+import { SchemasStore } from "./store/schemas-store.ts";
 import { SyncStore } from "./store/sync-store.ts";
 import type { Storage } from "./storage/interface.ts";
 import { createThreadsRoutes } from "./routes/threads.ts";
 import { accessOf, createEventsRoutes } from "./routes/events.ts";
+import { assertValidBlocks, createSchemasRoutes } from "./routes/schemas.ts";
 import { createTasksRoutes } from "./routes/tasks.ts";
 import { createWatchersRoutes } from "./routes/watchers.ts";
 import { createSyncRoutes } from "./routes/sync.ts";
@@ -157,6 +159,9 @@ const IMPLEMENTED: ReadonlySet<Method> = new Set<Method>([
   "joinSource",
   "synced",
   "linked",
+  "schemas",
+  "schema",
+  "createSchema",
 ]);
 
 const refusalOf = (method: Method): HttpError => {
@@ -167,67 +172,6 @@ const refusalOf = (method: Method): HttpError => {
     "not_supported",
     `this backend keeps nothing here, so ${method} is refused`,
   );
-};
-
-/** The schema keywords a definition may use; anything else (references, patterns, keywords of your own) is refused. */
-const SCHEMA_KEYWORDS: ReadonlySet<string> = new Set([
-  "$schema",
-  "title",
-  "description",
-  "type",
-  "properties",
-  "required",
-  "additionalProperties",
-  "items",
-  "minItems",
-  "maxItems",
-  "minLength",
-  "maxLength",
-  "minimum",
-  "maximum",
-  "exclusiveMinimum",
-  "exclusiveMaximum",
-  "multipleOf",
-  "enum",
-  "const",
-  "oneOf",
-  "anyOf",
-  "allOf",
-  "not",
-  "format",
-]);
-
-/**
- * What makes a definition unusable, checked even where the board keeps no schemas:
- * not an object schema, or a keyword outside the allowlist. Null when the shape is fine.
- */
-const schemaProblem = (definition: unknown): string | null => {
-  if (typeof definition !== "object" || definition === null) {
-    return "a schema describes a JSON object";
-  }
-  const record = definition as Record<string, unknown>;
-  if (record.type !== "object") {
-    return 'a schema describes a JSON object: give it "type": "object"';
-  }
-  const visit = (value: unknown, properties: boolean): string | null => {
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        const problem = visit(item, false);
-        if (problem !== null) return problem;
-      }
-      return null;
-    }
-    if (typeof value !== "object" || value === null) return null;
-    for (const [key, child] of Object.entries(value)) {
-      if (!properties && !SCHEMA_KEYWORDS.has(key)) {
-        return `schemas don't take "${key}": no references, patterns, uniqueItems, or keywords of your own`;
-      }
-      const problem = visit(child, key === "properties");
-      if (problem !== null) return problem;
-    }
-    return null;
-  };
-  return visit(definition, false);
 };
 
 const GRANT_PATTERNS_MAX = 64;
@@ -360,6 +304,11 @@ export function createBackend(options: BackendOptions = {}): Backend {
     },
   });
 
+  const schemasStore = new SchemasStore(storage);
+  const validateBlocks = (text: string): void => {
+    assertValidBlocks(schemasStore, text);
+  };
+
   let bound: BoardBinding | null = null;
   const binding = (): BoardBinding | null => bound;
 
@@ -367,11 +316,13 @@ export function createBackend(options: BackendOptions = {}): Backend {
   const threads = createThreadsRoutes(store, {
     binding,
     onPost: typingTracker.clearOnPost,
+    validateBlocks,
   });
   const events = createEventsRoutes(store, waiters, {});
-  const tasks = createTasksRoutes(store, {});
+  const tasks = createTasksRoutes(store, { validateBlocks });
   const watchers = createWatchersRoutes(store, sync, waiters, { binding });
   const syncRoutes = createSyncRoutes(store, sync, { binding });
+  const schemasRoutes = createSchemasRoutes(schemasStore);
 
   const refused = Object.fromEntries(
     FAMILIES.flatMap((family) => family.methods)
@@ -417,6 +368,7 @@ export function createBackend(options: BackendOptions = {}): Backend {
     ...watchers,
     ...syncRoutes,
     ...typingTracker.routes,
+    ...schemasRoutes,
     ...refused,
     // Narrowed callers lacking manage across any pattern a grant reaches are
     // refused with 403 before the board answers 501 `no_grants`.
@@ -429,23 +381,6 @@ export function createBackend(options: BackendOptions = {}): Backend {
         ensureGrantReach(caller, grant.can);
       }
       throw refusalOf("createGrants");
-    },
-    // One schemas check cannot skip on 501: a version of a built-in's name answers
-    // 409 reserved_schema, and an unusable definition answers 400 invalid_schema —
-    // even where the board keeps no schemas.
-    createSchema: (_caller, input) => {
-      if (input.name === "git-commit" || input.name === "vercel-deployment") {
-        throw new HttpError(
-          409,
-          "reserved_schema",
-          `${input.name} is a schema every board has`,
-        );
-      }
-      const problem = schemaProblem(input.schema);
-      if (problem !== null) {
-        throw new HttpError(400, "invalid_schema", problem);
-      }
-      throw refusalOf("createSchema");
     },
   } satisfies Backend;
 }

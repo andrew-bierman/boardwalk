@@ -119,6 +119,8 @@ export interface TasksRoutesOptions {
    * milliseconds. Commits wake it sooner; this bounds the rest.
    */
   claimCadenceMs?: number;
+  /** Validates top-level fenced schema blocks in message text, throwing 400 on refusal. */
+  validateBlocks?: (text: string) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -842,6 +844,7 @@ export function createTasksRoutes(
       }
       const guarded = labelApi.guardCallerLabels(input.labels ?? {});
       if (!guarded.ok) throw labelRefusal(guarded.error);
+      options.validateBlocks?.(text);
       const claiming = input.claim === true;
       if (claiming) ensureClaimPermission(identity, channel);
       const needs = checkedNeeds(identity, input.needs ?? [], null);
@@ -943,6 +946,9 @@ export function createTasksRoutes(
           `a batch makes at most ${TASK_BATCH_MAX} tasks in one write: send it in parts`,
           "batch_too_large",
         );
+      }
+      for (const entry of plan) {
+        options.validateBlocks?.(entry.text);
       }
 
       // The ids the batch's keys name, resolved against the batch's order.

@@ -108,6 +108,8 @@ export interface ThreadsRoutesOptions {
   binding?: () => BoardBinding | null;
   /** Called after a post or reply lands so typing indicators clear automatically. */
   onPost?: (thread: string, actorId: string) => void;
+  /** Validates top-level fenced schema blocks in message text, throwing 400 on refusal. */
+  validateBlocks?: (text: string) => void;
 }
 
 /** The methods of the Backend's method table this module fills. */
@@ -944,6 +946,7 @@ export function createThreadsRoutes(
         if (Object.keys(input.labels ?? {}).length > 0) {
           ensurePermission(identity, "label", channel);
         }
+        options.validateBlocks?.(input.text);
         let after: string;
         if (input.after !== undefined) {
           if (input.after !== rootId) {
@@ -992,6 +995,7 @@ export function createThreadsRoutes(
       if (Object.keys(input.labels ?? {}).length > 0) {
         ensurePermission(identity, "label", channel);
       }
+      options.validateBlocks?.(input.text);
       const place = { channel, re: null, replyTo: null };
       if (input.id !== undefined) {
         const replay = ownPost(identity, input.id, place);
@@ -1024,6 +1028,7 @@ export function createThreadsRoutes(
         }
         throw badRequest("message was deleted", "message_deleted");
       }
+      options.validateBlocks?.(input.text);
       const written = store.edit(input.id, {
         text: input.text,
         ...(input.revision !== undefined ? { revision: input.revision } : {}),
