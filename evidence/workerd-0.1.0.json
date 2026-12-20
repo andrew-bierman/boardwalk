@@ -1,8 +1,8 @@
 {
   "backend": "board-cloudflare",
   "suite": "scripts/receipt-workerd.ts",
-  "startedAt": "2026-12-10T09:48:28.484Z",
-  "finishedAt": "2026-12-10T09:48:31.499Z",
+  "startedAt": "2026-12-20T01:11:59.315Z",
+  "finishedAt": "2026-12-20T01:12:02.120Z",
   "ok": true,
   "checks": [
     {
@@ -11,14 +11,34 @@
       "detail": "status 200 after 1 polls"
     },
     {
-      "name": "authenticated request reaches the backend",
+      "name": "unauthenticated request fails closed",
       "ok": true,
-      "detail": "status 200"
+      "detail": "status 401 www-authenticate=Bearer"
     },
     {
-      "name": "unauthenticated request answers 401",
+      "name": "wrong bearer token fails closed",
       "ok": true,
       "detail": "status 401"
+    },
+    {
+      "name": "channel creation and post persistence",
+      "ok": true,
+      "detail": "channel 201, post 201, list 200"
+    },
+    {
+      "name": "reply and thread read",
+      "ok": true,
+      "detail": "reply 201, thread 200 (1 replies)"
+    },
+    {
+      "name": "task create, claim, and complete lifecycle",
+      "ok": true,
+      "detail": "create 201, claim 200, complete 200 state=completed"
+    },
+    {
+      "name": "narrowed x-board-can authorization across DO boundary",
+      "ok": true,
+      "detail": "secret list=0, direct=404, events dev=5 secret=0"
     },
     {
       "name": "error status and code cross the DO boundary",
