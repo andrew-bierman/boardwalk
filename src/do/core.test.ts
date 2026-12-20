@@ -93,8 +93,14 @@ describe("serializeCaller / rehydrateCaller", () => {
 });
 
 describe("isBackendRequest and invalid request guards", () => {
-  test("rejects non-object requests, non-string methods, and non-object callers with 400 invalid_request", async () => {
+  test("rejects non-object requests, non-string methods, and malformed callers with 400 invalid_request", async () => {
     const backend = createBackend();
+    const validVerified = JSON.parse(
+      JSON.stringify(serializeCaller(makeVerifiedCaller(null))),
+    ) as Record<string, unknown>;
+    const validIdentity = validVerified.identity as Record<string, unknown>;
+    const validPrincipal = validIdentity.principal as Record<string, unknown>;
+
     const malformed: unknown[] = [
       null,
       undefined,
@@ -106,10 +112,146 @@ describe("isBackendRequest and invalid request guards", () => {
       { method: "discovery", caller: null, input: {} },
       { method: "discovery", caller: "alice", input: {} },
       { method: "discovery", caller: [], input: {} },
-      { method: "discovery", caller: { identity: null }, input: {} },
+      // Malformed SelfCaller shapes
+      { method: "discovery", caller: {}, input: {} },
+      { method: "discovery", caller: { origin: {} }, input: {} },
+      { method: "discovery", caller: { self: null }, input: {} },
+      { method: "discovery", caller: { self: 123, origin: {} }, input: {} },
       {
         method: "discovery",
-        caller: { identity: { principal: null } },
+        caller: { self: null, origin: {}, can: 42 },
+        input: {},
+      },
+      // Malformed VerifiedCaller shapes
+      {
+        method: "discovery",
+        caller: { identity: null, origin: {} },
+        input: {},
+      },
+      {
+        method: "discovery",
+        caller: { identity: { principal: null }, origin: {} },
+        input: {},
+      },
+      {
+        method: "discovery",
+        caller: {
+          identity: {
+            principal: validPrincipal,
+            author: validIdentity.author,
+          },
+          origin: {},
+        },
+        input: {},
+      },
+      {
+        method: "discovery",
+        caller: {
+          identity: {
+            principal: validPrincipal,
+            actor: validIdentity.actor,
+          },
+          origin: {},
+        },
+        input: {},
+      },
+      {
+        method: "discovery",
+        caller: {
+          identity: {
+            ...validIdentity,
+            principal: { ...validPrincipal, id: 123 },
+          },
+          origin: {},
+        },
+        input: {},
+      },
+      {
+        method: "discovery",
+        caller: {
+          identity: {
+            ...validIdentity,
+            principal: { ...validPrincipal, handle: null },
+          },
+          origin: {},
+        },
+        input: {},
+      },
+      {
+        method: "discovery",
+        caller: {
+          identity: {
+            ...validIdentity,
+            principal: { ...validPrincipal, access: "all" },
+          },
+          origin: {},
+        },
+        input: {},
+      },
+      {
+        method: "discovery",
+        caller: {
+          identity: {
+            ...validIdentity,
+            principal: { ...validPrincipal, access: ["read"] },
+          },
+          origin: {},
+        },
+        input: {},
+      },
+      {
+        method: "discovery",
+        caller: {
+          identity: {
+            ...validIdentity,
+            principal: { ...validPrincipal, access: { "dev/": "all" } },
+          },
+          origin: {},
+        },
+        input: {},
+      },
+      {
+        method: "discovery",
+        caller: {
+          identity: {
+            ...validIdentity,
+            principal: { ...validPrincipal, access: { "dev/": [123] } },
+          },
+          origin: {},
+        },
+        input: {},
+      },
+      {
+        method: "discovery",
+        caller: {
+          identity: {
+            ...validIdentity,
+            principal: { ...validPrincipal, expiresAt: "not-a-date" },
+          },
+          origin: {},
+        },
+        input: {},
+      },
+      {
+        method: "discovery",
+        caller: {
+          identity: {
+            ...validIdentity,
+            principal: { ...validPrincipal, expiresAt: 12345 },
+          },
+          origin: {},
+        },
+        input: {},
+      },
+      {
+        method: "discovery",
+        caller: {
+          identity: {
+            ...validIdentity,
+            principal: { ...validPrincipal, expiresAt: new Date("invalid") },
+          },
+          origin: {},
+        },
         input: {},
       },
     ];
@@ -125,6 +267,29 @@ describe("isBackendRequest and invalid request guards", () => {
       expect(answer.status).toBe(400);
       expect(answer.code).toBe("invalid_request");
     }
+  });
+
+  test("returns 400 invalid_request when compileAccess rejects invalid caller access rules", async () => {
+    const backend = createBackend();
+    const wire = JSON.parse(
+      JSON.stringify(serializeCaller(makeVerifiedCaller(null))),
+    ) as {
+      identity: { principal: { access: Record<string, string[]> } };
+      origin: Record<string, unknown>;
+    };
+    wire.identity.principal.access = { "dev/": ["not_a_permission"] };
+
+    const answer = await handleBackendRequest(backend, {
+      method: "discovery",
+      caller: wire as unknown as Caller,
+      input: {},
+    });
+    expect(answer).toEqual({
+      ok: false,
+      status: 400,
+      code: "invalid_request",
+      message: "invalid caller access",
+    });
   });
 
   test("accepts valid wire shapes including unknown method names", () => {
@@ -203,15 +368,88 @@ describe("handleBackendRequest", () => {
       await Promise.all(held);
     }
 
-    const afterAbort = await handleBackendRequest(backend, {
-      method: "events",
-      caller: SELF_CALLER,
-      input: { wait: 0 },
-    });
-    expect(afterAbort).toEqual({
-      ok: true,
-      output: { events: [], cursor: "0" },
-    });
+    // Re-fill all maxWaiters slots with wait: 30 so waiters.register() runs
+    // for every slot, proving all 48 prior slots were freed on abort.
+    const refillControllers: AbortController[] = [];
+    const refilled: Promise<unknown>[] = [];
+    try {
+      for (let i = 0; i < WAITER_DEFAULTS.maxWaiters; i++) {
+        const ac = new AbortController();
+        refillControllers.push(ac);
+        refilled.push(
+          handleBackendRequest(
+            backend,
+            { method: "events", caller: SELF_CALLER, input: { wait: 30 } },
+            ac.signal,
+          ),
+        );
+      }
+      for (const ac of refillControllers) ac.abort();
+      const answers = await Promise.all(refilled);
+      for (const answer of answers) {
+        expect(answer).toEqual({
+          ok: true,
+          output: { events: [], cursor: "0" },
+        });
+      }
+    } finally {
+      for (const ac of refillControllers) ac.abort();
+      await Promise.all(refilled);
+    }
+  });
+
+  test("watchers.matches with an already-aborted signal returns empty without leasing matches", async () => {
+    const backend = createBackend();
+    const live = new AbortController().signal;
+
+    const registered = await handleBackendRequest(
+      backend,
+      {
+        method: "register",
+        caller: SELF_CALLER,
+        input: { watch: { alerts: { tail: "dev" } } },
+      },
+      live,
+    );
+    expect(registered.ok).toBe(true);
+
+    const posted = await handleBackendRequest(
+      backend,
+      {
+        method: "post",
+        caller: SELF_CALLER,
+        input: { channel: "dev", text: "needs attention" },
+      },
+      live,
+    );
+    expect(posted.ok).toBe(true);
+
+    const aborted = new AbortController();
+    aborted.abort();
+    const deadResult = await handleBackendRequest(
+      backend,
+      {
+        method: "matches",
+        caller: SELF_CALLER,
+        input: { wait: 30 },
+      },
+      aborted.signal,
+    );
+    expect(deadResult).toEqual({ ok: true, output: { matches: [] } });
+
+    const liveResult = await handleBackendRequest(
+      backend,
+      {
+        method: "matches",
+        caller: SELF_CALLER,
+        input: { wait: 0 },
+      },
+      live,
+    );
+    expect(liveResult.ok).toBe(true);
+    if (!liveResult.ok) throw new Error("expected matches");
+    const page = liveResult.output as { matches: unknown[] };
+    expect(page.matches).toHaveLength(1);
   });
 
   test("omits hint and retryAfter when HttpError does not set them", async () => {
@@ -257,7 +495,7 @@ describe("handleBackendRequest", () => {
     expect(missingAnswer.code).toBe("not_supported");
   });
 
-  test("flattens non-HttpError throws to 500 internal", async () => {
+  test("flattens non-HttpError throws to 500 internal without leaking raw details", async () => {
     const base = createBackend();
     const crashingError: Backend = {
       ...base,
@@ -274,7 +512,7 @@ describe("handleBackendRequest", () => {
       ok: false,
       status: 500,
       code: "internal",
-      message: "boom from backend",
+      message: "internal backend error",
     });
 
     const crashingString: Backend = {
@@ -292,7 +530,7 @@ describe("handleBackendRequest", () => {
       ok: false,
       status: 500,
       code: "internal",
-      message: "raw string throw",
+      message: "internal backend error",
     });
   });
 

@@ -164,7 +164,7 @@ describe("cf() default fetchTransport", () => {
     });
   });
 
-  test("turns non-JSON 503/500 DO responses into structured HttpError instead of SyntaxError", async () => {
+  test("turns non-JSON and malformed DO responses into structured HttpError without leaking raw body text", async () => {
     const bindingFor = (responseFactory: () => Response): CfBinding => ({
       idFromName: (name) => ({ name }),
       get: () => ({
@@ -177,17 +177,22 @@ describe("cf() default fetchTransport", () => {
       name: string;
       response: () => Response;
       expectedStatus: number;
-      expectedFragment: string;
+      expectedMessage: string;
+      mustNotContain?: string;
     }[] = [
       {
         name: "503 HTML error page",
         response: () =>
-          new Response("<html><body>503 Service Unavailable</body></html>", {
-            status: 503,
-            headers: { "content-type": "text/html" },
-          }),
+          new Response(
+            "<html><body>503 Service Unavailable secret-trace</body></html>",
+            {
+              status: 503,
+              headers: { "content-type": "text/html" },
+            },
+          ),
         expectedStatus: 503,
-        expectedFragment: "503 Service Unavailable",
+        expectedMessage: "Durable Object returned a non-JSON response",
+        mustNotContain: "secret-trace",
       },
       {
         name: "500 plain-text DO reset",
@@ -196,25 +201,82 @@ describe("cf() default fetchTransport", () => {
             status: 500,
           }),
         expectedStatus: 500,
-        expectedFragment: "Durable Object reset",
+        expectedMessage: "Durable Object returned a non-JSON response",
+        mustNotContain: "code was updated",
       },
       {
         name: "200 non-JSON response maps to 502",
-        response: () => new Response("not json", { status: 200 }),
+        response: () => new Response("internal-not-json", { status: 200 }),
         expectedStatus: 502,
-        expectedFragment: "not json",
+        expectedMessage: "Durable Object returned a non-JSON response",
+        mustNotContain: "internal-not-json",
       },
       {
         name: "200 JSON missing boolean ok maps to 502",
         response: () => Response.json({ unexpected: true }, { status: 200 }),
         expectedStatus: 502,
-        expectedFragment: "backend answer envelope",
+        expectedMessage: "Durable Object returned a malformed response",
+      },
+      {
+        name: "200 JSON with ok: true missing output maps to 502",
+        response: () => Response.json({ ok: true }, { status: 200 }),
+        expectedStatus: 502,
+        expectedMessage: "Durable Object returned a malformed response",
+      },
+      {
+        name: "500 JSON with ok: true rejects non-ok HTTP status",
+        response: () =>
+          Response.json({ ok: true, output: {} }, { status: 500 }),
+        expectedStatus: 500,
+        expectedMessage: "Durable Object returned a malformed response",
       },
       {
         name: "503 JSON with ok: false missing error fields preserves 503",
         response: () => Response.json({ ok: false }, { status: 503 }),
         expectedStatus: 503,
-        expectedFragment: "backend answer envelope",
+        expectedMessage: "Durable Object returned a malformed response",
+      },
+      {
+        name: "500 JSON with out-of-range error status 999",
+        response: () =>
+          Response.json(
+            { ok: false, status: 999, code: "bad", message: "bad" },
+            { status: 500 },
+          ),
+        expectedStatus: 500,
+        expectedMessage: "Durable Object returned a malformed response",
+      },
+      {
+        name: "503 JSON with negative retryAfter",
+        response: () =>
+          Response.json(
+            {
+              ok: false,
+              status: 503,
+              code: "events_saturated",
+              message: "busy",
+              retryAfter: -5,
+            },
+            { status: 503 },
+          ),
+        expectedStatus: 503,
+        expectedMessage: "Durable Object returned a malformed response",
+      },
+      {
+        name: "503 JSON with non-numeric retryAfter",
+        response: () =>
+          Response.json(
+            {
+              ok: false,
+              status: 503,
+              code: "events_saturated",
+              message: "busy",
+              retryAfter: Number.NaN,
+            },
+            { status: 503 },
+          ),
+        expectedStatus: 503,
+        expectedMessage: "Durable Object returned a malformed response",
       },
     ];
 
@@ -228,14 +290,128 @@ describe("cf() default fetchTransport", () => {
         const http = error as HttpError;
         expect(http.status).toBe(testCase.expectedStatus);
         expect(http.code).toBe("do_transport_error");
-        expect(http.message).toContain(testCase.expectedFragment);
+        expect(http.message).toBe(testCase.expectedMessage);
+        if (testCase.mustNotContain !== undefined) {
+          expect(http.message).not.toContain(testCase.mustNotContain);
+        }
       }
+    }
+  });
+
+  test("wraps rejected stub.fetch and response.text into 502 do_transport_error while propagating caller aborts", async () => {
+    const caller = { self: null, origin: {} };
+
+    const fetchRejectBinding: CfBinding = {
+      idFromName: (name) => ({ name }),
+      get: () => ({
+        fetch: async () => {
+          throw new Error("Durable Object evicted internally");
+        },
+      }),
+    };
+    const fetchRejectProxy = cf(fetchRejectBinding, { name: "dev" });
+    try {
+      await fetchRejectProxy.discovery(
+        caller,
+        {},
+        new AbortController().signal,
+      );
+      throw new Error("expected 502 do_transport_error");
+    } catch (error) {
+      expect(error).toBeInstanceOf(HttpError);
+      const http = error as HttpError;
+      expect(http.status).toBe(502);
+      expect(http.code).toBe("do_transport_error");
+      expect(http.message).toBe("Durable Object transport request failed");
+      expect(http.message).not.toContain("evicted");
+    }
+
+    const textRejectBinding: CfBinding = {
+      idFromName: (name) => ({ name }),
+      get: () => ({
+        fetch: async () =>
+          ({
+            ok: true,
+            status: 200,
+            text: async () => {
+              throw new Error("stream disconnected");
+            },
+          }) as unknown as Response,
+      }),
+    };
+    const textRejectProxy = cf(textRejectBinding, { name: "dev" });
+    try {
+      await textRejectProxy.discovery(caller, {}, new AbortController().signal);
+      throw new Error("expected 502 do_transport_error");
+    } catch (error) {
+      expect(error).toBeInstanceOf(HttpError);
+      const http = error as HttpError;
+      expect(http.status).toBe(502);
+      expect(http.code).toBe("do_transport_error");
+      expect(http.message).toBe("Durable Object transport request failed");
+    }
+
+    const abortError = new DOMException(
+      "The operation was aborted",
+      "AbortError",
+    );
+    const abortBinding: CfBinding = {
+      idFromName: (name) => ({ name }),
+      get: () => ({
+        fetch: async (_url, init) => {
+          if (init?.signal?.aborted) throw abortError;
+          throw new Error("expected aborted signal");
+        },
+      }),
+    };
+    const abortProxy = cf(abortBinding, { name: "dev" });
+    const controller = new AbortController();
+    controller.abort(abortError);
+    try {
+      await abortProxy.discovery(caller, {}, controller.signal);
+      throw new Error("expected AbortError");
+    } catch (error) {
+      expect(error).toBe(abortError);
+      expect(error).not.toBeInstanceOf(HttpError);
     }
   });
 });
 
-describe("createBackend().bind()", () => {
-  test("surfaces binding.sync entries in discovery()", async () => {
+const makeTestBinding = (
+  syncEntries: readonly { key: string; platform: string }[],
+): BoardBinding =>
+  ({
+    name: "dev",
+    team: null,
+    ensure: true,
+    subscriptions: {},
+    sync: syncEntries,
+    logins: false,
+    run: async () => {},
+    receive: async () => {},
+    pull: async () => 0,
+    readSource: async () => {
+      throw new HttpError(404, "not_synced_here", "not synced");
+    },
+    joinSource: async () => {
+      throw new HttpError(404, "not_synced_here", "not synced");
+    },
+    locate: () => [],
+    linkOf: async () => null,
+    typing: async () => [],
+    accessNow: async () => null,
+    explain: async () => {
+      throw new HttpError(501, "no_grants", "no grants");
+    },
+    project: async () => ({ id: null, teamId: null }),
+    handle: () => {
+      throw new Error("unused in discovery test");
+    },
+    url: () => null,
+  }) satisfies BoardBinding;
+
+describe("createBackend().bind() and cf().bind()", () => {
+  test("createBackend().bind() surfaces binding.sync entries in discovery()", async () => {
     const backend = createBackend();
     const caller = { self: null, origin: {} };
     const signal = new AbortController().signal;
@@ -247,39 +423,30 @@ describe("createBackend().bind()", () => {
       { key: "slack-eng", platform: "slack" },
       { key: "github-core", platform: "github" },
     ];
-    const binding = {
-      name: "dev",
-      team: null,
-      ensure: true,
-      subscriptions: {},
-      sync: syncEntries,
-      logins: false,
-      run: async () => {},
-      receive: async () => {},
-      pull: async () => 0,
-      readSource: async () => {
-        throw new HttpError(404, "not_synced_here", "not synced");
-      },
-      joinSource: async () => {
-        throw new HttpError(404, "not_synced_here", "not synced");
-      },
-      locate: () => [],
-      linkOf: async () => null,
-      typing: async () => [],
-      accessNow: async () => null,
-      explain: async () => {
-        throw new HttpError(501, "no_grants", "no grants");
-      },
-      project: async () => ({ id: null, teamId: null }),
-      handle: () => {
-        throw new Error("unused in discovery test");
-      },
-      url: () => null,
-    } satisfies BoardBinding;
-
-    backend.bind(binding);
+    backend.bind(makeTestBinding(syncEntries));
 
     const after = await backend.discovery(caller, {}, signal);
+    expect(after.sync).toEqual(syncEntries);
+  });
+
+  test("cf().bind() projects binding.sync entries into discovery()", async () => {
+    const proxy = cf(fakeBinding(), {
+      name: "dev",
+      transport: coreTransport(),
+    });
+    const caller = { self: null, origin: {} };
+    const signal = new AbortController().signal;
+
+    const before = await proxy.discovery(caller, {}, signal);
+    expect(before.sync).toEqual([]);
+
+    const syncEntries = [
+      { key: "slack-eng", platform: "slack" },
+      { key: "linear-ops", platform: "linear" },
+    ];
+    proxy.bind(makeTestBinding(syncEntries));
+
+    const after = await proxy.discovery(caller, {}, signal);
     expect(after.sync).toEqual(syncEntries);
   });
 });
