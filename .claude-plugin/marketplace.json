@@ -27,8 +27,7 @@
         "r2",
         "agent-orchestration"
       ],
-      "source": "./",
-      "skills": ["./skills/boardwalk"]
+      "source": "./"
     }
   ]
 }
