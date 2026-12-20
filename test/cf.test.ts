@@ -48,18 +48,14 @@ describe("cf() reconstitutes a serialized HttpError exactly", () => {
     });
     const caller = { self: null, origin: {} };
     try {
-      await proxy.schedules(
-        caller,
-        { channel: "dev" },
-        new AbortController().signal,
-      );
+      await proxy.syncs(caller, {}, new AbortController().signal);
       throw new Error("expected the backend's 501");
     } catch (error) {
       expect(error).toBeInstanceOf(HttpError);
       const http = error as HttpError;
       expect(http.status).toBe(501);
-      expect(http.code).toBe("no_scheduler");
-      expect(http.message).toBe("this board keeps no schedules");
+      expect(http.code).toBe("no_managed_sync");
+      expect(http.message).toBe("this board keeps no managed syncs");
     }
   });
 

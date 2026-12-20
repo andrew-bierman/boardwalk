@@ -740,7 +740,11 @@ export class BoardStore {
             ...(claim ? { epoch, until } : {}),
           });
           if (needs.length > 0 && needsMet)
-            tx.journal("task.ready", null, { id, state: "ready" });
+            tx.journal("task.ready", null, {
+              id,
+              state: "ready",
+              for: input.for ?? null,
+            });
           const message = this.readIn(tx, id);
           if (!message.ok) return message;
           return {
@@ -926,7 +930,11 @@ export class BoardStore {
               for: item.for ?? null,
             });
             if (needs.length > 0 && needsMet) {
-              tx.journal("task.ready", null, { id, state: "ready" });
+              tx.journal("task.ready", null, {
+                id,
+                state: "ready",
+                for: item.for ?? null,
+              });
             }
           }
 
@@ -1029,7 +1037,11 @@ export class BoardStore {
             for: forWho,
           });
           if (needs.length > 0 && needsMet) {
-            tx.journal("task.ready", null, { id: numeric, state: "ready" });
+            tx.journal("task.ready", null, {
+              id: numeric,
+              state: "ready",
+              for: forWho,
+            });
           }
           return this.readIn(tx, numeric);
         },
@@ -1271,7 +1283,10 @@ export class BoardStore {
     );
   }
 
-  unblockTask(id: string): StoreResult<MessageView> {
+  unblockTask(
+    id: string,
+    input?: { actor?: string | null },
+  ): StoreResult<MessageView> {
     const numeric = parseMessageRef(id);
     if (numeric === null) return refused(NOT_FOUND);
     return this.map(
@@ -1302,12 +1317,16 @@ export class BoardStore {
             numeric,
           );
           this.bumpTaskLabel(tx, numeric, state);
-          tx.journal("task.unblocked", null, {
+          tx.journal("task.unblocked", input?.actor ?? null, {
             id: numeric,
             state: hasNeeds && state === "ready" ? "waiting" : state,
           });
           if (hasNeeds && state === "ready")
-            tx.journal("task.ready", null, { id: numeric, state: "ready" });
+            tx.journal("task.ready", null, {
+              id: numeric,
+              state: "ready",
+              for: row.assignee === null ? null : String(row.assignee),
+            });
           return this.readIn(tx, numeric);
         },
       }),
@@ -1473,7 +1492,11 @@ export class BoardStore {
                 state: "waiting",
                 ...byField,
               });
-              tx.journal("task.ready", null, { id: numeric, state: "ready" });
+              tx.journal("task.ready", null, {
+                id: numeric,
+                state: "ready",
+                for: row.assignee === null ? null : String(row.assignee),
+              });
             } else {
               tx.journal("task.needs_changed", byActor, {
                 id: numeric,
@@ -2425,6 +2448,29 @@ export class BoardStore {
     return row?.head === null || row?.head === undefined ? 0 : Number(row.head);
   }
 
+  /** Highest message id currently stored; 0 before the first post. */
+  latestMessageId(): number {
+    const row = this.storage.sql
+      .exec("SELECT COALESCE(MAX(id), 0) AS head FROM messages")
+      .toArray()[0];
+    return row ? Number(row.head) : 0;
+  }
+
+  /** Journal sequence at which `messageId` was posted or created as a task, or 0 if absent. */
+  messagePostedSeq(messageId: number): number {
+    const row = this.storage.sql
+      .exec(
+        `SELECT seq FROM journal
+         WHERE type IN ('message.posted', 'task.created')
+           AND json_extract(payload, '$.id') = ?
+         ORDER BY seq ASC
+         LIMIT 1`,
+        messageId,
+      )
+      .toArray()[0];
+    return row ? Number(row.seq) : 0;
+  }
+
   // ── internals ───────────────────────────────────────────────────────────
 
   private reader(): ReadSql {
@@ -2759,7 +2805,11 @@ export class BoardStore {
       if (!this.needsMet(tx.rows, id)) continue;
       tx.run("UPDATE task_state SET state = 'ready' WHERE message_id = ?", id);
       this.bumpTaskLabel(tx, id, "ready");
-      tx.journal("task.ready", null, { id, state: "ready" });
+      tx.journal("task.ready", null, {
+        id,
+        state: "ready",
+        for: row.assignee === null ? null : String(row.assignee),
+      });
     }
   }
 

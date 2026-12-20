@@ -53,6 +53,15 @@ export interface Sql {
 }
 
 /**
+ * Optional alarm scheduler hook: wired to `ctx.storage.setAlarm` / `deleteAlarm`
+ * inside a Durable Object so scheduled sends survive hibernation and restarts.
+ */
+export interface AlarmScheduler {
+  setAlarm(atMs: number): Promise<void> | void;
+  deleteAlarm(): Promise<void> | void;
+}
+
+/**
  * The storage seam: the only engine-aware abstraction point in the package. The
  * storage core codes against this interface — `bun:sqlite` locally (the shim), and
  * `ctx.storage.sql` inside the Durable Object in workerd. Nothing outside
@@ -62,4 +71,6 @@ export interface Storage {
   readonly sql: Sql;
   /** Runs callback synchronously inside one write transaction. */
   transactionSync<T>(callback: () => T): T;
+  /** Durable alarm hook when backed by a Cloudflare Durable Object. */
+  readonly alarm?: AlarmScheduler;
 }

@@ -21,6 +21,7 @@ import {
   type MessageView,
   type Protocol,
   type ProtocolMethods,
+  type ScheduleView,
   type SelfCaller,
   type ThreadsPage,
   type ThreadView,
@@ -114,6 +115,8 @@ export interface ThreadsRoutesOptions {
   onPost?: (thread: string, actorId: string) => void;
   /** Validates top-level fenced schema blocks in message text, throwing 400 on refusal. */
   validateBlocks?: (text: string) => void;
+  /** Returns pending schedules replying in `rootId` for ThreadView inclusion. */
+  schedulesForThread?: (rootId: string) => ScheduleView[];
 }
 
 /** The methods of the Backend's method table this module fills. */
@@ -916,10 +919,14 @@ export function createThreadsRoutes(
         })
         .map(viewOf);
       const last = replies[replies.length - 1];
+      const pendingSchedules = options.schedulesForThread?.(rootId);
       return {
         message: root,
         replies,
         cursor: last === undefined ? rootId : last.id,
+        ...(pendingSchedules !== undefined
+          ? { schedules: pendingSchedules }
+          : {}),
       };
     },
 
