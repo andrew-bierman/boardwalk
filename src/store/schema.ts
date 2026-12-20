@@ -7,7 +7,7 @@ import { meta } from "./drizzle-schema.ts";
  * The schema version this build reads and writes. A database stamped with a
  * higher version was made by a newer build: refuse it rather than misread it.
  */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const TABLES: readonly string[] = [
   // Board-level metadata: the schema version lives here.
@@ -50,6 +50,8 @@ const TABLES: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS messages_client ON messages (client)`,
   // The reply-order fence: which reply already holds a thread's after slot.
   `CREATE INDEX IF NOT EXISTS messages_thread_after ON messages (thread, after)`,
+  // Full-text trigram index over lowercased live message text, keyed by message id (rowid).
+  `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, tokenize='trigram')`,
 
   // One row per task, keyed by its root message. Scalars that queries filter on
   // are columns; the rest of the task record travels as JSON beside them.
@@ -204,6 +206,16 @@ const MIGRATIONS: readonly SchemaMigration[] = [
       }
     },
   },
+  {
+    from: 2,
+    to: 3,
+    apply: (storage) => {
+      storage.sql.exec(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, tokenize='trigram')",
+      );
+      backfillMessagesFts(storage);
+    },
+  },
 ];
 
 function parseSchemaVersion(raw: unknown): number {
@@ -265,4 +277,36 @@ export function initSchema(storage: Storage): void {
     }
     for (const ddl of TABLES.slice(1)) tx.run(sql.raw(ddl));
   });
+}
+
+/**
+ * Idempotently syncs `messages_fts` for any pre-existing live messages missing
+ * from the index and removes any stale entries for tombstoned messages.
+ * Lowercasing happens in JavaScript so non-ASCII Unicode folding matches search.
+ */
+function backfillMessagesFts(storage: Storage): void {
+  const hasMessages =
+    storage.sql
+      .exec(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
+      )
+      .toArray().length > 0;
+  if (!hasMessages) return;
+  storage.sql.exec(
+    "DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE deleted = 1)",
+  );
+  const missing = storage.sql
+    .exec(
+      `SELECT m.id, m.text FROM messages m
+       WHERE m.deleted = 0
+         AND NOT EXISTS (SELECT 1 FROM messages_fts f WHERE f.rowid = m.id)`,
+    )
+    .toArray();
+  for (const row of missing) {
+    storage.sql.exec(
+      "INSERT INTO messages_fts (rowid, text) VALUES (?, ?)",
+      Number(row.id),
+      String(row.text).toLowerCase(),
+    );
+  }
 }

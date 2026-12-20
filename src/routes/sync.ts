@@ -610,7 +610,9 @@ export function createSyncRoutes(
           Number(read.value.thread),
           read.value.channel,
           body.target,
+          body.targetKind,
         );
+        if (!attached.ok) throw locationRefusal(attached.refusal);
         return { ok: true, attached: attached.attached };
       }
       const made = sync.recordReceipt({

@@ -119,6 +119,8 @@ export interface TasksRoutesOptions {
    * milliseconds. Commits wake it sooner; this bounds the rest.
    */
   claimCadenceMs?: number;
+  /** Validates top-level fenced schema blocks in message text, throwing 400 on refusal. */
+  validateBlocks?: (text: string) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -842,6 +844,7 @@ export function createTasksRoutes(
       }
       const guarded = labelApi.guardCallerLabels(input.labels ?? {});
       if (!guarded.ok) throw labelRefusal(guarded.error);
+      options.validateBlocks?.(text);
       const claiming = input.claim === true;
       if (claiming) ensureClaimPermission(identity, channel);
       const needs = checkedNeeds(identity, input.needs ?? [], null);
@@ -1013,6 +1016,7 @@ export function createTasksRoutes(
         const entry = plan[at];
         if (entry === undefined) return;
         ensureText(entry.text);
+        options.validateBlocks?.(entry.text);
         const guarded = labelApi.guardCallerLabels(entry.labels ?? {});
         if (!guarded.ok) throw labelRefusal(guarded.error);
         for (const ref of refs) {

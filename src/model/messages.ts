@@ -1,4 +1,5 @@
-import type { MessageView } from "@vercel/board";
+import type { BlockView, MessageView } from "@vercel/board";
+import { findBlocks } from "@vercel/board/schemas";
 import type {
   BoardLabels,
   AuthorBlob,
@@ -108,6 +109,25 @@ function decodeOrigin(raw: SqlValue | undefined): MessageOrigin | null {
   return parsed ? (parsed.value as MessageOrigin) : null;
 }
 
+function blocksFromText(text: string): BlockView[] {
+  if (!text.includes("json#")) return [];
+  const out: BlockView[] = [];
+  for (const found of findBlocks(text)) {
+    if (
+      found.name !== undefined &&
+      found.version !== undefined &&
+      found.data !== undefined
+    ) {
+      out.push({
+        schema: found.name,
+        version: found.version,
+        data: found.data,
+      });
+    }
+  }
+  return out;
+}
+
 /**
  * One message row → one Board message view. A row whose JSON columns don't
  * decode answers not-found: it is not a readable message, and none of that
@@ -125,12 +145,18 @@ export function rowToMessage(row: SqlRow): ReadResult<MessageView> {
   const parent =
     row.parent === null || row.parent === undefined ? null : Number(row.parent);
   const visible = labelApi.fromStoredLabels(decodedLabels);
+  const text = String(row.text);
+  const deleted = row.deleted === 1;
+  const from =
+    row.from_key === null || row.from_key === undefined
+      ? null
+      : String(row.from_key);
   return {
     ok: true,
     value: {
       id: messageRef(id),
       channel: String(row.channel),
-      text: String(row.text),
+      text,
       re: id === thread ? null : messageRef(thread),
       replyTo: parent === null || parent === thread ? null : messageRef(parent),
       thread: messageRef(thread),
@@ -139,20 +165,17 @@ export function rowToMessage(row: SqlRow): ReadResult<MessageView> {
       by: author.by,
       noSync: row.no_sync === 1,
       origin: decodeOrigin(row.origin),
-      from:
-        row.from_key === null || row.from_key === undefined
-          ? null
-          : String(row.from_key),
+      from,
       createdAt: String(row.created_at),
       editedAt:
         row.edited_at === null || row.edited_at === undefined
           ? null
           : String(row.edited_at),
-      deleted: row.deleted === 1,
+      deleted,
       undelivered: {},
       attachments: [],
       links: [],
-      blocks: [],
+      blocks: from === null && !deleted ? blocksFromText(text) : [],
       version: Number(row.version),
       revision: Number(row.revision),
       author: author.view,
@@ -207,9 +230,9 @@ export function mergeLabels(
   return sorted;
 }
 
-/** A tombstone reads as it was left: no text, no labels, no reactions. */
+/** A tombstone reads as it was left: no text, no labels, no reactions, no blocks. */
 export function redactTombstone(message: MessageView): MessageView {
   return message.deleted
-    ? { ...message, text: "", labels: {}, reactions: {} }
+    ? { ...message, text: "", labels: {}, reactions: {}, blocks: [] }
     : message;
 }

@@ -14,7 +14,10 @@
  *  - The page's `cursor` is the last journal seq examined, matched or not,
  *    so reading on from it never repeats and never rescans. Each event's
  *    own `cursor` is the seq it sits at.
- *  - `last` is refused as 501 `not_supported`: this feed reads forward only.
+ *  - `last` reads the newest `last` (1..100) matching readable events in
+ *    chronological order, walking backward through the journal with `cursor`
+ *    anchored at the journal head so polling onward with `after` repeats nothing.
+ *    `last` answers immediately and rejects `after` or `wait`.
  *
  * Filters (`channel`, `re`, `by`, `mentions`, `label`, `from`, `text`) run
  * against the message as it stands when the row is read, the protocol's
@@ -36,7 +39,11 @@ import { FULL_ACCESS, InvalidCan, parseCan } from "@vercel/board/access";
 import type { Access } from "@vercel/board/access";
 import { decodeEventCursor } from "../model/cursors.ts";
 import { messageRef, redactTombstone } from "../model/messages.ts";
-import { matchesActorFilter, matchesMentionFilter } from "../model/profiles.ts";
+import {
+  extractMentionTerms,
+  matchesActorFilter,
+  matchesMentionFilter,
+} from "../model/profiles.ts";
 import type { JournalEntry, JsonValue, TaskStateName } from "../model/types.ts";
 import type { BoardStore } from "../store/store.ts";
 import { toViewPayload } from "../events/view.ts";
@@ -48,6 +55,10 @@ const WAIT_CAP_SECONDS = 300;
 const DEFAULT_PAGE = 200;
 /** The largest page the storage core answers in one read. */
 const MAX_PAGE = 500;
+/** The most newest events one `last` read answers. */
+const EVENTS_LAST_MAX = 100;
+/** Maximum backward journal pages examined for a `last` read. */
+const LAST_PAGES = 10;
 
 /** The parsed events query board() hands the backend, exactly as served. */
 export type EventsInput = Parameters<Backend["events"]>[1];
@@ -159,12 +170,39 @@ function writerOf(
   return { actor, principal };
 }
 
+function callerActorOf(caller: Caller): { id: string; handle: string } {
+  if ("identity" in caller) {
+    return {
+      id: caller.identity.actor.id,
+      handle: caller.identity.actor.handle,
+    };
+  }
+  const via = caller.origin.via;
+  if (via?.kind === "watcher") {
+    return {
+      id: `board:watch:${caller.self}`,
+      handle: caller.self ?? "watch",
+    };
+  }
+  if (via?.kind === "middleware") {
+    return { id: "board:middleware", handle: "middleware" };
+  }
+  if (via?.kind === "engine") {
+    return { id: "board:sync", handle: "sync" };
+  }
+  if (caller.self === null) {
+    return { id: "board:client", handle: "client" };
+  }
+  return { id: `board:client:${caller.self}`, handle: caller.self };
+}
+
 function matchesFilters(
   row: JournalEntry,
   message: MessageView | null,
   input: EventsInput,
   knownActors: ReadonlyArray<{ id: string; handle: string }>,
   knownHandles: ReadonlyMap<string, string>,
+  me: { id: string; handle: string },
 ): boolean {
   const payload = row.payload;
   if (input.channel !== undefined) {
@@ -178,19 +216,31 @@ function matchesFilters(
   if (input.by !== undefined) {
     const by = writerOf(payload);
     const actorId = by?.actor ?? message?.by.actor ?? null;
-    const handle =
-      actorId !== null && message !== null && actorId === message.by.actor
-        ? (message.author?.handle ?? knownHandles.get(actorId) ?? null)
-        : actorId !== null
-          ? (knownHandles.get(actorId) ?? null)
-          : null;
-    const matched =
-      actorId !== null && matchesActorFilter(input.by, { id: actorId, handle });
-    if (!matched) return false;
+    if (input.by === "me") {
+      if (actorId !== me.id) return false;
+    } else {
+      const handle =
+        actorId !== null && message !== null && actorId === message.by.actor
+          ? (message.author?.handle ?? knownHandles.get(actorId) ?? null)
+          : actorId !== null
+            ? (knownHandles.get(actorId) ?? null)
+            : null;
+      const matched =
+        actorId !== null &&
+        matchesActorFilter(input.by, { id: actorId, handle });
+      if (!matched) return false;
+    }
   }
   if (input.mentions !== undefined && input.mentions !== "") {
     if (message === null) return false;
-    if (!matchesMentionFilter(message.text, input.mentions, knownActors)) {
+    if (input.mentions === "me") {
+      const terms = extractMentionTerms(message.text);
+      if (!terms.includes(me.id) && !terms.includes(me.handle.toLowerCase())) {
+        return false;
+      }
+    } else if (
+      !matchesMentionFilter(message.text, input.mentions, knownActors)
+    ) {
       return false;
     }
   }
@@ -304,8 +354,14 @@ function messageForEvent(
 function toEventView(
   row: JournalEntry,
   message: MessageView | null,
+  asNow = false,
 ): BoardEventView {
   const payload = toViewPayload(row.payload, message?.deleted === true);
+  if (asNow && message !== null && !message.deleted) {
+    if ("text" in payload) payload.text = message.text;
+    if ("labels" in payload) payload.labels = message.labels;
+    if ("channel" in payload) payload.channel = message.channel;
+  }
   const event: {
     cursor: string;
     type: string;
@@ -354,28 +410,50 @@ export function createEventsRoutes(
     return decoded.value > head ? head : decoded.value;
   }
 
-  /** One journal read, classified and filtered at the caller's cursor. */
-  function readPage(
-    from: number,
+  function actorLookups(
     input: EventsInput,
     access: Access,
-  ): { events: BoardEventView[]; cursor: number; full: boolean } {
-    const rows = store.eventsAfter(from, pageSize);
+    me: { id: string; handle: string },
+  ): {
+    knownHandles: Map<string, string>;
+    knownActors: Array<{ id: string; handle: string }>;
+  } {
     const needActors =
       (input.mentions !== undefined && input.mentions !== "") ||
       input.by !== undefined;
     const knownHandles = new Map<string, string>();
     if (needActors) {
       for (const entry of store.seenActors()) {
-        if (entry.author.view !== null) {
-          knownHandles.set(entry.author.by.actor, entry.author.view.handle);
+        if (entry.author.view === null) continue;
+        if (
+          !access.readsAll &&
+          !access.readable(entry.channel) &&
+          entry.author.by.actor !== me.id
+        ) {
+          continue;
         }
+        knownHandles.set(entry.author.by.actor, entry.author.view.handle);
+      }
+      if (!knownHandles.has(me.id)) {
+        knownHandles.set(me.id, me.handle);
       }
     }
     const knownActors =
       input.mentions !== undefined && input.mentions !== ""
         ? [...knownHandles.entries()].map(([id, handle]) => ({ id, handle }))
         : [];
+    return { knownHandles, knownActors };
+  }
+
+  /** One journal read, classified and filtered at the caller's cursor. */
+  function readPage(
+    from: number,
+    input: EventsInput,
+    access: Access,
+    me: { id: string; handle: string },
+  ): { events: BoardEventView[]; cursor: number; full: boolean } {
+    const rows = store.eventsAfter(from, pageSize);
+    const { knownHandles, knownActors } = actorLookups(input, access, me);
     const matched: BoardEventView[] = [];
     let cursor = from;
     for (const row of rows) {
@@ -388,12 +466,61 @@ export function createEventsRoutes(
       );
       if (
         isReadable(access, row, message) &&
-        matchesFilters(row, message, input, knownActors, knownHandles)
+        matchesFilters(row, message, input, knownActors, knownHandles, me)
       ) {
         matched.push(toEventView(row, message));
       }
     }
     return { events: matched, cursor, full: rows.length >= pageSize };
+  }
+
+  /** Reverse-tail read: newest `last` matching readable events, oldest first, cursor at head. */
+  function readLast(
+    last: number,
+    input: EventsInput,
+    access: Access,
+    me: { id: string; handle: string },
+  ): EventsPage {
+    const head = store.journalHead();
+    if (head === 0) return { events: [], cursor: "0" };
+    const { knownHandles, knownActors } = actorLookups(input, access, me);
+    const messageCache = new Map<string, MessageView | null>();
+    const readCached = (id: string): MessageView | null => {
+      if (messageCache.has(id)) return messageCache.get(id) ?? null;
+      const read = store.getMessage(id);
+      const view = read.ok ? redactTombstone(read.value) : null;
+      messageCache.set(id, view);
+      return view;
+    };
+    const collected: BoardEventView[] = [];
+    let to = head;
+    for (
+      let page = 0;
+      to >= 1 && collected.length < last && page < LAST_PAGES;
+      page += 1
+    ) {
+      const rows = store.eventsThrough(to, pageSize);
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        const id = messageIdOf(row.payload);
+        const message = messageForEvent(
+          row,
+          id === null ? null : readCached(id),
+        );
+        if (
+          isReadable(access, row, message) &&
+          matchesFilters(row, message, input, knownActors, knownHandles, me)
+        ) {
+          collected.push(toEventView(row, message, true));
+          if (collected.length >= last) break;
+        }
+      }
+      const oldest = rows[rows.length - 1];
+      if (oldest === undefined || rows.length < pageSize) break;
+      to = oldest.seq - 1;
+    }
+    collected.reverse();
+    return { events: collected, cursor: String(head) };
   }
 
   /**
@@ -429,13 +556,30 @@ export function createEventsRoutes(
 
   const events: EventsMethod = async (caller, input, signal) => {
     const access = accessOf(caller);
+    const me = callerActorOf(caller);
     if (input.last !== undefined) {
-      throw new HttpError(
-        501,
-        "not_supported",
-        "this feed cannot be read from its end",
-        { hint: "poll with `after` to follow the feed" },
-      );
+      if (input.after !== undefined || input.wait !== undefined) {
+        throw new HttpError(
+          400,
+          "invalid_request",
+          "last reads the feed's newest events: it takes no after or wait",
+        );
+      }
+      if (
+        !Number.isSafeInteger(input.last) ||
+        input.last < 1 ||
+        input.last > EVENTS_LAST_MAX
+      ) {
+        throw new HttpError(
+          400,
+          "invalid_request",
+          `last must be a whole number from 1 to ${EVENTS_LAST_MAX}, got ${String(input.last)}`,
+        );
+      }
+      if (signal.aborted) {
+        return { events: [], cursor: String(store.journalHead()) };
+      }
+      return readLast(input.last, input, access, me);
     }
     const waitMs = waitMilliseconds(input.wait);
     const deadline = Date.now() + waitMs;
@@ -443,7 +587,7 @@ export function createEventsRoutes(
 
     for (;;) {
       if (signal.aborted) return { events: [], cursor: String(cursor) };
-      const page = readPage(cursor, input, access);
+      const page = readPage(cursor, input, access, me);
       cursor = page.cursor;
       if (page.events.length > 0) {
         return { events: page.events, cursor: String(cursor) };

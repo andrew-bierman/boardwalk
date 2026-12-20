@@ -30,8 +30,8 @@ describe("schema initialization and migrations", () => {
     try {
       initSchema(storage);
 
-      expect(SCHEMA_VERSION).toBe(2);
-      expect(schemaVersion(storage)).toBe("2");
+      expect(SCHEMA_VERSION).toBe(3);
+      expect(schemaVersion(storage)).toBe("3");
       expect(tableColumns(storage, "inbox_events")).toContain("owner");
       expect(indexColumns(storage, "inbox_events_dedupe")).toEqual([
         "owner",
@@ -69,7 +69,7 @@ describe("schema initialization and migrations", () => {
 
       initSchema(storage);
 
-      expect(schemaVersion(storage)).toBe("2");
+      expect(schemaVersion(storage)).toBe("3");
       const rows = storage.sql
         .exec("SELECT id, owner, key, dedupe FROM inbox_events")
         .toArray();
@@ -132,7 +132,7 @@ describe("schema initialization and migrations", () => {
 
       initSchema(storage);
 
-      expect(schemaVersion(storage)).toBe("2");
+      expect(schemaVersion(storage)).toBe("3");
       expect(tableColumns(storage, "inbox_events")).toContain("owner");
       expect(indexColumns(storage, "inbox_events_dedupe")).toEqual([
         "owner",
@@ -193,7 +193,7 @@ describe("schema initialization and migrations", () => {
 
       // Re-running initSchema after migration stays a safe no-op.
       initSchema(storage);
-      expect(schemaVersion(storage)).toBe("2");
+      expect(schemaVersion(storage)).toBe("3");
     } finally {
       storage.close();
     }
@@ -252,7 +252,7 @@ describe("schema initialization and migrations", () => {
         },
       });
 
-      expect(schemaVersion(storage)).toBe("2");
+      expect(schemaVersion(storage)).toBe("3");
       // Legacy row stays under owner = '' and is not visible to real principals.
       expect(sync.listInbox("", "slack", { limit: 10 })).toHaveLength(1);
       expect(sync.listInbox("prj_a", "slack", { limit: 10 })).toEqual([]);

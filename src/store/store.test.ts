@@ -1072,10 +1072,10 @@ for (const kind of ["memory", "file"] as const) {
         const first = store.threadsPage({ limit: 2 });
         if (!first.ok) throw new Error("threads page failed");
         expect(first.value.threads.map((thread) => thread.message.id)).toEqual([
-          roots[0]!,
           roots[2]!,
+          roots[0]!,
         ]);
-        expect(first.value.threads[0]).toMatchObject({ replies: 1 });
+        expect(first.value.threads[1]).toMatchObject({ replies: 1 });
         expect(first.value.older).toBeString();
         if (typeof first.value.older !== "string")
           throw new Error("no boundary cursor");
@@ -1088,12 +1088,12 @@ for (const kind of ["memory", "file"] as const) {
         expect(second.value.older).toBeNull();
 
         // Deleted replies don't count in the summary.
-        const bumped = first.value.threads[0];
+        const bumped = first.value.threads[1];
         if (!bumped?.last) throw new Error("expected a live last reply");
         store.deleteMessage(bumped.last.id, { actor: "ada" });
         const recount = store.threadsPage({ limit: 2 });
         if (!recount.ok) throw new Error("threads page failed");
-        expect(recount.value.threads[0]).toMatchObject({
+        expect(recount.value.threads[1]).toMatchObject({
           replies: 0,
           last: null,
         });
@@ -1529,6 +1529,123 @@ describe("task state reporting and edit claim invalidation", () => {
         value: {
           task: { state: "ready" },
         },
+      });
+    } finally {
+      store.close();
+    }
+  });
+
+  test("messages_fts stays in sync across post, reply, edit, delete, createTask, createTasks, and backfills existing rows idempotently", () => {
+    const storage = new ShimStorage(":memory:");
+    const store = new BoardStore(storage);
+    try {
+      const literal = store.post({
+        channel: "work",
+        text: "Deploy FAILED at 100% on a_b",
+        author: AUTHOR,
+      });
+      const lookalike = store.post({
+        channel: "work/ci",
+        text: "deploy failed at 1000 on axb",
+        author: OTHER,
+      });
+      if (!literal.ok || !lookalike.ok) throw new Error("posts failed");
+
+      store.reply({
+        channel: "work/ci",
+        thread: lookalike.value.id,
+        after: null,
+        text: "Crème Brûlée served",
+        author: AUTHOR,
+      });
+
+      const taskOne = store.createTask({
+        channel: "work/tasks",
+        text: "SingleTaskToken alpha",
+        author: AUTHOR,
+        owner: "ada",
+      });
+      const taskBatch = store.createTasks({
+        channel: "work/tasks",
+        author: AUTHOR,
+        owner: "ada",
+        tasks: [
+          { text: "BatchTaskToken first" },
+          { text: "BatchTaskToken second" },
+        ],
+      });
+      if (!taskOne.ok || !taskBatch.ok) throw new Error("tasks failed");
+
+      const idsOf = (
+        opts: Parameters<BoardStore["threadsPage"]>[0],
+      ): string[] => {
+        const res = store.threadsPage(opts);
+        if (!res.ok) throw new Error("threadsPage failed");
+        return res.value.threads.map((t) => t.message.id);
+      };
+
+      expect(idsOf({ text: "DEPLOY failed" })).toEqual([
+        literal.value.id,
+        lookalike.value.id,
+      ]);
+      expect(idsOf({ text: "100%" })).toEqual([literal.value.id]);
+      expect(idsOf({ text: "a_b" })).toEqual([literal.value.id]);
+      expect(idsOf({ text: "crème BRÛLÉE" })).toEqual([lookalike.value.id]);
+      expect(idsOf({ text: "SingleTaskToken" })).toEqual([
+        taskOne.value.message.id,
+      ]);
+      expect(idsOf({ text: "BatchTaskToken" })).toHaveLength(2);
+      // Two-char fallback matches even below trigram length.
+      expect(idsOf({ re: literal.value.id, text: "a_" })).toEqual([
+        literal.value.id,
+      ]);
+
+      // Edit updates FTS immediately.
+      const edited = store.edit(lookalike.value.id, {
+        text: "deploy fixed cleanly",
+        actor: OTHER.by.actor,
+      });
+      expect(edited.ok).toBe(true);
+      expect(idsOf({ text: "1000" })).toEqual([]);
+      expect(idsOf({ text: "deploy fixed" })).toEqual([lookalike.value.id]);
+
+      // Delete removes message from FTS so tombstones never match.
+      const deleted = store.deleteMessage(literal.value.id, {
+        actor: AUTHOR.by.actor,
+      });
+      expect(deleted.ok).toBe(true);
+      expect(idsOf({ text: "100%" })).toEqual([]);
+
+      // NUL byte in text search must not crash FTS5 query parsing.
+      expect(idsOf({ text: "deploy\0fixed" })).toEqual([]);
+
+      // Simulate an older v2 DB whose messages_fts was empty, then migrate v2 -> v3 idempotently.
+      storage.sql.exec("DELETE FROM messages_fts");
+      storage.sql.exec(
+        "UPDATE meta SET value = '2' WHERE key = 'schema_version'",
+      );
+      const reopened = new BoardStore(storage);
+      expect(reopened.threadsPage({ text: "crème BRÛLÉE" })).toMatchObject({
+        ok: true,
+        value: {
+          threads: [{ message: { id: lookalike.value.id } }],
+        },
+      });
+      expect(reopened.threadsPage({ text: "100%" })).toMatchObject({
+        ok: true,
+        value: { threads: [] },
+      });
+      // Re-running initSchema a second time does not duplicate FTS entries.
+      const reopenedAgain = new BoardStore(storage);
+      const count = storage.sql
+        .exec("SELECT COUNT(*) AS n FROM messages_fts")
+        .toArray()[0];
+      expect(Number(count?.n)).toBe(5);
+      expect(
+        reopenedAgain.threadsPage({ text: "BatchTaskToken" }),
+      ).toMatchObject({
+        ok: true,
+        value: { threads: [{}, {}] },
       });
     } finally {
       store.close();
