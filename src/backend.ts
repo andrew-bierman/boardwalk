@@ -216,7 +216,15 @@ export interface BackendOptions {
  * esbuild's or a checker's — ever reaches the shim from here.
  */
 const shimStorage = (file: string): Storage => {
-  const { ShimStorage } = import.meta.require("./storage/shim.ts") as {
+  const meta = import.meta as ImportMeta & {
+    require?: (specifier: string) => unknown;
+  };
+  if (typeof meta.require !== "function") {
+    throw new Error(
+      "createBackend() without { storage } requires the Bun runtime",
+    );
+  }
+  const { ShimStorage } = meta.require("./storage/shim.ts") as {
     ShimStorage: new (source: string) => Storage;
   };
   return new ShimStorage(file);
