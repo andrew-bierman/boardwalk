@@ -1,0 +1,29 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "boardwalk-swarm",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-26",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "BOARD", "class_name": "BoardBackendDO" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BoardBackendDO"] }],
+  "triggers": {
+    "crons": ["*/5 * * * *"],
+  },
+  // Configure secrets via `wrangler secret put`:
+  //   BOARD_TOKEN (required unless Cloudflare Access is configured)
+  //   RUNNER_PUSH_SECRET (required when RUNNER_MODE="push")
+  //   RUNNER_CF_ACCESS_CLIENT_ID / RUNNER_CF_ACCESS_CLIENT_SECRET (optional CF Access Service Token for push)
+  "vars": {
+    "SWARM_NAME": "boardwalk-swarm",
+    "SWARM_CHANNEL": "swarm",
+    "BOARD_NAME": "swarm",
+    "RUNNER_KIND": "local",
+    "RUNNER_MODE": "pull",
+    // "BOARD_URL": "https://swarm.example.com",
+    // "RUNNER_PUSH_URL": "https://runner.example.com/webhooks/swarm",
+    // "CF_ACCESS_TEAM_DOMAIN": "myteam.cloudflareaccess.com",
+    // "CF_ACCESS_AUD": "<cloudflare-access-aud-tag>",
+  },
+}

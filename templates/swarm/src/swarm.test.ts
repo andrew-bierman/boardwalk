@@ -1,0 +1,439 @@
+import { describe, expect, test } from "bun:test";
+import {
+  createBoardWorker,
+  type BoardWorkerEnv,
+  type CfBinding,
+  type CfTransport,
+} from "boardwalk-cf";
+import { verifyHmacSha256Hex } from "boardwalk-cf/sync";
+import { createBackend } from "../../../packages/boardwalk-cf/src/backend.ts";
+import {
+  handleBackendRequest,
+  serializeCaller,
+  type BackendAnswer,
+  type BackendRequest,
+} from "../../../packages/boardwalk-cf/src/do/core.ts";
+import { ShimStorage } from "../../../packages/boardwalk-cf/src/storage/shim.ts";
+import {
+  createSwarmWorker,
+  type SandboxNamespaceLike,
+  type SwarmEnv,
+} from "./worker.ts";
+
+function createInProcessCluster() {
+  const boards = new Map<
+    string,
+    {
+      storage: ShimStorage;
+      backend: ReturnType<typeof createBackend>;
+    }
+  >();
+  const getBoard = (name: string) => {
+    let instance = boards.get(name);
+    if (!instance) {
+      const storage = new ShimStorage(":memory:");
+      const backend = createBackend({ storage });
+      instance = { storage, backend };
+      boards.set(name, instance);
+    }
+    return instance;
+  };
+  const binding: CfBinding = {
+    idFromName(name: string) {
+      return name;
+    },
+    get() {
+      throw new Error("transportFor handles calls in-process");
+    },
+  };
+  const transportFor = (name: string): CfTransport => {
+    const target = getBoard(name).backend;
+    return async (method, caller, input, signal) => {
+      const request = JSON.parse(
+        JSON.stringify({ method, caller: serializeCaller(caller), input }),
+      ) as BackendRequest;
+      const answer = await handleBackendRequest(target, request, signal);
+      return JSON.parse(JSON.stringify(answer)) as BackendAnswer;
+    };
+  };
+  const closeAll = () => {
+    for (const instance of boards.values()) {
+      instance.storage.close();
+    }
+  };
+  return { binding, getBoard, transportFor, closeAll };
+}
+
+describe("@boardwalk/template-swarm", () => {
+  test("fails closed when unauthenticated across all routes", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const swarm = createSwarmWorker({ transportFor: cluster.transportFor });
+      const env: SwarmEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "swarm-secret",
+      };
+
+      for (const path of ["/", "/live", "/join.md", "/api/runs", "/api/live"]) {
+        const res = await swarm.fetch(
+          new Request(`https://swarm.example${path}`),
+          env,
+        );
+        expect(res.status).toBe(401);
+        expect(res.headers.get("www-authenticate")).toBe("Bearer");
+      }
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("launches pipeline and review runs on a real Boardwalk DO, streams SSE via /api/live, and stops runs", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const swarm = createSwarmWorker({ transportFor: cluster.transportFor });
+      const env: SwarmEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "swarm-secret",
+        SWARM_NAME: "tidepool",
+        SWARM_CHANNEL: "swarm",
+        RUNNER_KIND: "local",
+        RUNNER_MODE: "pull",
+      };
+      const auth = {
+        authorization: "Bearer swarm-secret",
+        "content-type": "application/json",
+      };
+
+      // Launch a pipeline run
+      const pipeRes = await swarm.fetch(
+        new Request("https://swarm.example/api/runs", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            repo: "acme/web",
+            goal: "Ship dark mode toggle",
+            scenario: "pipeline",
+            agents: 3,
+          }),
+        }),
+        env,
+      );
+      expect(pipeRes.status).toBe(201);
+      const pipeBody = (await pipeRes.json()) as {
+        ok: boolean;
+        run: { slug: string; channel: string; taskIds: string[] };
+        dispatch: { kind: string; mode: string; dispatched: boolean };
+      };
+      expect(pipeBody.ok).toBe(true);
+      expect(pipeBody.run.taskIds.length).toBe(1);
+      expect(pipeBody.dispatch.kind).toBe("local");
+      expect(pipeBody.dispatch.mode).toBe("pull");
+      expect(pipeBody.dispatch.dispatched).toBe(false);
+
+      // Launch a review run with 2 areas -> 2 find + 2 verify + 1 report = 5 tasks (2 ready, 3 waiting)
+      const reviewRes = await swarm.fetch(
+        new Request("https://swarm.example/api/runs", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            repo: "acme/api",
+            goal: "Audit auth middleware",
+            scenario: "review",
+            areas: ["src/auth", "src/routes"],
+          }),
+        }),
+        env,
+      );
+      expect(reviewRes.status).toBe(201);
+      const reviewBody = (await reviewRes.json()) as {
+        run: { slug: string; taskIds: string[] };
+      };
+      expect(reviewBody.run.taskIds.length).toBe(5);
+
+      // GET /api/runs reports live task state counts from SQLite
+      const listRes = await swarm.fetch(
+        new Request("https://swarm.example/api/runs", { headers: auth }),
+        env,
+      );
+      expect(listRes.status).toBe(200);
+      const listBody = (await listRes.json()) as {
+        runs: Array<{
+          slug: string;
+          status: string;
+          tasks: { ready: number; waiting: number; total: number };
+        }>;
+      };
+      const reviewSummary = listBody.runs.find(
+        (r) => r.slug === reviewBody.run.slug,
+      );
+      expect(reviewSummary?.status).toBe("running");
+      expect(reviewSummary?.tasks.ready).toBe(2);
+      expect(reviewSummary?.tasks.waiting).toBe(3);
+      expect(reviewSummary?.tasks.total).toBe(5);
+
+      // HTML status page & /join.md
+      const htmlRes = await swarm.fetch(
+        new Request("https://swarm.example/live", { headers: auth }),
+        env,
+      );
+      expect(htmlRes.status).toBe(200);
+      expect(htmlRes.headers.get("content-security-policy")).toContain(
+        "default-src 'none'",
+      );
+      const html = await htmlRes.text();
+      expect(html).toContain("Boardwalk Swarm");
+      expect(html).toContain(reviewBody.run.slug);
+
+      const joinRes = await swarm.fetch(
+        new Request("https://swarm.example/join.md", { headers: auth }),
+        env,
+      );
+      expect(joinRes.status).toBe(200);
+      expect(joinRes.headers.get("content-type")).toContain("text/markdown");
+      const joinMd = await joinRes.text();
+      expect(joinMd).toContain("vb tasks claim --channel swarm/ --ready");
+
+      // SSE stream via /api/live?once=1 emits snapshot + real board events
+      const sseRes = await swarm.fetch(
+        new Request("https://swarm.example/api/live?once=1", { headers: auth }),
+        env,
+      );
+      expect(sseRes.status).toBe(200);
+      expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+      const sseText = await sseRes.text();
+      expect(sseText).toContain("event: snapshot");
+      expect(sseText).toContain("event: board");
+      expect(sseText).toContain(pipeBody.run.slug);
+
+      // Stop the review run -> cancels all 5 open tasks
+      const stopRes = await swarm.fetch(
+        new Request(
+          `https://swarm.example/api/runs/${reviewBody.run.slug}/stop`,
+          {
+            method: "POST",
+            headers: auth,
+            body: JSON.stringify({ reason: "superseded" }),
+          },
+        ),
+        env,
+      );
+      expect(stopRes.status).toBe(200);
+      const stopBody = (await stopRes.json()) as {
+        ok: boolean;
+        status: string;
+        canceledTasks: number;
+      };
+      expect(stopBody).toMatchObject({
+        ok: true,
+        status: "stopped",
+        canceledTasks: 5,
+      });
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("dispatches signed HMAC-SHA256 webhooks in local/push mode, rejects HTTP push URLs, and supports sandbox bindings", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const pushDeliveries: Array<{
+        url: string;
+        headers: Headers;
+        body: string;
+      }> = [];
+      const swarm = createSwarmWorker({
+        transportFor: cluster.transportFor,
+        now: () => 1_750_000_000_000,
+        fetch: async (input, init) => {
+          const url = typeof input === "string" ? input : input.toString();
+          pushDeliveries.push({
+            url,
+            headers: new Headers(init?.headers),
+            body: typeof init?.body === "string" ? init.body : "",
+          });
+          return Response.json({ accepted: true }, { status: 202 });
+        },
+      });
+
+      // Local push with HTTPS + CF Access Service Token headers succeeds with valid HMAC-SHA256
+      const pushEnv: SwarmEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "swarm-secret",
+        RUNNER_KIND: "local",
+        RUNNER_MODE: "push",
+        RUNNER_PUSH_URL: "https://runner.example.com/hook",
+        RUNNER_PUSH_SECRET: "hmac-top-secret",
+        RUNNER_CF_ACCESS_CLIENT_ID: "cf-client-id.access",
+        RUNNER_CF_ACCESS_CLIENT_SECRET: "cf-client-secret",
+      };
+      const auth = {
+        authorization: "Bearer swarm-secret",
+        "content-type": "application/json",
+      };
+
+      const pushRes = await swarm.fetch(
+        new Request("https://swarm.example/api/runs", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            repo: "acme/web",
+            goal: "Run push dispatch",
+            scenario: "pipeline",
+          }),
+        }),
+        pushEnv,
+      );
+      expect(pushRes.status).toBe(201);
+      expect(pushDeliveries.length).toBe(1);
+      const delivery = pushDeliveries[0]!;
+      expect(delivery.url).toBe("https://runner.example.com/hook");
+      expect(delivery.headers.get("cf-access-client-id")).toBe(
+        "cf-client-id.access",
+      );
+      expect(delivery.headers.get("cf-access-client-secret")).toBe(
+        "cf-client-secret",
+      );
+      const sigHeader = delivery.headers.get("x-boardwalk-signature-256") ?? "";
+      const tsHeader = delivery.headers.get("x-boardwalk-timestamp") ?? "";
+      expect(sigHeader.startsWith("sha256=")).toBe(true);
+      const valid = await verifyHmacSha256Hex(
+        "hmac-top-secret",
+        `${tsHeader}.${delivery.body}`,
+        sigHeader.slice("sha256=".length),
+      );
+      expect(valid).toBe(true);
+
+      // Non-HTTPS push URL is rejected fail-closed
+      const httpPushRes = await swarm.fetch(
+        new Request("https://swarm.example/api/runs", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            repo: "acme/web",
+            goal: "Insecure push should fail",
+            scenario: "pipeline",
+          }),
+        }),
+        { ...pushEnv, RUNNER_PUSH_URL: "http://runner.internal/hook" },
+      );
+      expect(httpPushRes.status).toBe(502);
+
+      // Sandbox runner binding adapter
+      const sandboxCalls: string[] = [];
+      const sandboxBinding: SandboxNamespaceLike = {
+        idFromName(name: string) {
+          return name;
+        },
+        get(id: unknown) {
+          return {
+            async fetch(_input, init) {
+              sandboxCalls.push(`${String(id)}:${String(init?.body ?? "")}`);
+              return Response.json({ started: true }, { status: 200 });
+            },
+          };
+        },
+      };
+      const sandboxRes = await swarm.fetch(
+        new Request("https://swarm.example/api/runs", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            repo: "acme/cloud",
+            goal: "Burst run in sandbox",
+            scenario: "pipeline",
+          }),
+        }),
+        {
+          BOARD: cluster.binding,
+          BOARD_TOKEN: "swarm-secret",
+          RUNNER_KIND: "sandbox",
+          SANDBOX: sandboxBinding,
+        },
+      );
+      expect(sandboxRes.status).toBe(201);
+      expect(sandboxCalls.length).toBe(1);
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("scheduled reconciler enforces time limits and works against remote BOARD_URL", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      let currentTime = 1_750_000_000_000;
+      const upstream = createBoardWorker({
+        transportFor: cluster.transportFor,
+      });
+      const upstreamEnv: BoardWorkerEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "remote-secret",
+        BOARD_URL: "https://remote-board.example",
+      };
+
+      const swarm = createSwarmWorker({
+        now: () => currentTime,
+        fetch: async (input, init) => {
+          const req =
+            input instanceof Request ? input : new Request(input, init);
+          return upstream.fetch(req, upstreamEnv);
+        },
+      });
+
+      const remoteSwarmEnv: SwarmEnv = {
+        BOARD_URL: "https://remote-board.example",
+        BOARD_TOKEN: "remote-secret",
+        RUNNER_KIND: "local",
+        RUNNER_MODE: "pull",
+      };
+
+      const launchRes = await swarm.fetch(
+        new Request("https://swarm.example/api/runs", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer remote-secret",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            repo: "acme/remote",
+            goal: "Test cron timeout over remote BOARD_URL",
+            scenario: "pipeline",
+            timeLimitMinutes: 10,
+          }),
+        }),
+        remoteSwarmEnv,
+      );
+      expect(launchRes.status).toBe(201);
+      const launchBody = (await launchRes.json()) as {
+        run: { slug: string };
+      };
+
+      // Advance clock 15 minutes past the 10-minute time limit and run cron reconciler
+      currentTime += 15 * 60_000;
+      const summary = await swarm.scheduled(
+        { cron: "*/5 * * * *", scheduledTime: currentTime },
+        remoteSwarmEnv,
+      );
+      expect(summary.timedOutRuns).toContain(launchBody.run.slug);
+
+      // Verify run status updated to timed_out on the real remote Boardwalk server
+      const listRes = await swarm.fetch(
+        new Request("https://swarm.example/api/runs", {
+          headers: { authorization: "Bearer remote-secret" },
+        }),
+        remoteSwarmEnv,
+      );
+      const listBody = (await listRes.json()) as {
+        runs: Array<{
+          slug: string;
+          status: string;
+          tasks: { canceled: number };
+        }>;
+      };
+      const updated = listBody.runs.find((r) => r.slug === launchBody.run.slug);
+      expect(updated?.status).toBe("timed_out");
+      expect(updated?.tasks.canceled).toBe(1);
+    } finally {
+      cluster.closeAll();
+    }
+  });
+});
