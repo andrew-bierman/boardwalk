@@ -7,6 +7,7 @@ import { ShimStorage } from "../storage/shim.ts";
 import { computeHmacSha256Hex } from "../sync/crypto.ts";
 import {
   createGitHubWebhookHandler,
+  createLinearWebhookHandler,
   createSlackWebhookHandler,
 } from "../sync/workers.ts";
 
@@ -55,6 +56,33 @@ const readerCaller = (): VerifiedCaller => ({
   origin: {},
 });
 
+/** A person with full access, the only kind of caller allowed to rename a channel. */
+const ownerCaller = (): VerifiedCaller => ({
+  identity: {
+    principal: {
+      id: "vercel:user:owner",
+      kind: "person",
+      handle: "owner",
+      expiresAt: null,
+      access: compileAccess({ "*": "all" }),
+      facts: { issuer: "host", iss: "", claims: {} },
+    },
+    author: {
+      actor: "vercel:user:owner",
+      principal: "vercel:user:owner",
+      profile: null,
+    },
+    actor: {
+      id: "vercel:user:owner",
+      kind: "person",
+      handle: "owner",
+      name: "Owner",
+      avatar: null,
+    },
+  },
+  origin: {},
+});
+
 function harness() {
   const storage = new ShimStorage(":memory:");
   const backend = createBackend({
@@ -77,6 +105,147 @@ async function channel(
   path: string,
 ) {
   await backend.createChannel(adaCaller(), { path }, signal());
+}
+
+const GH_SECRET = "gh-secret";
+
+async function postGitHubIssue(
+  team: ReturnType<typeof board>,
+  number: number,
+  title: string,
+): Promise<Response> {
+  const handler = createGitHubWebhookHandler({
+    secret: GH_SECRET,
+    board: team,
+    syncKey: "github/acme",
+    mode: "import",
+  });
+  const rawBody = JSON.stringify({
+    action: "opened",
+    repository: { full_name: "acme/app" },
+    sender: { id: 7, login: "octocat" },
+    issue: {
+      number,
+      title,
+      body: "body",
+      state: "open",
+      html_url: `https://github.com/acme/app/issues/${number}`,
+      user: { id: 7, login: "octocat" },
+    },
+  });
+  const sig = `sha256=${await computeHmacSha256Hex(GH_SECRET, rawBody)}`;
+  return handler(
+    new Request("https://worker.test/webhooks/github", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "issues",
+        "x-hub-signature-256": sig,
+      },
+      body: rawBody,
+    }),
+  );
+}
+
+async function postLinearIssue(
+  team: ReturnType<typeof board>,
+  title: string,
+): Promise<Response> {
+  const secret = "linear-secret";
+  const nowMs = Date.now();
+  const handler = createLinearWebhookHandler({
+    secret,
+    board: team,
+    syncKey: "linear/acme",
+    mode: "import",
+    now: () => nowMs,
+  });
+  const rawBody = JSON.stringify({
+    type: "Issue",
+    action: "create",
+    webhookTimestamp: nowMs,
+    url: "https://linear.app/acme/issue/ENG-1",
+    actor: { id: "usr_1", name: "Ada", email: "ada@acme.dev" },
+    data: {
+      id: "iss_1",
+      identifier: "ENG-1",
+      title,
+      description: "body",
+      team: { key: "ENG" },
+      state: { name: "Todo" },
+    },
+  });
+  return handler(
+    new Request("https://worker.test/webhooks/linear", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "linear-signature": await computeHmacSha256Hex(secret, rawBody),
+      },
+      body: rawBody,
+    }),
+  );
+}
+
+async function postSlackMessage(
+  team: ReturnType<typeof board>,
+  syncKey: string,
+  slackChannelId: string,
+  text: string,
+  eventId: string,
+): Promise<Response> {
+  const secret = "slack-secret";
+  const nowSec = Math.floor(Date.now() / 1000);
+  const rawBody = JSON.stringify({
+    type: "event_callback",
+    event_id: eventId,
+    event: {
+      type: "message",
+      channel: slackChannelId,
+      ts: "1700000500.100000",
+      user: "U_ALICE",
+      text,
+    },
+  });
+  const ts = String(nowSec);
+  const sig = `v0=${await computeHmacSha256Hex(secret, `v0:${ts}:${rawBody}`)}`;
+  const handler = createSlackWebhookHandler({
+    signingSecret: secret,
+    board: team,
+    syncKey,
+    mode: "import",
+    now: () => nowSec * 1000,
+  });
+  return handler(
+    new Request("https://worker.test/webhooks/slack", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-slack-request-timestamp": ts,
+        "x-slack-signature": sig,
+      },
+      body: rawBody,
+    }),
+  );
+}
+
+async function messageTexts(
+  backend: ReturnType<typeof createBackend>,
+  path: string,
+): Promise<string[]> {
+  const page = await backend.channelMessages(
+    adaCaller(),
+    { channel: path },
+    signal(),
+  );
+  return page.messages.map((message) => message.text);
+}
+
+async function channelPaths(
+  backend: ReturnType<typeof createBackend>,
+): Promise<string[]> {
+  const page = await backend.channels(adaCaller(), {}, signal());
+  return page.channels.map((entry) => entry.path);
 }
 
 describe("managed syncs", () => {
@@ -452,5 +621,173 @@ describe("managed syncs", () => {
     expect(
       page.messages.some((message) => message.text.includes("Incident opened")),
     ).toBe(true);
+  });
+
+  test("renaming a channel moves its managed syncs, so the next webhook lands in the new channel", async () => {
+    const { backend, caller } = harness();
+    await channel(backend, "prs");
+    const created = await backend.createSync(
+      caller,
+      {
+        channel: "prs",
+        source: "connect",
+        connect: { connector: "github/acme" },
+      },
+      signal(),
+    );
+    await backend.renameChannel(
+      ownerCaller(),
+      { from: "prs", to: "prs2" },
+      signal(),
+    );
+
+    const listed = await backend.syncs(caller, {}, signal());
+    expect(listed.syncs.map((sync) => [sync.id, sync.channel])).toEqual([
+      [created.sync.id, "prs2"],
+    ]);
+    expect(
+      (await backend.syncs(caller, { channel: "prs" }, signal())).syncs,
+    ).toEqual([]);
+
+    const team = board({ backend, url: "https://board.test" });
+    const response = await postGitHubIssue(team, 1, "After the rename");
+    expect(response.status).toBe(200);
+    expect(await channelPaths(backend)).toEqual(["prs2"]);
+    expect(
+      (await messageTexts(backend, "prs2")).some((text) =>
+        text.includes("After the rename"),
+      ),
+    ).toBe(true);
+  });
+
+  test("a Linear sync does not take a GitHub webhook", async () => {
+    const { backend, caller } = harness();
+    await channel(backend, "work");
+    await backend.createSync(
+      caller,
+      {
+        channel: "work",
+        source: "connect",
+        connect: { connector: "linear/acme" },
+      },
+      signal(),
+    );
+    const team = board({ backend, url: "https://board.test" });
+    const response = await postGitHubIssue(team, 5, "Not for Linear");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      ignored: true,
+      reason: "unmapped_channel",
+    });
+    expect(await messageTexts(backend, "work")).toEqual([]);
+  });
+
+  test("a GitHub sync does not take a Linear webhook", async () => {
+    const { backend, caller } = harness();
+    await channel(backend, "prs");
+    await backend.createSync(
+      caller,
+      {
+        channel: "prs",
+        source: "connect",
+        connect: { connector: "github/acme" },
+      },
+      signal(),
+    );
+    const team = board({ backend, url: "https://board.test" });
+    const response = await postLinearIssue(team, "Not for GitHub");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      ignored: true,
+      reason: "unmapped_channel",
+    });
+    expect(await messageTexts(backend, "prs")).toEqual([]);
+  });
+
+  test("a Slack webhook for another channel id or another app is ignored", async () => {
+    const { backend, caller } = harness();
+    await channel(backend, "alerts");
+    await backend.createSync(
+      caller,
+      {
+        channel: "alerts",
+        source: "slack",
+        slack: { app: "slack/boardwalk", channel: "C01ALERTS" },
+      },
+      signal(),
+    );
+    const team = board({ backend, url: "https://board.test" });
+
+    const otherChannel = await postSlackMessage(
+      team,
+      "slack/boardwalk",
+      "C99OTHER",
+      "Wrong channel",
+      "EvOtherChannel",
+    );
+    expect(await otherChannel.json()).toMatchObject({
+      ok: true,
+      ignored: true,
+      reason: "unmapped_channel",
+    });
+
+    const otherApp = await postSlackMessage(
+      team,
+      "slack/other",
+      "C01ALERTS",
+      "Wrong app",
+      "EvOtherApp",
+    );
+    expect(await otherApp.json()).toMatchObject({
+      ok: true,
+      ignored: true,
+      reason: "unmapped_channel",
+    });
+    expect(await messageTexts(backend, "alerts")).toEqual([]);
+  });
+
+  test("a read-only caller sees no syncs in other channels and cannot remove one", async () => {
+    const { backend, caller } = harness();
+    await channel(backend, "prs");
+    await channel(backend, "secret");
+    const visible = await backend.createSync(
+      caller,
+      {
+        channel: "prs",
+        source: "connect",
+        connect: { connector: "github/acme" },
+      },
+      signal(),
+    );
+    const hidden = await backend.createSync(
+      caller,
+      {
+        channel: "secret",
+        source: "connect",
+        connect: { connector: "linear/acme" },
+      },
+      signal(),
+    );
+    const reader = readerCaller();
+
+    const listed = await backend.syncs(reader, {}, signal());
+    expect(listed.syncs.map((sync) => sync.id)).toEqual([visible.sync.id]);
+    expect(
+      (await backend.syncs(reader, { channel: "secret" }, signal())).syncs,
+    ).toEqual([]);
+
+    await expect(
+      backend.removeSync(reader, { id: visible.sync.id }, signal()),
+    ).rejects.toMatchObject({ status: 403, code: "forbidden" });
+    await expect(
+      backend.removeSync(reader, { id: hidden.sync.id }, signal()),
+    ).rejects.toMatchObject({ status: 403, code: "forbidden" });
+    expect(
+      (await backend.syncs(caller, {}, signal())).syncs
+        .map((sync) => sync.id)
+        .sort(),
+    ).toEqual([visible.sync.id, hidden.sync.id].sort());
   });
 });

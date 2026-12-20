@@ -77,7 +77,7 @@ Minimal `wrangler.jsonc` bindings (omit `d1_databases` / `r2_buckets` if you onl
 
 - **`boardwalk-cf`** — `cf()`, `createBoardWorker()`, `createBoardDirectory()`, `createLayeredAuthenticator()`, `createInspectHandler()`, `handleAdminRequest()`, `R2BlobStore`, and core TypeScript types.
 - **`boardwalk-cf/do`** — `BoardBackendDO`, the SQLite Durable Object class to re-export from your Worker's main entrypoint.
-- **`boardwalk-cf/sync`** — Zero-Node-dep Workers webhook router (`createSyncWebhookRouter`) and Web Crypto adapters for GitHub Issues/PRs, GitHub Projects v2 (`GitHubProjectsClient`, `syncTaskToGitHubProject`), Slack, and Linear.
+- **`boardwalk-cf/sync`** — Zero-Node-dep Workers webhook router (`createSyncWebhookRouter`) and Web Crypto adapters for GitHub Issues/PRs, GitHub Projects v2 (`GitHubProjectsClient`, `syncTaskToGitHubProject`), Slack, and Linear. Webhook handlers route by an active managed sync only when no channel map is configured for the handler; a configured map always wins. Managed syncs are served only for the board the handler is given, so syncs created on other boards are never read.
 
 ## Highlights
 

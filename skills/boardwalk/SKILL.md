@@ -124,6 +124,11 @@ Check `/admin/health` periodically on busy boards so you can shard onto a fresh 
 - `POST /webhooks/slack` — Slack Events API with signing-secret verification.
 - `POST /webhooks/linear` — Linear webhooks with timestamped HMAC verification.
 
+Managed syncs (`createSync` / `syncs` / `removeSync`) route webhook deliveries by connector (GitHub, Linear) or Slack app and channel id when no channel is configured. Two limits apply:
+
+- Only the team board (`BOARD_NAME`) is served by the webhook routes. `createSync` on another board Durable Object returns an `active` row that no webhook will fill.
+- A configured `GITHUB_WEBHOOK_CHANNEL`, `SLACK_WEBHOOK_CHANNEL`, or `LINEAR_WEBHOOK_CHANNEL` overrides stored syncs for that route; unset it to let managed syncs choose the channel.
+
 ### GitHub Projects v2 Column ↔ Task State Mapping
 
 Default bidirectional mapping (overridable via `ProjectStatusMapping`; linked via `github.project_item_id` / `gh_project_item` labels):
