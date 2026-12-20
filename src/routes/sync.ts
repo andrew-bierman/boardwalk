@@ -384,35 +384,45 @@ export function createSyncRoutes(
         if (clientId !== null) {
           const replay = store.findByClient(clientId);
           if (replay.ok) {
+            if (!identity.access.can("sync", replay.value.channel)) {
+              throw forbidden(
+                `this token can't sync in ${replay.value.channel}`,
+              );
+            }
             // A retry after a crash between the message write and its records
-            // converges here: the records are (re-)made idempotently without
-            // letting a replayed client id claim another message's origin.
-            if (origin?.message !== undefined) {
+            // converges here: only the message's own origin and sync key may
+            // be (re-)recorded, and only when no other message owns it.
+            if (origin !== null && origin.message !== undefined) {
               const sameOrigin =
                 replay.value.origin !== null &&
                 replay.value.origin.thread === origin.thread &&
                 replay.value.origin.message === origin.message;
-              const boardThread =
-                replay.value.re === null ? null : Number(replay.value.thread);
-              if (
-                sameOrigin ||
-                sync.claimOrigin(
-                  {
-                    thread: origin.thread,
-                    message: origin.message,
-                    boardThread,
-                  },
-                  body.from,
-                ).ok
-              ) {
-                sync.recordImport({
-                  externalThread: origin.thread,
-                  externalMessage: origin.message,
-                  boardThread: Number(replay.value.thread),
-                  messageId: Number(replay.value.id),
-                  channel: replay.value.channel,
-                  asThread: replay.value.re === null,
-                });
+              if (sameOrigin && replay.value.from === body.from) {
+                const replayThread = Number(replay.value.thread);
+                const claimThread =
+                  replay.value.re === null &&
+                  sync.ownedThread(origin.thread) === null
+                    ? null
+                    : replayThread;
+                if (
+                  sync.claimOrigin(
+                    {
+                      thread: origin.thread,
+                      message: origin.message,
+                      boardThread: claimThread,
+                    },
+                    body.from,
+                  ).ok
+                ) {
+                  sync.recordImport({
+                    externalThread: origin.thread,
+                    externalMessage: origin.message,
+                    boardThread: replayThread,
+                    messageId: Number(replay.value.id),
+                    channel: replay.value.channel,
+                    asThread: replay.value.re === null,
+                  });
+                }
               }
             }
             return { message: replay.value.id };

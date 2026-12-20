@@ -560,6 +560,82 @@ describe("sync routes", () => {
         message: "3",
       }),
     ).toEqual({ thread: firstId, message: replyB.message });
+
+    // Replaying with a different unclaimed external origin does not bind it in
+    // sync_external_threads or sync_find.
+    const unclaimedReplay = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      channel: "dev",
+      text: "unclaimed origin replay",
+      noSync: true,
+      id: "import-first",
+      origin: {
+        channel: "conformance:run",
+        thread: "conformance:run:unclaimed",
+        subthread: null,
+        message: "99",
+        context: null,
+      },
+    });
+    expect(unclaimedReplay.message).toBe(firstId);
+    expect(
+      await fx.routes.syncFind(fx.caller, {
+        thread: "conformance:run:unclaimed",
+        message: "99",
+      }),
+    ).toEqual({ thread: null, message: null });
+
+    // Replaying an import id whose original message lives in a channel the caller
+    // can no longer sync in is refused with 403 forbidden.
+    await importRoot(fx, {
+      channel: "secret",
+      id: "import-secret",
+      origin: {
+        channel: "conformance:run",
+        thread: "conformance:run:secret",
+        subthread: null,
+        message: "1",
+        context: null,
+      },
+    });
+    const devOnlySync: VerifiedCaller = {
+      identity: {
+        principal: {
+          id: "prj_run",
+          kind: "deployment",
+          handle: "run",
+          expiresAt: null,
+          access: FULL_ACCESS.narrow(
+            compileAccess({ dev: ["read", "post", "sync"] }),
+          ),
+        },
+        author: { actor: "agent:ada", principal: "prj_run", profile: null },
+        actor: {
+          id: "agent:ada",
+          kind: "agent",
+          handle: "ada",
+          name: "Ada",
+          avatar: null,
+        },
+      },
+      origin: {},
+    };
+    await refuses(
+      fx.routes.syncImport(devOnlySync, {
+        op: "post",
+        author,
+        from: "conformance",
+        channel: "dev",
+        text: "cross-channel replay probe",
+        noSync: true,
+        id: "import-secret",
+        origin: null,
+      }),
+      403,
+      "forbidden",
+    );
   });
 
   test("an import edits and deletes by its origin", async () => {
