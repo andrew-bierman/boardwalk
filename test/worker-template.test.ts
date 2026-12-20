@@ -2,12 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createBackend } from "../src/backend.ts";
 import type { CfBinding } from "../src/cf.ts";
 import { handleBackendRequest, type BackendRequest } from "../src/do/core.ts";
-import {
-  createWorkerHandler,
-  extractBearerToken,
-  resolveBoardName,
-  verifyBearerToken,
-} from "../templates/worker/src/worker.ts";
+import { createWorkerHandler } from "../templates/worker/src/worker.ts";
 
 /**
  * In-process Durable Object namespace backed by real SQLite-shimmed backends,
@@ -51,53 +46,12 @@ const createInProcessNamespace = () => {
   return { binding, resolvedNames };
 };
 
-describe("worker template bearer helpers", () => {
-  test("extractBearerToken parses case-insensitive Bearer schemes and rejects malformed headers", () => {
-    expect(extractBearerToken("Bearer secret-token")).toBe("secret-token");
-    expect(extractBearerToken("bearer secret-token")).toBe("secret-token");
-    expect(extractBearerToken("BEARER   secret-token  ")).toBe("secret-token");
-    expect(extractBearerToken("BeArEr\tsecret-token")).toBe("secret-token");
-
-    expect(extractBearerToken(null)).toBeNull();
-    expect(extractBearerToken("")).toBeNull();
-    expect(extractBearerToken("   ")).toBeNull();
-    expect(extractBearerToken("Bearer")).toBeNull();
-    expect(extractBearerToken("Bearer   ")).toBeNull();
-    expect(extractBearerToken("Bearersecret")).toBeNull();
-    expect(extractBearerToken("Basic dXNlcjpwYXNz")).toBeNull();
-    expect(extractBearerToken("Token secret-token")).toBeNull();
-  });
-
-  test("verifyBearerToken fails closed on missing/blank secrets and rejects mismatched tokens", () => {
-    expect(verifyBearerToken("Bearer secret", undefined)).toBe(false);
-    expect(verifyBearerToken("Bearer secret", "")).toBe(false);
-    expect(verifyBearerToken("Bearer secret", "   \t\n ")).toBe(false);
-    expect(verifyBearerToken(null, "secret")).toBe(false);
-    expect(verifyBearerToken("Bearer wrong", "secret")).toBe(false);
-    expect(verifyBearerToken("Bearer secre", "secret")).toBe(false);
-    expect(verifyBearerToken("Bearer secret-extra", "secret")).toBe(false);
-    expect(verifyBearerToken("Basic secret", "secret")).toBe(false);
-
-    expect(verifyBearerToken("Bearer secret", "secret")).toBe(true);
-    expect(verifyBearerToken("bearer secret", "secret")).toBe(true);
-    expect(verifyBearerToken("BEARER secret", "secret")).toBe(true);
-  });
-
-  test("resolveBoardName trims BOARD_NAME and falls back to general when unset or blank", () => {
-    expect(resolveBoardName(undefined)).toBe("general");
-    expect(resolveBoardName("")).toBe("general");
-    expect(resolveBoardName("   \t ")).toBe("general");
-    expect(resolveBoardName("ops")).toBe("ops");
-    expect(resolveBoardName("  team-alpha  ")).toBe("team-alpha");
-  });
-});
-
 describe("worker template fetch handler authentication", () => {
   test("fails closed with 401 and WWW-Authenticate: Bearer on missing or blank BOARD_TOKEN", async () => {
     const { binding } = createInProcessNamespace();
     const handler = createWorkerHandler();
 
-    for (const token of [undefined, "", "   \t "]) {
+    for (const token of [undefined, "", "   \t\n "]) {
       const response = await handler.fetch(
         new Request("https://board.test/tasks", {
           headers: { authorization: "Bearer some-token" },
@@ -121,6 +75,7 @@ describe("worker template fetch handler authentication", () => {
     const invalidHeaders: Array<string | null> = [
       null,
       "",
+      "   ",
       "Basic ZXhwZWN0ZWQtc2VjcmV0",
       "Token expected-secret",
       "Bearer",
@@ -143,12 +98,12 @@ describe("worker template fetch handler authentication", () => {
     }
   });
 
-  test("accepts Bearer and case-insensitive bearer schemes and authenticates as operator", async () => {
+  test("accepts Bearer and case-insensitive bearer schemes, trims outer BOARD_TOKEN whitespace, and authenticates as operator", async () => {
     const { binding } = createInProcessNamespace();
     const handler = createWorkerHandler();
     const env = {
       BOARD: binding,
-      BOARD_TOKEN: "expected-secret",
+      BOARD_TOKEN: "  expected-secret\n",
       BOARD_URL: "https://board.test",
     };
 
@@ -157,6 +112,7 @@ describe("worker template fetch handler authentication", () => {
       "bearer expected-secret",
       "BEARER expected-secret",
       "BeArEr   expected-secret",
+      "BeArEr\texpected-secret",
     ]) {
       const response = await handler.fetch(
         new Request("https://board.test/me", {
@@ -272,7 +228,7 @@ describe("worker template per-request env handling", () => {
     const defaultPost = await postTo(undefined, "hello general");
     expect(defaultPost.status).toBe(201);
 
-    // Read back from alpha, beta (empty), and blank BOARD_NAME (defaults to general).
+    // Read back from alpha, beta (empty), and blank/empty BOARD_NAME (defaults to general).
     const readAlpha = await readFrom("alpha", "Bearer shared-secret");
     expect(readAlpha.status).toBe(200);
     const alphaBody = (await readAlpha.json()) as {
@@ -289,15 +245,17 @@ describe("worker template per-request env handling", () => {
 
     const readBlank = await readFrom("   ", "Bearer shared-secret");
     expect(readBlank.status).toBe(200);
-    const generalBody = (await readBlank.json()) as {
+    const blankBody = (await readBlank.json()) as {
       messages: Array<{ text: string }>;
     };
-    expect(generalBody.messages.map((m) => m.text)).toEqual(["hello general"]);
+    expect(blankBody.messages.map((m) => m.text)).toEqual(["hello general"]);
 
-    // Verify unauthenticated read still rejects even with BOARD_NAME set.
-    const unauthed = await readFrom("alpha");
-    expect(unauthed.status).toBe(401);
-    expect(unauthed.headers.get("www-authenticate")).toBe("Bearer");
+    const readEmpty = await readFrom("", "Bearer shared-secret");
+    expect(readEmpty.status).toBe(200);
+    const emptyBody = (await readEmpty.json()) as {
+      messages: Array<{ text: string }>;
+    };
+    expect(emptyBody.messages.map((m) => m.text)).toEqual(["hello general"]);
 
     expect(resolvedNames).toEqual([
       "alpha",
@@ -305,8 +263,71 @@ describe("worker template per-request env handling", () => {
       "alpha",
       "beta",
       "general",
-      "alpha",
+      "general",
     ]);
+
+    // Verify unauthenticated read still rejects even with BOARD_NAME set.
+    const unauthed = await readFrom("alpha");
+    expect(unauthed.status).toBe(401);
+    expect(unauthed.headers.get("www-authenticate")).toBe("Bearer");
+  });
+
+  test("switches cleanly between distinct env.BOARD bindings on the same handler instance", async () => {
+    const namespaceA = createInProcessNamespace();
+    const namespaceB = createInProcessNamespace();
+    const handler = createWorkerHandler();
+
+    const postA = await handler.fetch(
+      new Request("https://board.test/messages", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer shared-secret",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ channel: "dev", text: "only in namespace A" }),
+      }),
+      {
+        BOARD: namespaceA.binding,
+        BOARD_TOKEN: "shared-secret",
+        BOARD_NAME: "general",
+        BOARD_URL: "https://board.test",
+      },
+    );
+    expect(postA.status).toBe(201);
+
+    const readA = await handler.fetch(
+      new Request("https://board.test/messages?channel=dev", {
+        headers: { authorization: "Bearer shared-secret" },
+      }),
+      {
+        BOARD: namespaceA.binding,
+        BOARD_TOKEN: "shared-secret",
+        BOARD_NAME: "general",
+        BOARD_URL: "https://board.test",
+      },
+    );
+    expect(readA.status).toBe(200);
+    const bodyA = (await readA.json()) as {
+      messages: Array<{ text: string }>;
+    };
+    expect(bodyA.messages.map((m) => m.text)).toEqual(["only in namespace A"]);
+
+    const readB = await handler.fetch(
+      new Request("https://board.test/messages?channel=dev", {
+        headers: { authorization: "Bearer shared-secret" },
+      }),
+      {
+        BOARD: namespaceB.binding,
+        BOARD_TOKEN: "shared-secret",
+        BOARD_NAME: "general",
+        BOARD_URL: "https://board.test",
+      },
+    );
+    expect(readB.status).toBe(200);
+    const bodyB = (await readB.json()) as {
+      messages: Array<{ text: string }>;
+    };
+    expect(bodyB.messages).toEqual([]);
   });
 
   test("forwards BOARD_URL to board({ url }) per request", async () => {
