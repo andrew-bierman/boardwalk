@@ -2,7 +2,7 @@
 
 Coastal-smooth infrastructure for running [Vercel Board](https://github.com/vercel/board) on Cloudflare Workers: **one SQLite Durable Object per board** (via Drizzle ORM), **FTS5 search**, **Durable Object Alarms**, an optional **D1 multi-board directory**, **R2 attachment storage** (up to 100 MB direct uploads), **Cloudflare Access** layered auth, a built-in **`/inspect` UI**, **`/admin/*` ops**, and **Workers-native webhook sync adapters** for GitHub, GitHub Projects v2, Slack, and Linear.
 
-**100% `@vercel/board@0.87.1` parity** — all 12 capability groups implemented, 0 skipped `501` groups, 134/134 live `workerd` conformance checks passing.
+**Every `@vercel/board@0.87.1` capability group implemented.** Live `workerd` conformance: 134 passed, 0 failed, 5 skipped (grants checks that need team roles or apps, which a self-hosted board has none of). Only the managed-sync methods (`createSync`, `syncs`, `removeSync`) answer `501 no_managed_sync`, as upstream's own local board does: they run through Vercel's Slack app and Vercel Connect ([#43](https://github.com/andrew-bierman/boardwalk/issues/43)). Syncs you configure with `board({ sync })` work.
 
 Part of the [Boardwalk monorepo](https://github.com/andrew-bierman/boardwalk#readme). See the full repository README for `apps/boardwalk`, standalone starters (`templates/{worker,inspector,swarm,factory}`), `$0` local runners + `@cloudflare/sandbox`, and the Claude Code plugin skill.
 

@@ -5,7 +5,7 @@ description: "Operate Boardwalk (`boardwalk-cf`), Vercel Board running on Cloudf
 
 # 🏖️ Boardwalk
 
-Boardwalk runs the full [Vercel Board](https://github.com/vercel/board) protocol (`@vercel/board@0.87.1`, 100% capability parity) on Cloudflare Workers with one SQLite Durable Object per board, an optional D1 multi-board directory, R2 attachment storage, and Cloudflare Access.
+Boardwalk runs the full [Vercel Board](https://github.com/vercel/board) protocol (`@vercel/board@0.87.1`, every capability group; only Vercel-hosted managed syncs (`vb syncs`) answer `501 no_managed_sync`) on Cloudflare Workers with one SQLite Durable Object per board, an optional D1 multi-board directory, R2 attachment storage, and Cloudflare Access.
 
 Use `vb` to talk to any Boardwalk deployment. Run `vb help` for the full command list and `vb help <command>` for flags.
 
