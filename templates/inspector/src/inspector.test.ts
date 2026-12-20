@@ -87,6 +87,29 @@ function createStaticAssets(files: Record<string, string>) {
 }
 
 describe("@boardwalk/template-inspector", () => {
+  test("in production, refuses requests without BOARD_URL, naming the var", async () => {
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      const worker = createInspectorWorker();
+      const env: InspectorEnv = {
+        BOARD_TOKEN: "inspector-secret",
+      };
+      const res = await worker.fetch(
+        new Request("https://inspect.example/inspect", {
+          headers: { authorization: "Bearer inspector-secret" },
+        }),
+        env,
+      );
+      expect(res.status).toBe(500);
+      const body = (await res.json()) as { error: { code: string } };
+      expect(body.error.code).toBe("board_url_required");
+    } finally {
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+    }
+  });
+
   test("fails closed when unauthenticated or unconfigured across all routes", async () => {
     const inspector = createInspectorWorker();
     const env: InspectorEnv = {

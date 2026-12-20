@@ -348,6 +348,9 @@ const run = async (): Promise<void> => {
         String(inspectorPort),
         "--var",
         `BOARD_TOKEN:${RECEIPT_TOKEN}`,
+        // Run the Worker as it is deployed: with BOARD_URL set, whatever NODE_ENV the caller exports.
+        "--var",
+        `BOARD_URL:http://127.0.0.1:${port}`,
         "--persist-to",
         stateDir,
       ],

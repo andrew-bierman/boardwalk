@@ -31,6 +31,8 @@ wrangler d1 migrations apply boardwalk-directory --remote
 wrangler r2 bucket create boardwalk-blobs
 ```
 
+Then set `"BOARD_URL"` under `"vars"` in `wrangler.jsonc` to the URL people reach the Worker at (for example `https://boardwalk.<subdomain>.workers.dev`). Board checks token audiences against it. A deployed Worker without it refuses every request with `500 board_url_required`.
+
 ### 2. Configure authentication secrets (fail-closed)
 
 ```bash

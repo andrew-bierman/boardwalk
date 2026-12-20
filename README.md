@@ -51,7 +51,9 @@ bun run build
 cd apps/boardwalk
 bunx wrangler d1 create boardwalk-directory
 bunx wrangler r2 bucket create boardwalk-blobs
-# Update database_id in apps/boardwalk/wrangler.jsonc
+# Update database_id in apps/boardwalk/wrangler.jsonc, and set "BOARD_URL" under "vars"
+# to the URL people reach the Worker at (https://boardwalk.<subdomain>.workers.dev).
+# A production Worker without it refuses every request with 500 board_url_required.
 
 bunx wrangler d1 migrations apply BOARDS_DB --remote
 bunx wrangler secret put BOARD_TOKEN

@@ -74,6 +74,52 @@ describe("multi-board router (DO SQLite + thin D1 directory)", () => {
     expect(noDir.status).toBe(501);
   });
 
+  test("in production, names the missing BOARD_URL instead of failing inside Board, and authenticates once it is set", async () => {
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      const cluster = createInProcessCluster();
+      const worker = createBoardWorker({ transportFor: cluster.transportFor });
+      const unset: BoardWorkerEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "top-secret",
+      };
+      for (const path of ["/", "/me", "/inspect/"]) {
+        const res = await worker.fetch(
+          new Request(`https://board.example${path}`, {
+            headers: { authorization: "Bearer top-secret" },
+          }),
+          unset,
+        );
+        expect(res.status).toBe(500);
+        const body = (await res.json()) as { error: { code: string } };
+        expect(body.error.code).toBe("board_url_required");
+      }
+
+      const env: BoardWorkerEnv = {
+        ...unset,
+        BOARD_URL: "https://board.example",
+      };
+      const bad = await worker.fetch(
+        new Request("https://board.example/me", {
+          headers: { authorization: "Bearer nope" },
+        }),
+        env,
+      );
+      expect(bad.status).toBe(401);
+      const good = await worker.fetch(
+        new Request("https://board.example/me", {
+          headers: { authorization: "Bearer top-secret" },
+        }),
+        env,
+      );
+      expect(good.status).toBe(200);
+    } finally {
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+    }
+  });
+
   test("creates, lists, updates, isolates, and deletes multiple boards via D1 directory", async () => {
     const d1 = new ShimD1Database(":memory:");
     try {

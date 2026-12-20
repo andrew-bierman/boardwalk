@@ -14,6 +14,7 @@ import {
   type ThreadView,
 } from "@vercel/board";
 import {
+  boardUrlRequired,
   cf,
   createLayeredAuthenticator,
   type AuthenticatedPrincipal,
@@ -1528,6 +1529,8 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
 
   return {
     async fetch(request: Request, env: FactoryEnv): Promise<Response> {
+      const refused = boardUrlRequired(env.BOARD_URL);
+      if (refused) return refused;
       const url = new URL(request.url);
       const publicOrigin = url.origin;
       const authenticate = createLayeredAuthenticator({
@@ -1914,6 +1917,17 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
       env: FactoryEnv,
       _ctx?: ExecutionContextLike,
     ): Promise<FactoryCronSummary> {
+      if (boardUrlRequired(env.BOARD_URL)) {
+        console.error(
+          "boardwalk-factory: BOARD_URL is not set, so scheduled dispatch is skipped",
+        );
+        return {
+          gcRan: false,
+          gcStatus: null,
+          readyTasks: 0,
+          dispatchedTaskIds: [],
+        };
+      }
       const origin =
         env.BOARD_URL?.trim() || "https://boardwalk-factory.internal";
       const boardName = resolveBoardName(env);
