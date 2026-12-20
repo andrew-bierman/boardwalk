@@ -243,11 +243,14 @@ export function createBackend(options: BackendOptions = {}): Backend {
     },
   });
 
-  const threads = createThreadsRoutes(store, {});
+  let bound: BoardBinding | null = null;
+  const binding = (): BoardBinding | null => bound;
+
+  const threads = createThreadsRoutes(store, { binding });
   const events = createEventsRoutes(store, waiters, {});
   const tasks = createTasksRoutes(store, {});
-  const watchers = createWatchersRoutes(store, sync, waiters, {});
-  const syncRoutes = createSyncRoutes(store, sync, {});
+  const watchers = createWatchersRoutes(store, sync, waiters, { binding });
+  const syncRoutes = createSyncRoutes(store, sync, { binding });
 
   const refused = Object.fromEntries(
     FAMILIES.flatMap((family) => family.methods)
@@ -284,9 +287,8 @@ export function createBackend(options: BackendOptions = {}): Backend {
   return {
     routes: [],
     keeps: true,
-    bind(_binding: BoardBinding) {
-      // No subscriptions, sync entries, or policy of its own yet: the watcher units
-      // register tails here when they land.
+    bind(next: BoardBinding) {
+      bound = next;
     },
     ...threads,
     events: events.events,
