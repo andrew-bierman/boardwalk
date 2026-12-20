@@ -11,6 +11,10 @@ import {
   type D1DatabaseLike,
   type UpdateBoardInput,
 } from "./directory/directory.ts";
+import {
+  createInspectHandler,
+  type InspectBoardLink,
+} from "./inspect/inspect.ts";
 import { DIRECT_UPLOAD_BYTES_MAX } from "./routes/attachments.ts";
 import {
   BlobChecksumError,
@@ -85,6 +89,17 @@ export interface MultiBoardHandlerOptions {
 const DEFAULT_BOARD_NAME = "general";
 const BOARDS_ITEM_ROUTE = /^\/boards\/([^/]+)(\/.*)?$/;
 const DIRECT_UPLOAD_ROUTE = /^\/uploads\/([A-Za-z0-9_][A-Za-z0-9_-]{0,127})$/;
+const INSPECT_STATIC_SUBPATHS: ReadonlySet<string> = new Set([
+  "/app.js",
+  "/engine.js",
+  "/sheet-presentation.js",
+]);
+
+function isInspectShellRequest(subpath: string, method: string): boolean {
+  if (method !== "GET" && method !== "HEAD") return false;
+  if (subpath === "/board" || subpath.startsWith("/board/")) return false;
+  return !INSPECT_STATIC_SUBPATHS.has(subpath);
+}
 
 function resolveBoardName(raw: string | undefined): string {
   const trimmed = raw?.trim();
@@ -975,6 +990,66 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
           );
         }
 
+        // Built-in /boards/:slug/inspect(/*) UI + in-process proxy
+        if (rest === "/inspect" || rest.startsWith("/inspect/")) {
+          const authResult = await authenticate({
+            audience: baseUrl,
+            headers: request.headers,
+          });
+          if (authResult instanceof Response) return authResult;
+          if (!env.BOARDS_DB) return directoryNotConfigured();
+          const directory = createBoardDirectory(env.BOARDS_DB);
+          let entry: BoardDirectoryEntry | null;
+          try {
+            entry = await directory.getBySlug(slug);
+          } catch (error) {
+            return jsonError(error);
+          }
+          if (entry === null) {
+            return Response.json(
+              {
+                error: {
+                  code: "board_not_found",
+                  message: `board not found: ${slug}`,
+                },
+              },
+              { status: 404 },
+            );
+          }
+          const encodedSlug = encodeURIComponent(entry.slug);
+          const boardUrl = `${baseUrl}/boards/${entry.slug}`;
+          const inspectSubpath = rest.slice("/inspect".length) || "/";
+          let switcherBoards: InspectBoardLink[] | undefined;
+          if (isInspectShellRequest(inspectSubpath, request.method)) {
+            try {
+              const page = await directory.list({ limit: 50 });
+              switcherBoards = page.boards.map((b) => ({
+                slug: b.slug,
+                ...(b.title ? { title: b.title } : {}),
+                inspectPath: `/boards/${encodeURIComponent(b.slug)}/inspect`,
+              }));
+            } catch {
+              switcherBoards = undefined;
+            }
+          }
+          const team = board({
+            backend: makeBackend(env, entry.id, boardUrl),
+            authenticate,
+            url: boardUrl,
+          });
+          const inspectHandler = createInspectHandler({
+            basePath: `/boards/${encodedSlug}/inspect`,
+            board: entry.slug,
+            adminHealthPath: `/boards/${encodedSlug}/admin/health`,
+            boards: switcherBoards,
+            teamFetch: (req) => team.fetch(req),
+            boardUrl,
+            assets: env.ASSETS,
+            principal: authResult,
+          });
+          return inspectHandler(request);
+        }
+
         // All other /boards/:slug/* requests route to that board's isolated Durable Object.
         // Authenticate before querying D1 (except unauthenticated discovery on the board root)
         // so unauthenticated callers cannot enumerate slugs or burn D1 reads.
@@ -1035,7 +1110,57 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         );
       }
 
-      // 4. Direct upload endpoint for the root single-board mode: PUT /uploads/:ticket
+      // 4. Built-in /inspect(/*) UI + in-process proxy for single-board mode
+      if (pathname === "/inspect" || pathname.startsWith("/inspect/")) {
+        const authResult = await authenticate({
+          audience: baseUrl,
+          headers: request.headers,
+        });
+        if (authResult instanceof Response) return authResult;
+        const boardName = resolveBoardName(env.BOARD_NAME);
+        const inspectSubpath = pathname.slice("/inspect".length) || "/";
+        let switcherBoards: InspectBoardLink[] | undefined;
+        if (
+          env.BOARDS_DB &&
+          isInspectShellRequest(inspectSubpath, request.method)
+        ) {
+          try {
+            const directory = createBoardDirectory(env.BOARDS_DB);
+            const page = await directory.list({ limit: 50 });
+            if (page.boards.length > 0) {
+              switcherBoards = [
+                { slug: boardName, inspectPath: "/inspect" },
+                ...page.boards.map((b) => ({
+                  slug: b.slug,
+                  ...(b.title ? { title: b.title } : {}),
+                  inspectPath: `/boards/${encodeURIComponent(b.slug)}/inspect`,
+                })),
+              ];
+            }
+          } catch {
+            switcherBoards = undefined;
+          }
+        }
+        const boardUrl = env.BOARD_URL?.trim();
+        const team = board({
+          backend: makeBackend(env, boardName, baseUrl),
+          authenticate,
+          ...(boardUrl && boardUrl.length > 0 ? { url: boardUrl } : {}),
+        });
+        const inspectHandler = createInspectHandler({
+          basePath: "/inspect",
+          board: boardName,
+          adminHealthPath: "/admin/health",
+          boards: switcherBoards,
+          teamFetch: (req) => team.fetch(req),
+          boardUrl: baseUrl,
+          assets: env.ASSETS,
+          principal: authResult,
+        });
+        return inspectHandler(request);
+      }
+
+      // 5. Direct upload endpoint for the root single-board mode: PUT /uploads/:ticket
       const rootUploadMatch = DIRECT_UPLOAD_ROUTE.exec(pathname);
       if (rootUploadMatch) {
         return handleDirectUpload(
