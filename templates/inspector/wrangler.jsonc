@@ -1,0 +1,35 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "boardwalk-inspector",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-26",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+  },
+  // Configure BOARD_URL to proxy to an existing Boardwalk Worker, or uncomment
+  // durable_objects below to serve a local BoardBackendDO inside this Worker.
+  // Store BOARD_TOKEN as a Wrangler secret (`wrangler secret put BOARD_TOKEN`).
+  "vars": {
+    // "BOARD_URL": "https://boardwalk.example.com",
+    // "BOARD_NAME": "general",
+    // "BOARD_SLUGS": "general,engineering,ops",
+    // "CF_ACCESS_TEAM_DOMAIN": "myteam.cloudflareaccess.com",
+    // "CF_ACCESS_AUD": "<cloudflare-access-aud-tag>",
+  },
+  // Optional: bind a Durable Object directly instead of proxying to BOARD_URL.
+  // "durable_objects": {
+  //   "bindings": [{ "name": "BOARD", "class_name": "BoardBackendDO" }],
+  // },
+  // "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BoardBackendDO"] }],
+  // Optional: bind a D1 board directory for automatic multi-board switcher links.
+  // "d1_databases": [
+  //   {
+  //     "binding": "BOARDS_DB",
+  //     "database_name": "boardwalk-directory",
+  //     "database_id": "00000000-0000-0000-0000-000000000000",
+  //   },
+  // ],
+}
