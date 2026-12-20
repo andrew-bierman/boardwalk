@@ -39,6 +39,10 @@
       "types": "./dist/do.d.ts",
       "import": "./dist/do.js"
     },
+    "./sync": {
+      "types": "./dist/sync.d.ts",
+      "import": "./dist/sync.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
