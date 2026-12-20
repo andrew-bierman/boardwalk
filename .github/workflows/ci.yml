@@ -16,6 +16,8 @@ jobs:
   gates:
     if: ${{ toJSON(github.event.repository.private) == 'false' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) }}
     runs-on: [self-hosted, linux, x64]
+    env:
+      TMPDIR: ${{ runner.temp }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -27,7 +29,42 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun fmt --check
       - run: bun check
+      - run: ./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit
       - run: bun test
       - run: bun run conformance
       - run: bun run receipt:workerd
       - run: bun run build
+      - name: Verify npm package contents
+        run: |
+          npm pack --dry-run --json | bun -e '
+            const pack = JSON.parse(await Bun.stdin.text());
+            if (!Array.isArray(pack) || pack.length !== 1 || !Array.isArray(pack[0]?.files)) {
+              throw new Error("unexpected npm pack --dry-run --json output");
+            }
+            const paths = pack[0].files.map((entry) => entry.path);
+            const required = [
+              "dist/index.js",
+              "dist/index.d.ts",
+              "dist/do.js",
+              "dist/do.d.ts",
+              "templates/worker/src/index.ts",
+              "templates/worker/src/worker.ts",
+              "templates/worker/wrangler.jsonc",
+            ];
+            for (const file of required) {
+              if (!paths.includes(file)) {
+                throw new Error(`missing required package entry: ${file}`);
+              }
+            }
+            const forbidden = /(^|\/)(\.wrangler(\/|$)|\.dev\.vars|\.env)/;
+            for (const file of paths) {
+              if (forbidden.test(file)) {
+                throw new Error(`forbidden package entry included: ${file}`);
+              }
+            }
+            console.log(`verified ${paths.length} package entries`);
+          '
+      - name: Verify Worker template dry-run bundle
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: (cd templates/worker && ../../node_modules/.bin/wrangler deploy --dry-run --outdir "$RUNNER_TEMP/worker-dry-run")

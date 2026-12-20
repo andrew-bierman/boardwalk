@@ -13,22 +13,25 @@ jobs:
   publish:
     if: ${{ toJSON(github.event.repository.private) == 'false' || (github.event_name == 'push' && github.ref_type == 'tag') }}
     runs-on: [self-hosted, linux, x64]
+    env:
+      TMPDIR: ${{ runner.temp }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
       - run: bun fmt --check
       - run: bun check
+      - run: ./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit
       - run: bun test
       - run: bun run conformance
       - run: bun run receipt:workerd
       - run: bun run build
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
       - run: npm publish --provenance
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
