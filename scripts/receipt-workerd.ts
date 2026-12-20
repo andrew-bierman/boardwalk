@@ -130,11 +130,27 @@ const waitUntilReady = async (
   return false;
 };
 
+/** Drains remaining chunks from a stream so a child process never blocks on a full pipe. */
+const drainStream = async (
+  stream: ReadableStream<Uint8Array>,
+): Promise<void> => {
+  const reader = stream.getReader();
+  try {
+    while (!(await reader.read()).done) {
+      // Discard output after startup readiness has been observed.
+    }
+  } catch {
+    // Ignore close/cancel errors during process shutdown.
+  } finally {
+    reader.releaseLock();
+  }
+};
+
 type Proc = ReturnType<typeof Bun.spawn>;
 
 /** Terminates the spawned wrangler process and waits cleanly for exit. */
 const stopProcess = async (proc: Proc | null): Promise<void> => {
-  if (proc === null) return;
+  if (proc === null || proc.exitCode !== null) return;
   proc.kill("SIGTERM");
   let timer: ReturnType<typeof setTimeout> | undefined;
   const exited = await Promise.race([
@@ -144,11 +160,23 @@ const stopProcess = async (proc: Proc | null): Promise<void> => {
     }),
   ]);
   if (timer !== undefined) clearTimeout(timer);
-  if (!exited) {
+  if (!exited && proc.exitCode === null) {
     proc.kill("SIGKILL");
     await proc.exited;
   }
 };
+
+const fetchWithTimeout = (
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 15_000,
+): Promise<Response> =>
+  fetch(url, {
+    ...init,
+    signal: init.signal
+      ? AbortSignal.any([init.signal, AbortSignal.timeout(timeoutMs)])
+      : AbortSignal.timeout(timeoutMs),
+  });
 
 const readJson = async <T>(response: Response): Promise<T | null> =>
   (await response.json().catch(() => null)) as T | null;
@@ -167,7 +195,10 @@ const run = async (): Promise<void> => {
   const checks: Check[] = [];
   const startedAt = new Date().toISOString();
   const port = await resolveWorkerPort();
-  const inspectorPort = await allocateFreePort();
+  let inspectorPort = await allocateFreePort();
+  while (inspectorPort === port) {
+    inspectorPort = await allocateFreePort();
+  }
   const base = `http://127.0.0.1:${port}`;
   const tempBase =
     process.env.TMPDIR?.trim() ||
@@ -175,6 +206,29 @@ const run = async (): Promise<void> => {
   mkdirSync(tempBase, { recursive: true });
   const scratchDir = mkdtempSync(join(tempBase, "workerd-receipt-"));
   let proc: Proc | null = null;
+  let cleanupPromise: Promise<void> | null = null;
+
+  const cleanup = (): Promise<void> => {
+    if (cleanupPromise === null) {
+      cleanupPromise = (async () => {
+        const current = proc;
+        proc = null;
+        await stopProcess(current);
+        rmSync(scratchDir, { recursive: true, force: true });
+        tryRemoveEmptyDir(join(templateDir, ".wrangler", "tmp"));
+        tryRemoveEmptyDir(join(templateDir, ".wrangler"));
+      })();
+    }
+    return cleanupPromise;
+  };
+
+  const onSignal = (signal: NodeJS.Signals): void => {
+    void cleanup().finally(() => {
+      process.exit(signal === "SIGINT" ? 130 : 143);
+    });
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
 
   const record = (name: string, ok: boolean, detail = ""): void => {
     checks.push({ name, ok, detail });
@@ -227,22 +281,29 @@ const run = async (): Promise<void> => {
         },
       },
     );
+    const stderrPromise = new Response(
+      proc.stderr as ReadableStream<Uint8Array>,
+    ).text();
     const ready = await waitUntilReady(
       proc.stdout as ReadableStream<Uint8Array>,
       60_000,
     );
     if (!ready) {
-      const stderr = await new Response(
-        proc.stderr as ReadableStream<Uint8Array>,
-      ).text();
+      await stopProcess(proc);
+      proc = null;
+      const stderr = await stderrPromise;
       record("wrangler dev started", false, stderr.slice(-600));
     } else {
+      // Keep draining stdout/stderr while wrangler runs so pipes cannot block on backpressure.
+      void drainStream(proc.stdout as ReadableStream<Uint8Array>);
+      void stderrPromise.catch(() => "");
+
       // wrangler's outer server answers 503 until the user worker is actually serving.
       let discovery: Response;
       let attempts = 0;
       do {
         await new Promise((resolve) => setTimeout(resolve, 400));
-        discovery = await fetch(`${base}/`);
+        discovery = await fetchWithTimeout(`${base}/`);
         attempts += 1;
       } while (discovery.status === 503 && attempts < 25);
 
@@ -257,7 +318,7 @@ const run = async (): Promise<void> => {
       );
 
       // 2. Unauthenticated request fails closed with 401 and WWW-Authenticate: Bearer.
-      const unauthed = await fetch(`${base}/tasks`);
+      const unauthed = await fetchWithTimeout(`${base}/tasks`);
       const unauthedChallenge = unauthed.headers.get("www-authenticate") ?? "";
       record(
         "unauthenticated request fails closed",
@@ -266,7 +327,7 @@ const run = async (): Promise<void> => {
       );
 
       // 3. Wrong bearer token fails closed with 401.
-      const wrongToken = await fetch(`${base}/tasks`, {
+      const wrongToken = await fetchWithTimeout(`${base}/tasks`, {
         headers: { authorization: "Bearer wrong-token" },
       });
       record(
@@ -276,12 +337,12 @@ const run = async (): Promise<void> => {
       );
 
       // 4. Channel creation and post persistence in real DO SQLite.
-      const createDev = await fetch(`${base}/channels`, {
+      const createDev = await fetchWithTimeout(`${base}/channels`, {
         method: "POST",
         headers: jsonHeaders(),
         body: JSON.stringify({ path: "dev" }),
       });
-      const postRoot = await fetch(`${base}/messages`, {
+      const postRoot = await fetchWithTimeout(`${base}/messages`, {
         method: "POST",
         headers: jsonHeaders(),
         body: JSON.stringify({ channel: "dev", text: "hello from workerd" }),
@@ -290,7 +351,7 @@ const run = async (): Promise<void> => {
         postRoot,
       );
       const rootId = postRootBody?.message?.id;
-      const listDev = await fetch(`${base}/messages?channel=dev`, {
+      const listDev = await fetchWithTimeout(`${base}/messages?channel=dev`, {
         headers: authHeaders(),
       });
       const listDevBody = await readJson<{ messages?: MessagePayload[] }>(
@@ -313,7 +374,7 @@ const run = async (): Promise<void> => {
       let replyOk = false;
       let replyDetail = "skipped: missing rootId";
       if (typeof rootId === "string") {
-        const postReply = await fetch(`${base}/messages`, {
+        const postReply = await fetchWithTimeout(`${base}/messages`, {
           method: "POST",
           headers: jsonHeaders(),
           body: JSON.stringify({ re: rootId, text: "reply from workerd" }),
@@ -322,7 +383,7 @@ const run = async (): Promise<void> => {
           postReply,
         );
         const replyId = postReplyBody?.message?.id;
-        const threadRes = await fetch(
+        const threadRes = await fetchWithTimeout(
           `${base}/messages/${encodeURIComponent(rootId)}`,
           {
             headers: authHeaders(),
@@ -347,7 +408,7 @@ const run = async (): Promise<void> => {
       record("reply and thread read", replyOk, replyDetail);
 
       // 6. Task create, claim, and complete lifecycle with fencing epoch + token.
-      const createTask = await fetch(`${base}/tasks`, {
+      const createTask = await fetchWithTimeout(`${base}/tasks`, {
         method: "POST",
         headers: jsonHeaders(),
         body: JSON.stringify({ channel: "dev", text: "workerd e2e task" }),
@@ -359,7 +420,7 @@ const run = async (): Promise<void> => {
       let taskOk = false;
       let taskDetail = `create ${createTask.status}`;
       if (createTask.status === 201 && typeof taskId === "string") {
-        const claimTask = await fetch(
+        const claimTask = await fetchWithTimeout(
           `${base}/tasks/${encodeURIComponent(taskId)}/claim`,
           {
             method: "POST",
@@ -380,7 +441,7 @@ const run = async (): Promise<void> => {
           typeof token === "string" &&
           token.length > 0
         ) {
-          const completeTask = await fetch(
+          const completeTask = await fetchWithTimeout(
             `${base}/tasks/${encodeURIComponent(taskId)}/complete`,
             {
               method: "POST",
@@ -405,13 +466,13 @@ const run = async (): Promise<void> => {
       record("task create, claim, and complete lifecycle", taskOk, taskDetail);
 
       // 7. Narrowed x-board-can authorization across the Worker→DO boundary.
-      const createSecret = await fetch(`${base}/channels`, {
+      const createSecret = await fetchWithTimeout(`${base}/channels`, {
         method: "POST",
         headers: jsonHeaders(),
         body: JSON.stringify({ path: "secret" }),
       });
       const secretText = "secret payload from workerd";
-      const postSecret = await fetch(`${base}/messages`, {
+      const postSecret = await fetchWithTimeout(`${base}/messages`, {
         method: "POST",
         headers: jsonHeaders(),
         body: JSON.stringify({ channel: "secret", text: secretText }),
@@ -421,19 +482,25 @@ const run = async (): Promise<void> => {
       );
       const secretId = postSecretBody?.message?.id;
       const narrowedHeaders = authHeaders({ "x-board-can": "dev/=read" });
-      const secretList = await fetch(`${base}/messages?channel=secret`, {
-        headers: narrowedHeaders,
-      });
+      const secretList = await fetchWithTimeout(
+        `${base}/messages?channel=secret`,
+        {
+          headers: narrowedHeaders,
+        },
+      );
       const secretListBody = await readJson<{ messages?: MessagePayload[] }>(
         secretList,
       );
       const secretDirect =
         typeof secretId === "string"
-          ? await fetch(`${base}/messages/${encodeURIComponent(secretId)}`, {
-              headers: narrowedHeaders,
-            })
+          ? await fetchWithTimeout(
+              `${base}/messages/${encodeURIComponent(secretId)}`,
+              {
+                headers: narrowedHeaders,
+              },
+            )
           : null;
-      const narrowedEvents = await fetch(`${base}/events?after=0`, {
+      const narrowedEvents = await fetchWithTimeout(`${base}/events?after=0`, {
         headers: narrowedHeaders,
       });
       const narrowedEventsRaw = await narrowedEvents.text();
@@ -469,11 +536,14 @@ const run = async (): Promise<void> => {
       );
 
       // 8. Error crossing: a DO refusal crosses the Worker→DO boundary with status and code intact.
-      const missing = await fetch(`${base}/tasks/nonexistent/claim`, {
-        method: "POST",
-        headers: jsonHeaders(),
-        body: "{}",
-      });
+      const missing = await fetchWithTimeout(
+        `${base}/tasks/nonexistent/claim`,
+        {
+          method: "POST",
+          headers: jsonHeaders(),
+          body: "{}",
+        },
+      );
       const missingBody = await readJson<{ error?: { code?: string } }>(
         missing,
       );
@@ -487,10 +557,9 @@ const run = async (): Promise<void> => {
   } catch (error) {
     record("workerd runtime started", false, String(error));
   } finally {
-    await stopProcess(proc);
-    rmSync(scratchDir, { recursive: true, force: true });
-    tryRemoveEmptyDir(join(templateDir, ".wrangler", "tmp"));
-    tryRemoveEmptyDir(join(templateDir, ".wrangler"));
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    await cleanup();
   }
 
   const receipt = {
