@@ -348,7 +348,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** One label condition against a label map. */
 function labelHit(labels: BoardLabels, [name, values]: TailLabel): boolean {
-  const carried = labels[name];
+  const carried = Object.hasOwn(labels, name) ? labels[name] : undefined;
   if (values === null) return carried !== undefined;
   return carried !== undefined && values.includes(carried);
 }

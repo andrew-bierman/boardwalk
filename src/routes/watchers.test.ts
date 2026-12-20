@@ -278,6 +278,16 @@ describe("watchers routes", () => {
     expect(pulled.matches).toEqual([]);
   });
 
+  test("label filters ignore Object.prototype keys like constructor", async () => {
+    const fx = makeFixture();
+    await fx.routes.register(fx.caller, {
+      watch: { proto: { tail: "dev --label constructor" } },
+    });
+    await post(fx, "dev", "message without a constructor label");
+    const pulled = await fx.routes.matches(fx.caller, { wait: 0 });
+    expect(pulled.matches).toEqual([]);
+  });
+
   test("33 watchers in one call is a protocol error", async () => {
     const fx = makeFixture();
     const watch: Record<string, { tail: string }> = {};

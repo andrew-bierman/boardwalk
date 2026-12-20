@@ -205,6 +205,7 @@ function matchesFilters(
     if (message === null) return false;
     for (const [name, values] of input.label) {
       if (
+        !message.deleted &&
         name === "board.task" &&
         values !== null &&
         values.includes("ready") &&
@@ -260,12 +261,20 @@ function taskStateForEvent(
   }
 }
 
+/** A tombstone reads as it was left: no text, no labels, no reactions. */
+function viewOf(message: MessageView): MessageView {
+  return message.deleted
+    ? { ...message, text: "", labels: {}, reactions: {} }
+    : message;
+}
+
 /** Projects the message snapshot at the time of a task lifecycle event. */
 function messageForEvent(
   row: JournalEntry,
   message: MessageView | null,
 ): MessageView | null {
-  if (message === null || message.task === undefined) return message;
+  if (message === null || message.deleted || message.task === undefined)
+    return message;
   if (!row.type.startsWith("task.")) return message;
   const payload = toViewPayload(row.payload);
   const eventState = taskStateForEvent(row.type, payload);
@@ -296,7 +305,7 @@ function toEventView(
   row: JournalEntry,
   message: MessageView | null,
 ): BoardEventView {
-  const payload = toViewPayload(row.payload);
+  const payload = toViewPayload(row.payload, message?.deleted === true);
   const event: {
     cursor: string;
     type: string;
@@ -325,12 +334,19 @@ function messageIdOf(payload: JsonValue): string | null {
 }
 
 /** A stored payload as clients see it, keyed as the protocol carries it. */
-function toViewPayload(payload: JsonValue): Record<string, JsonValue> {
+function toViewPayload(
+  payload: JsonValue,
+  redacted = false,
+): Record<string, JsonValue> {
   if (!isRecord(payload)) return {};
   const view: Record<string, JsonValue> = {};
   for (const [key, value] of Object.entries(payload)) {
     if (key === "token") continue; // a claim's token never reaches a view
-    if (key === "id" || key === "re" || key === "replyTo") {
+    if (redacted && key === "text") {
+      view[key] = "";
+    } else if (redacted && key === "labels") {
+      view[key] = {};
+    } else if (key === "id" || key === "re" || key === "replyTo") {
       view[key] = typeof value === "number" ? messageRef(value) : value;
     } else if (key === "thread" && typeof value === "number") {
       view[key] = messageRef(value);
@@ -383,7 +399,7 @@ export function createEventsRoutes(
       const read = id === null ? null : store.getMessage(id);
       const message = messageForEvent(
         row,
-        read !== null && read.ok ? read.value : null,
+        read !== null && read.ok ? viewOf(read.value) : null,
       );
       if (isReadable(access, message) && matchesFilters(row, message, input)) {
         matched.push(toEventView(row, message));
