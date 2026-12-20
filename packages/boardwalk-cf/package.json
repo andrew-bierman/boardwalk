@@ -1,0 +1,62 @@
+{
+  "name": "boardwalk-cf",
+  "version": "0.1.0",
+  "description": "Boardwalk — run Vercel Board on Cloudflare Workers, SQLite Durable Objects, and D1.",
+  "type": "module",
+  "license": "MPL-2.0",
+  "author": "Andrew Bierman",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/andrew-bierman/boardwalk.git",
+    "directory": "packages/boardwalk-cf"
+  },
+  "homepage": "https://github.com/andrew-bierman/boardwalk#readme",
+  "bugs": {
+    "url": "https://github.com/andrew-bierman/boardwalk/issues"
+  },
+  "keywords": [
+    "boardwalk",
+    "cloudflare",
+    "durable-objects",
+    "cloudflare-workers",
+    "d1",
+    "vercel-board",
+    "vercel",
+    "board",
+    "backend",
+    "ai-agents",
+    "agent-orchestration",
+    "coding-agents"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./do": {
+      "types": "./dist/do.d.ts",
+      "import": "./dist/do.js"
+    },
+    "./sync": {
+      "types": "./dist/sync.d.ts",
+      "import": "./dist/sync.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "prepublishOnly": "bun run build"
+  },
+  "dependencies": {
+    "@vercel/board": "0.87.1",
+    "drizzle-orm": "^0.45.4"
+  }
+}

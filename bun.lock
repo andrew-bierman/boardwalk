@@ -4,20 +4,33 @@
   "workspaces": {
     "": {
       "name": "board-cloudflare",
-      "dependencies": {
-        "@vercel/board": "0.87.1",
-        "drizzle-orm": "^0.45.4",
-      },
       "devDependencies": {
         "@cloudflare/workers-types": "5.20260830.1",
         "@types/bun": "1.4.4",
+        "@vercel/board": "0.87.1",
         "tsdown": "0.23.7",
         "typescript": "^5.8.0",
         "wrangler": "4.151.3",
       },
     },
+    "packages/boardwalk-cf": {
+      "name": "boardwalk-cf",
+      "version": "0.1.0",
+      "dependencies": {
+        "@vercel/board": "0.87.1",
+        "drizzle-orm": "^0.45.4",
+      },
+    },
+    "templates/worker": {
+      "name": "@boardwalk/template-worker",
+      "dependencies": {
+        "boardwalk-cf": "workspace:*",
+      },
+    },
   },
   "packages": {
+    "@boardwalk/template-worker": ["@boardwalk/template-worker@workspace:templates/worker"],
+
     "@cloudflare/kv-asset-handler": ["@cloudflare/kv-asset-handler@0.5.0", "", {}, "sha512-jxQYkj8dSIzc0cD6cMMNdOc1UVjqSqu8BZdor5s8cGjW2I8BjODt/kWPVdY+u9zj3ms75Q5qaZgnxUad83+eAg=="],
 
     "@cloudflare/unenv-preset": ["@cloudflare/unenv-preset@2.16.2", "", { "peerDependencies": { "unenv": "2.0.0-rc.24", "workerd": ">1.20260305.0 <2.0.0-0" }, "optionalPeers": ["workerd"] }, "sha512-JBP1+Z7ZSNG/d4mRP+y8VC5dka3tZVMLEZRvS+rzQ4DGV1EoxRFQckcJTTkXbHSQiTj0DtNI01Zwb/V2fX0mvQ=="],
@@ -223,6 +236,8 @@
     "@yuku-toolchain/win32-x64": ["@yuku-toolchain/win32-x64@0.30.1", "", { "os": "win32", "cpu": "x64" }, "sha512-jdpqcFEhvwdUEdHxxN80wBLjKpYDtIs3RzFb9vwOeLImKpGKrEvvDIybiziTtVXqFmccmIwVjz0hoM+mQiY2ng=="],
 
     "blake3-wasm": ["blake3-wasm@2.1.5", "", {}, "sha512-F1+K8EbfOZE49dtoPtmxUQrpXaBIl3ICvasLh+nJta0xkz+9kF/7uet9fLnwKqhDrmj6g+6K3Tw9yQPUg2ka5g=="],
+
+    "boardwalk-cf": ["boardwalk-cf@workspace:packages/boardwalk-cf"],
 
     "bun-types": ["bun-types@1.4.4", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-yjrJh5oGX7mMPKGd19YXyIjmEuj4G4zNC30bs7PM9Az7NQ3ndF3j6hbeRdvJTRQEhJ/FYQwW0a2moweEi2hMxQ=="],
 

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createBackend } from "../src/backend.ts";
 import type { CfBinding } from "../src/cf.ts";
 import { handleBackendRequest, type BackendRequest } from "../src/do/core.ts";
-import { createWorkerHandler } from "../templates/worker/src/worker.ts";
+import { createWorkerHandler } from "../../../templates/worker/src/worker.ts";
 
 /**
  * In-process Durable Object namespace backed by real SQLite-shimmed backends,

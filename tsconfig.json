@@ -12,5 +12,13 @@
     "skipLibCheck": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["src/**/*.ts", "scripts/**/*.ts", "test/**/*.ts"]
+  "include": [
+    "packages/*/src/**/*.ts",
+    "packages/*/test/**/*.ts",
+    "apps/*/src/**/*.ts",
+    "apps/*/src/**/*.tsx",
+    "templates/*/src/**/*.ts",
+    "scripts/**/*.ts"
+  ],
+  "exclude": ["**/dist", "**/node_modules"]
 }

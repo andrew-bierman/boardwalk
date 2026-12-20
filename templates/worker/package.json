@@ -1,0 +1,8 @@
+{
+  "name": "@boardwalk/template-worker",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "boardwalk-cf": "workspace:*"
+  }
+}
