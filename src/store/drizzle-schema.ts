@@ -195,6 +195,25 @@ export const inboxEvents = sqliteTable(
   ],
 );
 
+/** Dead-letter queue for failed sync, schedule, and watcher deliveries. */
+export const deadLetters = sqliteTable(
+  "dead_letters",
+  {
+    id: text("id").primaryKey(),
+    source: text("source").notNull(),
+    target: text("target").notNull(),
+    payload: text("payload").notNull(),
+    error: text("error").notNull(),
+    attempts: integer("attempts").notNull().default(1),
+    status: text("status").notNull().default("pending"),
+    lastAttemptAt: text("last_attempt_at").notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [
+    index("dead_letters_status_created").on(table.status, table.createdAt),
+  ],
+);
+
 export const boardSchema = {
   meta,
   channels,
@@ -212,6 +231,7 @@ export const boardSchema = {
   syncReceipts,
   syncFind,
   inboxEvents,
+  deadLetters,
 };
 
 export type BoardSchema = typeof boardSchema;

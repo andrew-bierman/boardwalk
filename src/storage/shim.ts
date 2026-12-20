@@ -116,6 +116,16 @@ export class ShimStorage implements Storage {
           [Symbol.iterator]: () => drainRows()[Symbol.iterator](),
         };
       },
+      databaseSize: (): number => {
+        const pageCountRow = this.db
+          .prepare("PRAGMA page_count")
+          .values()[0] as [number] | undefined;
+        const pageSizeRow = this.db.prepare("PRAGMA page_size").values()[0] as
+          [number] | undefined;
+        const bytes =
+          Number(pageCountRow?.[0] ?? 0) * Number(pageSizeRow?.[0] ?? 0);
+        return Number.isFinite(bytes) && bytes >= 0 ? bytes : 0;
+      },
     };
   }
 

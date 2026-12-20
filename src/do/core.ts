@@ -651,6 +651,7 @@ export interface DoStorageContext {
   storage: {
     sql: {
       exec(query: string, ...bindings: unknown[]): DoSqlCursorLike;
+      readonly databaseSize?: number | (() => number);
     };
     transactionSync<T>(callback: () => T): T;
     setAlarm?(scheduledTime: number | Date): Promise<void> | void;
@@ -714,6 +715,30 @@ export function storageFromContext(context: DoStorageContext): Storage {
         }
         return createSqlCursor(cursor.toArray() as SqlRow[]);
       },
+      ...(typeof sql.databaseSize === "function"
+        ? {
+            databaseSize: () => {
+              const fn = sql.databaseSize as () => number;
+              const size = fn();
+              return typeof size === "number" &&
+                Number.isFinite(size) &&
+                size >= 0
+                ? size
+                : 0;
+            },
+          }
+        : typeof sql.databaseSize === "number"
+          ? {
+              databaseSize: () => {
+                const size = sql.databaseSize;
+                return typeof size === "number" &&
+                  Number.isFinite(size) &&
+                  size >= 0
+                  ? size
+                  : 0;
+              },
+            }
+          : {}),
     },
     transactionSync: <T>(callback: () => T): T =>
       context.storage.transactionSync(callback),
