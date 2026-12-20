@@ -20,6 +20,7 @@
  */
 import {
   HttpError,
+  type Attachment,
   type Caller,
   type MessageView,
   type Protocol,
@@ -121,6 +122,11 @@ export interface TasksRoutesOptions {
   claimCadenceMs?: number;
   /** Validates top-level fenced schema blocks in message text, throwing 400 on refusal. */
   validateBlocks?: (text: string) => void;
+  /** Resolves caller-supplied attachment IDs into verified attachment views. */
+  resolveAttachments?: (
+    caller: Caller,
+    ids: readonly string[] | undefined,
+  ) => Attachment[];
 }
 
 // ---------------------------------------------------------------------------
@@ -758,16 +764,14 @@ export function createTasksRoutes(
     async createTask(caller, input): Promise<Protocol["createTask"]["output"]> {
       const identity = identityOf(caller);
       const author = authorOf(identity, caller);
-      if ((input.attachments?.length ?? 0) > 0) {
-        throw new HttpError(
-          501,
-          "no_files",
-          "this board keeps no files: tasks carry none",
-        );
-      }
       if (input.re !== undefined) {
         if (input.channel !== undefined || input.text !== undefined) {
           throw badRequest("a task takes channel and text, or re, never both");
+        }
+        if ((input.attachments?.length ?? 0) > 0) {
+          throw badRequest(
+            "a task made from an existing thread takes no attachments",
+          );
         }
         const target = store.getMessage(input.re);
         if (!target.ok) throw messageNotFound(input.re);
@@ -838,6 +842,17 @@ export function createTasksRoutes(
       }
       const channel = ensureChannel(input.channel);
       const text = ensureText(input.text);
+      let attachments: Attachment[] = [];
+      if ((input.attachments?.length ?? 0) > 0) {
+        if (options.resolveAttachments === undefined) {
+          throw new HttpError(
+            501,
+            "no_files",
+            "this board keeps no files: tasks carry none",
+          );
+        }
+        attachments = options.resolveAttachments(caller, input.attachments);
+      }
       ensurePermission(identity, "post", channel);
       if (Object.keys(input.labels ?? {}).length > 0) {
         ensurePermission(identity, "label", channel);
@@ -902,6 +917,7 @@ export function createTasksRoutes(
         author,
         clientId: input.id ?? null,
         noSync: input.noSync ?? false,
+        attachments,
         owner: identity.principalId,
         needs,
         for: forWho,
@@ -1012,6 +1028,7 @@ export function createTasksRoutes(
       }
 
       // The plan is good: validate every entry and land the whole batch atomically.
+      const resolvedAttachments: Attachment[][] = [];
       refsOf.forEach((refs, at) => {
         const entry = plan[at];
         if (entry === undefined) return;
@@ -1023,6 +1040,21 @@ export function createTasksRoutes(
           if (ref.kind === "id") checkNeed(identity, ref.ref);
         }
         ensureFor(entry.for ?? null, identity.principalId);
+        if ((entry.attachments?.length ?? 0) > 0) {
+          if (options.resolveAttachments === undefined) {
+            throw new HttpError(
+              501,
+              "no_files",
+              "this board keeps no files: tasks carry none",
+            );
+          }
+          resolvedAttachments[at] = options.resolveAttachments(
+            caller,
+            entry.attachments,
+          );
+        } else {
+          resolvedAttachments[at] = [];
+        }
       });
 
       const made = store.createTasks({
@@ -1035,6 +1067,7 @@ export function createTasksRoutes(
           text: entry.text,
           labels: entry.labels,
           noSync: entry.noSync ?? false,
+          attachments: resolvedAttachments[at],
           for: ensureFor(entry.for ?? null, identity.principalId),
           needs: (refsOf[at] ?? []).map((ref) =>
             ref.kind === "id"
@@ -1065,6 +1098,14 @@ export function createTasksRoutes(
           if (JSON.stringify(storedLabels) !== JSON.stringify(askedLabels))
             return false;
           if ((root.task?.for ?? null) !== (entry.for ?? null)) return false;
+          const storedAttachments = root.attachments.map((att) => att.id);
+          const askedAttachments = [...new Set(entry.attachments ?? [])];
+          if (
+            JSON.stringify(storedAttachments) !==
+            JSON.stringify(askedAttachments)
+          ) {
+            return false;
+          }
           const storedNeeds = [...(root.task?.needs ?? [])].sort();
           const askedNeeds = refsOf[at] ?? [];
           if (storedNeeds.length !== askedNeeds.length) return false;

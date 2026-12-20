@@ -9,13 +9,25 @@
  * `cloudflare:workers`, which exists solely inside workerd.
  */
 import {
+  type Attachment,
   type Backend,
   type Caller,
   type Method,
   HttpError,
 } from "@vercel/board";
 import { compileAccess, type Access } from "@vercel/board/access";
-import { createBackend, type BoardBackend } from "../backend.ts";
+import {
+  attachmentMetaFor,
+  createBackend,
+  type BoardBackend,
+} from "../backend.ts";
+import { ATTACHMENT_BYTES_MAX } from "../routes/attachments.ts";
+import {
+  BlobSizeError,
+  dataKey,
+  readAllBytes,
+  type BlobStore,
+} from "../storage/blob.ts";
 import {
   createSqlCursor,
   type AlarmScheduler,
@@ -23,6 +35,7 @@ import {
   type SqlValue,
   type Storage,
 } from "../storage/interface.ts";
+import { AttachmentsStore } from "../store/attachments-store.ts";
 
 /** Every protocol method, by name, as Board's own routing lists them. */
 export const METHODS: readonly Method[] = [
@@ -246,6 +259,261 @@ export function isBackendRequest(value: unknown): value is BackendRequest {
   return true;
 }
 
+/** Wire encoding for binary payloads crossing the Worker→DO JSON boundary. */
+export interface EncodedBytes {
+  readonly __bytes_b64: string;
+}
+
+/** Encodes a Uint8Array to base64 safely in chunks (avoids call-stack overflow on multi-MB payloads). */
+export function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let offset = 0; offset < bytes.byteLength; offset += chunkSize) {
+    const slice = bytes.subarray(offset, offset + chunkSize);
+    let chunk = "";
+    for (let i = 0; i < slice.byteLength; i++) {
+      chunk += String.fromCharCode(slice[i]!);
+    }
+    parts.push(chunk);
+  }
+  return btoa(parts.join(""));
+}
+
+/** Decodes a base64 string into a Uint8Array. */
+export function base64ToBytes(encoded: string): Uint8Array {
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function isEncodedBytes(value: unknown): value is EncodedBytes {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    typeof (value as Record<string, unknown>).__bytes_b64 === "string"
+  );
+}
+
+/** Prepares method input for JSON transport across the Worker→DO boundary. */
+export function serializeInput(
+  method: Method,
+  input: unknown,
+  options: { streamDirect?: boolean } = {},
+): unknown {
+  if (method === "upload" && isPlainRecord(input)) {
+    if (input.data instanceof Uint8Array) {
+      return {
+        ...input,
+        data: { __bytes_b64: bytesToBase64(input.data) } satisfies EncodedBytes,
+      };
+    }
+  }
+  if (method === "attachment" && isPlainRecord(input) && options.streamDirect) {
+    return { ...input, __stream_direct: true };
+  }
+  return input;
+}
+
+/** Maximum base64 wire string length accepted for a single 4 MB inline upload. */
+const MAX_WIRE_BASE64_LEN = Math.ceil(ATTACHMENT_BYTES_MAX / 3) * 4 + 4;
+
+/** Restores binary fields in method input received across the Worker→DO JSON boundary. */
+export function rehydrateInput(
+  method: Method,
+  input: unknown,
+): { input: unknown; streamDirect: boolean } {
+  if (method === "upload" && isPlainRecord(input)) {
+    if (isEncodedBytes(input.data)) {
+      if (input.data.__bytes_b64.length > MAX_WIRE_BASE64_LEN) {
+        throw new HttpError(
+          413,
+          "too_large",
+          `attachments are at most ${ATTACHMENT_BYTES_MAX / 1024 / 1024} MB`,
+        );
+      }
+      return {
+        input: { ...input, data: base64ToBytes(input.data.__bytes_b64) },
+        streamDirect: false,
+      };
+    }
+  }
+  if (method === "attachment" && isPlainRecord(input)) {
+    const streamDirect = input.__stream_direct === true;
+    if (Object.hasOwn(input, "__stream_direct")) {
+      const { __stream_direct: _ignored, ...clean } = input;
+      return { input: clean, streamDirect };
+    }
+    return { input, streamDirect: false };
+  }
+  return { input, streamDirect: false };
+}
+
+/** Prepares method output for JSON transport across the DO→Worker boundary. */
+export async function serializeOutput(
+  method: Method,
+  output: unknown,
+  streamDirect = false,
+): Promise<unknown> {
+  if (method === "attachment" && isPlainRecord(output)) {
+    const attachment = output.attachment as Attachment | undefined;
+    const data = output.data as
+      Uint8Array | ReadableStream<Uint8Array> | undefined;
+    if (attachment !== undefined && data !== undefined) {
+      if (streamDirect) {
+        if (!(data instanceof Uint8Array)) {
+          await data.cancel().catch(() => {});
+        }
+        return {
+          attachment,
+          __blob_key: dataKey(attachment.id),
+        };
+      }
+      if (attachment.size > ATTACHMENT_BYTES_MAX) {
+        if (!(data instanceof Uint8Array)) {
+          await data.cancel().catch(() => {});
+        }
+        throw new HttpError(
+          501,
+          "no_direct_downloads",
+          `attachments larger than ${ATTACHMENT_BYTES_MAX / 1024 / 1024} MB require a BOARD_BLOBS binding on the Worker for direct streaming`,
+        );
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = await readAllBytes(data, ATTACHMENT_BYTES_MAX);
+      } catch (error) {
+        if (error instanceof BlobSizeError) {
+          throw new HttpError(
+            501,
+            "no_direct_downloads",
+            `attachments larger than ${ATTACHMENT_BYTES_MAX / 1024 / 1024} MB require a BOARD_BLOBS binding on the Worker for direct streaming`,
+          );
+        }
+        throw error;
+      }
+      return {
+        attachment,
+        data: { __bytes_b64: bytesToBase64(bytes) } satisfies EncodedBytes,
+      };
+    }
+  }
+  return output;
+}
+
+/** Restores binary fields in method output received across the DO→Worker boundary. */
+export async function rehydrateOutput(
+  method: Method,
+  output: unknown,
+  blobs?: BlobStore,
+): Promise<unknown> {
+  if (method === "attachment" && isPlainRecord(output)) {
+    if (typeof output.__blob_key === "string" && blobs !== undefined) {
+      const found = await blobs.get(output.__blob_key);
+      if (found === null) {
+        const id = isPlainRecord(output.attachment)
+          ? String(output.attachment.id ?? "")
+          : "";
+        throw new HttpError(
+          404,
+          "attachment_not_found",
+          `no attachment: ${id}`,
+        );
+      }
+      return {
+        attachment: output.attachment,
+        data: found.data,
+      };
+    }
+    if (isEncodedBytes(output.data)) {
+      return {
+        ...output,
+        data: base64ToBytes(output.data.__bytes_b64),
+      };
+    }
+  }
+  return output;
+}
+
+/** Answer from the DO's internal direct-upload ticket verification route. */
+export type UploadTicketAnswer =
+  | {
+      ok: true;
+      id: string;
+      name: string;
+      type: string;
+      size: number;
+      sha256: string | null;
+      expiresAt: string;
+    }
+  | ErrorAnswer;
+
+/** Verifies `{ id, token }` against the DO's `upload_tickets` table. */
+export function handleUploadTicketRequest(
+  storage: Storage,
+  body: unknown,
+  nowMs?: number,
+): UploadTicketAnswer {
+  if (
+    !isPlainRecord(body) ||
+    typeof body.id !== "string" ||
+    typeof body.token !== "string"
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      code: "invalid_request",
+      message: "upload ticket verification requires { id, token }",
+    };
+  }
+  const store = new AttachmentsStore(storage);
+  const verified = store.verifyTicket(body.id, body.token, nowMs);
+  if (!verified.ok) {
+    if (verified.code === "already_uploaded") {
+      return {
+        ok: false,
+        status: 409,
+        code: "already_uploaded",
+        message: `upload already finished: ${body.id}`,
+      };
+    }
+    if (verified.code === "upload_not_found") {
+      return {
+        ok: false,
+        status: 404,
+        code: "upload_not_found",
+        message: `no upload: ${body.id}`,
+      };
+    }
+    if (verified.code === "expired") {
+      return {
+        ok: false,
+        status: 410,
+        code: "upload_expired",
+        message: `upload ticket expired: ${body.id}`,
+      };
+    }
+    return {
+      ok: false,
+      status: 401,
+      code: "unauthorized",
+      message: "invalid upload token",
+    };
+  }
+  return {
+    ok: true,
+    id: verified.ticket.id,
+    name: verified.ticket.name,
+    type: verified.ticket.type,
+    size: verified.ticket.size,
+    sha256: verified.ticket.sha256,
+    expiresAt: verified.ticket.expiresAt,
+  };
+}
+
 /**
  * Answers one boundary request against a backend: invokes the named method with
  * the reconstructed caller and a signal, and returns the output as-is, or the
@@ -296,10 +564,55 @@ export async function handleBackendRequest(
       message: "invalid caller access",
     };
   }
+  let hydrated: { input: unknown; streamDirect: boolean };
   try {
+    hydrated = rehydrateInput(request.method, request.input);
+  } catch (error) {
+    if (error instanceof HttpError) {
+      return {
+        ok: false,
+        status: error.status,
+        code: error.code,
+        message: error.message,
+      };
+    }
+    return {
+      ok: false,
+      status: 400,
+      code: "invalid_request",
+      message: "invalid binary payload encoding",
+    };
+  }
+  try {
+    if (
+      request.method === "attachment" &&
+      hydrated.streamDirect &&
+      isPlainRecord(hydrated.input) &&
+      typeof hydrated.input.id === "string"
+    ) {
+      const checkMeta = attachmentMetaFor(backend);
+      if (checkMeta !== undefined) {
+        const { attachment } = await checkMeta(caller, {
+          id: hydrated.input.id,
+        });
+        return {
+          ok: true,
+          output: {
+            attachment,
+            __blob_key: dataKey(attachment.id),
+          },
+        };
+      }
+    }
+    const rawOutput = await handler(caller, hydrated.input, signal);
+    const output = await serializeOutput(
+      request.method,
+      rawOutput,
+      hydrated.streamDirect,
+    );
     return {
       ok: true,
-      output: await handler(caller, request.input, signal),
+      output,
     };
   } catch (error) {
     if (error instanceof HttpError) {
@@ -407,9 +720,24 @@ export function storageFromContext(context: DoStorageContext): Storage {
   };
 }
 
+export interface CreateDoBackendOptions {
+  /** Blob store for attachments; `null` disables files (`501 no_files`), `undefined` uses in-memory. */
+  blobs?: BlobStore | null;
+  uploadBaseUrl?: string;
+}
+
 /** The real backend, assembled over the Durable Object's own storage. */
-export function createDoBackend(context: DoStorageContext): BoardBackend {
-  return createBackend({ storage: storageFromContext(context) });
+export function createDoBackend(
+  context: DoStorageContext,
+  options: CreateDoBackendOptions = {},
+): BoardBackend {
+  return createBackend({
+    storage: storageFromContext(context),
+    ...(options.blobs !== undefined ? { blobs: options.blobs } : {}),
+    ...(options.uploadBaseUrl !== undefined
+      ? { uploadBaseUrl: options.uploadBaseUrl }
+      : {}),
+  });
 }
 
 /**

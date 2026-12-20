@@ -1,6 +1,7 @@
 import { board, HttpError } from "@vercel/board";
 import { createLayeredAuthenticator } from "./auth/layered.ts";
 import { cf, type CfBinding, type CfTransport } from "./cf.ts";
+import type { UploadTicketAnswer } from "./do/core.ts";
 import {
   createBoardDirectory,
   type BoardDirectoryEntry,
@@ -8,12 +9,26 @@ import {
   type D1DatabaseLike,
   type UpdateBoardInput,
 } from "./directory/directory.ts";
+import { DIRECT_UPLOAD_BYTES_MAX } from "./routes/attachments.ts";
+import {
+  BlobChecksumError,
+  blobPrefixForId,
+  BlobSizeError,
+  dataKey,
+  R2BlobStore,
+  readAllBytes,
+  sha256Hex,
+  type BlobStore,
+  type R2BucketLike,
+} from "./storage/blob.ts";
 
 /** Environment bindings consumed by the Cloudflare multi-board Worker handler. */
 export interface BoardWorkerEnv {
   BOARD: CfBinding;
   /** Optional thin D1 directory binding enabling `/boards` and `/boards/:slug/*`. */
   BOARDS_DB?: D1DatabaseLike;
+  /** Optional R2 bucket binding for durable attachment storage and direct uploads. */
+  BOARD_BLOBS?: R2BucketLike;
   /** Shared bearer token for CLI (`vb`) and agent callers. */
   BOARD_TOKEN?: string;
   /** Default single-board Durable Object name when serving root routes (defaults to `"general"`). */
@@ -29,6 +44,14 @@ export interface BoardWorkerEnv {
 export interface MultiBoardHandlerOptions {
   /** Override DO transport (used by in-process tests; omitted uses real DO stub fetch). */
   transportFor?: (name: string) => CfTransport;
+  /** Override per-board BlobStore (used by in-process tests; omitted wraps `env.BOARD_BLOBS`). */
+  blobsFor?: (name: string) => BlobStore;
+  /** Override upload ticket verification against the board DO (used by in-process tests). */
+  verifyUploadTicket?: (
+    name: string,
+    id: string,
+    token: string,
+  ) => Promise<UploadTicketAnswer>;
   /** Override JWKS fetch for deterministic Cloudflare Access JWT tests. */
   jwksFetch?: typeof globalThis.fetch;
   /** Override clock in ms. */
@@ -37,6 +60,7 @@ export interface MultiBoardHandlerOptions {
 
 const DEFAULT_BOARD_NAME = "general";
 const BOARDS_ITEM_ROUTE = /^\/boards\/([^/]+)(\/.*)?$/;
+const DIRECT_UPLOAD_ROUTE = /^\/uploads\/([A-Za-z0-9_][A-Za-z0-9_-]{0,127})$/;
 
 function resolveBoardName(raw: string | undefined): string {
   const trimmed = raw?.trim();
@@ -124,16 +148,321 @@ async function readJsonBody(
  * - Fail-closed layered authentication (`BOARD_TOKEN` bearer + optional
  *   Cloudflare Access JWT verification).
  */
+function isUploadTicketAnswer(value: unknown): value is UploadTicketAnswer {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  if (record.ok === true) {
+    return (
+      typeof record.id === "string" &&
+      typeof record.name === "string" &&
+      typeof record.type === "string" &&
+      typeof record.size === "number" &&
+      (record.sha256 === null || typeof record.sha256 === "string") &&
+      typeof record.expiresAt === "string"
+    );
+  }
+  return (
+    record.ok === false &&
+    typeof record.status === "number" &&
+    typeof record.code === "string" &&
+    typeof record.message === "string"
+  );
+}
+
 export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
   fetch: (request: Request, env: BoardWorkerEnv) => Promise<Response>;
 } {
-  const makeBackend = (env: BoardWorkerEnv, name: string) =>
-    cf(env.BOARD, {
+  const resolveBlobs = (
+    env: BoardWorkerEnv,
+    name: string,
+  ): BlobStore | undefined => {
+    if (options.blobsFor) return options.blobsFor(name);
+    if (env.BOARD_BLOBS) {
+      const prefix = blobPrefixForId(env.BOARD.idFromName(name), name);
+      return new R2BlobStore(env.BOARD_BLOBS, prefix);
+    }
+    return undefined;
+  };
+
+  const makeBackend = (
+    env: BoardWorkerEnv,
+    name: string,
+    uploadBaseUrl: string,
+  ) => {
+    const blobs = resolveBlobs(env, name);
+    return cf(env.BOARD, {
       name,
+      uploadBaseUrl,
+      ...(blobs !== undefined ? { blobs } : {}),
       ...(options.transportFor
         ? { transport: options.transportFor(name) }
         : {}),
     });
+  };
+
+  const verifyTicket = async (
+    env: BoardWorkerEnv,
+    boardName: string,
+    id: string,
+    token: string,
+  ): Promise<UploadTicketAnswer> => {
+    if (options.verifyUploadTicket) {
+      return options.verifyUploadTicket(boardName, id, token);
+    }
+    let decoded: unknown;
+    try {
+      const stub = env.BOARD.get(env.BOARD.idFromName(boardName));
+      const response = await stub.fetch(
+        "https://boardwalk-cf.do/__upload-ticket",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id, token }),
+        },
+      );
+      decoded = await response.json();
+    } catch {
+      return {
+        ok: false,
+        status: 502,
+        code: "do_transport_error",
+        message: "Durable Object upload ticket verification failed",
+      };
+    }
+    if (!isUploadTicketAnswer(decoded)) {
+      return {
+        ok: false,
+        status: 502,
+        code: "do_transport_error",
+        message: "Durable Object returned malformed upload ticket response",
+      };
+    }
+    return decoded;
+  };
+
+  const handleDirectUpload = async (
+    request: Request,
+    env: BoardWorkerEnv,
+    boardName: string,
+    ticketId: string,
+  ): Promise<Response> => {
+    if (request.method !== "PUT") {
+      return Response.json(
+        {
+          error: {
+            code: "method_not_allowed",
+            message: `method ${request.method} not allowed on /uploads/${ticketId}`,
+          },
+        },
+        { status: 405, headers: { allow: "PUT" } },
+      );
+    }
+    const token = request.headers.get("x-upload-token");
+    if (!token) {
+      return Response.json(
+        {
+          error: {
+            code: "unauthorized",
+            message: "missing x-upload-token header",
+          },
+        },
+        { status: 401 },
+      );
+    }
+    const blobStore = resolveBlobs(env, boardName);
+    if (blobStore === undefined) {
+      return Response.json(
+        {
+          error: {
+            code: "no_direct_uploads",
+            message:
+              "direct uploads require a BOARD_BLOBS R2 bucket binding on this Worker",
+          },
+        },
+        { status: 501 },
+      );
+    }
+    const verified = await verifyTicket(env, boardName, ticketId, token);
+    if (!verified.ok) {
+      return Response.json(
+        { error: { code: verified.code, message: verified.message } },
+        { status: verified.status },
+      );
+    }
+    const contentLengthHeader = request.headers.get("content-length");
+    let hasExactLength = false;
+    if (contentLengthHeader !== null) {
+      if (!/^\d+$/.test(contentLengthHeader)) {
+        return Response.json(
+          {
+            error: {
+              code: "invalid_request",
+              message: "invalid content-length header",
+            },
+          },
+          { status: 400 },
+        );
+      }
+      const declared = Number(contentLengthHeader);
+      if (declared > DIRECT_UPLOAD_BYTES_MAX) {
+        return Response.json(
+          {
+            error: {
+              code: "too_large",
+              message: `direct uploads are at most ${DIRECT_UPLOAD_BYTES_MAX / 1024 / 1024} MB`,
+            },
+          },
+          { status: 413 },
+        );
+      }
+      if (declared !== verified.size) {
+        return Response.json(
+          {
+            error: {
+              code: "size_mismatch",
+              message: `expected ${verified.size} bytes for ${verified.id}, got content-length ${declared}`,
+            },
+          },
+          { status: 400 },
+        );
+      }
+      hasExactLength = true;
+    }
+    if (request.body === null) {
+      return Response.json(
+        { error: { code: "invalid_request", message: "the file is empty" } },
+        { status: 400 },
+      );
+    }
+    const key = dataKey(verified.id);
+    const putOpts = {
+      maxBytes: verified.size,
+      exactBytes: verified.size,
+      ...(verified.sha256 !== null ? { sha256: verified.sha256 } : {}),
+    };
+    if (hasExactLength) {
+      // Stream directly to R2 / BlobStore when Content-Length matches the ticket,
+      // and verify the actual stored size + sha256, deleting on any mismatch.
+      let written: { size: number };
+      try {
+        written = await blobStore.put(
+          key,
+          request.body,
+          verified.type,
+          putOpts,
+        );
+      } catch (error) {
+        await blobStore.delete(key).catch(() => {});
+        if (error instanceof BlobSizeError) {
+          return Response.json(
+            {
+              error: {
+                code: "size_mismatch",
+                message: `upload exceeded declared size ${verified.size} bytes`,
+              },
+            },
+            { status: 400 },
+          );
+        }
+        if (error instanceof BlobChecksumError) {
+          return Response.json(
+            {
+              error: {
+                code: "sha256_mismatch",
+                message: `uploaded bytes do not match declared sha256 for ${verified.id}`,
+              },
+            },
+            { status: 400 },
+          );
+        }
+        throw error;
+      }
+      if (written.size !== verified.size) {
+        await blobStore.delete(key).catch(() => {});
+        return Response.json(
+          {
+            error: {
+              code: "size_mismatch",
+              message: `expected ${verified.size} bytes for ${verified.id}, got ${written.size}`,
+            },
+          },
+          { status: 400 },
+        );
+      }
+    } else {
+      let bytes: Uint8Array;
+      try {
+        bytes = await readAllBytes(request.body, verified.size);
+      } catch {
+        return Response.json(
+          {
+            error: {
+              code: "size_mismatch",
+              message: `upload exceeded declared size ${verified.size} bytes`,
+            },
+          },
+          { status: 400 },
+        );
+      }
+      if (bytes.byteLength !== verified.size) {
+        return Response.json(
+          {
+            error: {
+              code: "size_mismatch",
+              message: `expected ${verified.size} bytes for ${verified.id}, got ${bytes.byteLength}`,
+            },
+          },
+          { status: 400 },
+        );
+      }
+      if (verified.sha256 !== null) {
+        const actualSha = await sha256Hex(bytes);
+        if (actualSha !== verified.sha256) {
+          return Response.json(
+            {
+              error: {
+                code: "sha256_mismatch",
+                message: `uploaded bytes do not match declared sha256 for ${verified.id}`,
+              },
+            },
+            { status: 400 },
+          );
+        }
+      }
+      try {
+        const written = await blobStore.put(key, bytes, verified.type, putOpts);
+        if (written.size !== verified.size) {
+          await blobStore.delete(key).catch(() => {});
+          return Response.json(
+            {
+              error: {
+                code: "size_mismatch",
+                message: `expected ${verified.size} bytes for ${verified.id}, got ${written.size}`,
+              },
+            },
+            { status: 400 },
+          );
+        }
+      } catch (error) {
+        await blobStore.delete(key).catch(() => {});
+        if (error instanceof BlobChecksumError) {
+          return Response.json(
+            {
+              error: {
+                code: "sha256_mismatch",
+                message: `uploaded bytes do not match declared sha256 for ${verified.id}`,
+              },
+            },
+            { status: 400 },
+          );
+        }
+        throw error;
+      }
+    }
+    return Response.json({ ok: true, id: verified.id, size: verified.size });
+  };
 
   return {
     async fetch(request: Request, env: BoardWorkerEnv): Promise<Response> {
@@ -249,8 +578,12 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
               return Response.json({ board: withBoardUrl(updated, baseUrl) });
             }
             const deleted = await directory.delete(slug);
+            // Best-effort cleanup of board-scoped blobs (e.g. R2 prefix) and DO storage.
+            const deletedBlobs = resolveBlobs(env, deleted.id);
+            if (deletedBlobs?.deleteAll) {
+              await deletedBlobs.deleteAll().catch(() => {});
+            }
             if (!options.transportFor) {
-              // Best-effort purge of the board's Durable Object storage after removing its directory entry.
               try {
                 const stub = env.BOARD.get(env.BOARD.idFromName(deleted.id));
                 await stub.fetch("https://do.internal/__purge", {
@@ -264,6 +597,56 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
           } catch (error) {
             return jsonError(error);
           }
+        }
+
+        // Direct upload endpoint for a multi-board tenant: PUT /boards/:slug/uploads/:ticket
+        // Reject non-PUT and missing x-upload-token BEFORE touching D1, and return 404
+        // `upload_not_found` for unknown slugs so unauthenticated callers cannot enumerate boards.
+        const boardUploadMatch = DIRECT_UPLOAD_ROUTE.exec(rest);
+        if (boardUploadMatch) {
+          const ticketId = boardUploadMatch[1]!;
+          if (request.method !== "PUT") {
+            return Response.json(
+              {
+                error: {
+                  code: "method_not_allowed",
+                  message: `method ${request.method} not allowed on /uploads/${ticketId}`,
+                },
+              },
+              { status: 405, headers: { allow: "PUT" } },
+            );
+          }
+          if (!request.headers.get("x-upload-token")) {
+            return Response.json(
+              {
+                error: {
+                  code: "unauthorized",
+                  message: "missing x-upload-token header",
+                },
+              },
+              { status: 401 },
+            );
+          }
+          if (!env.BOARDS_DB) return directoryNotConfigured();
+          const directory = createBoardDirectory(env.BOARDS_DB);
+          let entry: BoardDirectoryEntry | null;
+          try {
+            entry = await directory.getBySlug(slug);
+          } catch (error) {
+            return jsonError(error);
+          }
+          if (entry === null) {
+            return Response.json(
+              {
+                error: {
+                  code: "upload_not_found",
+                  message: `no upload: ${ticketId}`,
+                },
+              },
+              { status: 404 },
+            );
+          }
+          return handleDirectUpload(request, env, entry.id, ticketId);
         }
 
         // All other /boards/:slug/* requests route to that board's isolated Durable Object.
@@ -302,17 +685,28 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         const boardUrl = `${baseUrl}/boards/${entry.slug}`;
 
         const team = board({
-          backend: makeBackend(env, entry.id),
+          backend: makeBackend(env, entry.id, boardUrl),
           authenticate,
           url: boardUrl,
         });
         return team.fetch(forwarded);
       }
 
-      // 3. Single-board backwards compatibility at root (no D1 binding required).
+      // 3. Direct upload endpoint for the root single-board mode: PUT /uploads/:ticket
+      const rootUploadMatch = DIRECT_UPLOAD_ROUTE.exec(pathname);
+      if (rootUploadMatch) {
+        return handleDirectUpload(
+          request,
+          env,
+          resolveBoardName(env.BOARD_NAME),
+          rootUploadMatch[1]!,
+        );
+      }
+
+      // 4. Single-board backwards compatibility at root (no D1 binding required).
       const boardUrl = env.BOARD_URL?.trim();
       const team = board({
-        backend: makeBackend(env, resolveBoardName(env.BOARD_NAME)),
+        backend: makeBackend(env, resolveBoardName(env.BOARD_NAME), baseUrl),
         authenticate,
         ...(boardUrl && boardUrl.length > 0 ? { url: boardUrl } : {}),
       });

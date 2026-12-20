@@ -12,8 +12,11 @@
  */
 import {
   HttpError,
+  type Attachment,
   type BoardBinding,
+  type Caller,
   type LeasedSourceEvent,
+  type LinkView,
   type ProtocolMethods,
   type SourceEvent,
   type SourceJoin,
@@ -29,6 +32,7 @@ import { messageRef, parseMessageRef } from "../model/messages.ts";
 import type { JsonValue, StoreRefusal } from "../model/types.ts";
 import type { BoardStore } from "../store/store.ts";
 import type { SyncEntry, SyncStore, SyncRefusal } from "../store/sync-store.ts";
+import type { SyncImportLinkInput } from "./attachments.ts";
 import {
   badRequest,
   forbidden,
@@ -274,6 +278,18 @@ function ownSyncKeys(binding: () => BoardBinding | null): readonly string[] {
 export interface SyncRoutesOptions {
   /** The board binding, once board() hands it over. Null until then. */
   binding?: () => BoardBinding | null;
+  /** Resolves attachment IDs on imported messages. */
+  resolveAttachments?: (
+    caller: Caller,
+    ids: readonly string[] | undefined,
+  ) => Attachment[];
+  /** Resolves imported links and any copied snapshot file attachments. */
+  resolveLinks?: (
+    caller: Caller,
+    links: readonly SyncImportLinkInput[] | undefined,
+    carriedCount: number,
+    boardStore: BoardStore,
+  ) => LinkView[] | undefined;
 }
 
 export type SyncRoutes = Pick<
@@ -460,6 +476,19 @@ export function createSyncRoutes(
           entries.map((one) => one.key),
           identity.principalId,
         );
+        const attachments =
+          body.attachments !== undefined && body.attachments.length > 0
+            ? (options.resolveAttachments?.(caller, body.attachments) ?? [])
+            : [];
+        const links =
+          body.links !== undefined
+            ? options.resolveLinks?.(
+                caller,
+                body.links,
+                attachments.length,
+                store,
+              )
+            : undefined;
         const written =
           re === null
             ? store.post({
@@ -471,6 +500,8 @@ export function createSyncRoutes(
                 fromKey: body.from,
                 origin,
                 noSync: body.noSync,
+                attachments,
+                links,
               })
             : store.reply({
                 channel,
@@ -486,6 +517,8 @@ export function createSyncRoutes(
                 fromKey: body.from,
                 origin,
                 noSync: body.noSync,
+                attachments,
+                links,
               });
         if (!written.ok) throw storeRefusalToError(written.refusal);
         store.refreshActor(authorBlob);
@@ -579,6 +612,20 @@ export function createSyncRoutes(
               ? String(id)
               : null,
         };
+      }
+      if (body.op === "links") {
+        const resolvedLinks =
+          options.resolveLinks?.(
+            caller,
+            body.links,
+            read.value.attachments.length,
+            store,
+          ) ?? [];
+        const written = store.setMessageLinks(String(id), resolvedLinks);
+        if (!written.ok) {
+          if (written.refusal.code === "not_found") return { message: null };
+          throw storeRefusalToError(written.refusal);
+        }
       }
       // Refresh the actor's card across messages and directory so updated or cleared `person`
       // from react / labels / links / delete imports takes effect immediately.

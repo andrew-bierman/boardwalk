@@ -2,31 +2,29 @@
 // implement, the 501 table for the capability groups v1 declines, and the factory
 // the conformance harness and the Worker mount both use.
 import {
+  type Attachment,
   type Backend,
   type BoardBinding,
   type Caller,
   type Method,
   HttpError,
 } from "@vercel/board";
-import {
-  checkGrantChange,
-  compileAccess,
-  InvalidCan,
-  PERMISSIONS,
-  type GrantShape,
-  type Permission,
-} from "@vercel/board/access";
 import { BoardStore } from "./store/store.ts";
 import { SchemasStore } from "./store/schemas-store.ts";
 import { InboxStore } from "./store/inbox-store.ts";
 import { ScheduleStore } from "./store/schedule-store.ts";
+import { AttachmentsStore } from "./store/attachments-store.ts";
+import { GrantsStore } from "./store/grants-store.ts";
 import { SyncStore } from "./store/sync-store.ts";
+import { MemoryBlobStore, type BlobStore } from "./storage/blob.ts";
 import type { AlarmScheduler, Storage } from "./storage/interface.ts";
 import { createThreadsRoutes } from "./routes/threads.ts";
-import { accessOf, createEventsRoutes } from "./routes/events.ts";
+import { createAttachmentsRoutes } from "./routes/attachments.ts";
+import { createEventsRoutes } from "./routes/events.ts";
 import { assertValidBlocks, createSchemasRoutes } from "./routes/schemas.ts";
 import { createInboxRoutes } from "./routes/inbox.ts";
 import { createSchedulesRoutes } from "./routes/schedules.ts";
+import { createGrantsRoutes } from "./routes/grants.ts";
 import { createTasksRoutes } from "./routes/tasks.ts";
 import { createWatchersRoutes } from "./routes/watchers.ts";
 import { createSyncRoutes } from "./routes/sync.ts";
@@ -190,6 +188,16 @@ const IMPLEMENTED: ReadonlySet<Method> = new Set<Method>([
   "schemas",
   "schema",
   "createSchema",
+  "grants",
+  "createGrant",
+  "createGrants",
+  "updateGrant",
+  "explain",
+  "revokeGrant",
+  "upload",
+  "attachment",
+  "uploadStart",
+  "uploadFinish",
 ]);
 
 const refusalOf = (method: Method): HttpError => {
@@ -202,83 +210,6 @@ const refusalOf = (method: Method): HttpError => {
   );
 };
 
-const GRANT_PATTERNS_MAX = 64;
-const PERMISSION_SET: ReadonlySet<string> = new Set(PERMISSIONS);
-
-const isPermission = (value: string): value is Permission =>
-  PERMISSION_SET.has(value);
-
-const toGrantCan = (
-  raw: Readonly<Record<string, "all" | readonly string[]>>,
-): GrantShape["can"] => {
-  const entries = Object.entries(raw);
-  if (entries.length === 0) {
-    throw new HttpError(
-      400,
-      "invalid_grant",
-      "a grant's can names at least one channel pattern, like { '*': ['read'] }",
-    );
-  }
-  if (entries.length > GRANT_PATTERNS_MAX) {
-    throw new HttpError(
-      400,
-      "invalid_grant",
-      `a grant's can names at most ${GRANT_PATTERNS_MAX} channel patterns`,
-    );
-  }
-  const can = Object.create(null) as Record<string, "all" | Permission[]>;
-  for (const [pattern, perms] of entries) {
-    if (perms === "all") {
-      can[pattern] = "all";
-      continue;
-    }
-    const valid: Permission[] = [];
-    for (const perm of perms) {
-      if (!isPermission(perm)) {
-        throw new HttpError(
-          400,
-          "invalid_grant",
-          `unknown permission ${perm} at ${pattern}: use ${PERMISSIONS.join(", ")}, or all`,
-        );
-      }
-      valid.push(perm);
-    }
-    can[pattern] = valid;
-  }
-  return can;
-};
-
-const ensureGrantReach = (
-  caller: Caller,
-  rawCan: Readonly<Record<string, "all" | readonly string[]>>,
-): void => {
-  const access = accessOf(caller);
-  const can = toGrantCan(rawCan);
-  let refusal: ReturnType<typeof checkGrantChange>;
-  try {
-    compileAccess(can);
-    refusal = checkGrantChange({
-      owner: false,
-      caller: access,
-      own: access,
-      changed: { can },
-      after: [],
-    });
-  } catch (error) {
-    if (error instanceof InvalidCan) {
-      throw new HttpError(400, "invalid_grant", error.message);
-    }
-    throw error;
-  }
-  if (refusal !== null) {
-    throw new HttpError(
-      403,
-      "forbidden",
-      `this grant reaches ${refusal.pattern}, where you can't manage grants`,
-    );
-  }
-};
-
 export interface BackendOptions {
   /** Where the SQLite database lives; omitted builds an in-memory store (tests). */
   file?: string;
@@ -289,12 +220,34 @@ export interface BackendOptions {
   storage?: Storage;
   /** Optional alarm scheduler hook; defaults to `storage.alarm` when present. */
   alarm?: AlarmScheduler;
+  /**
+   * Blob store for attachment bytes.
+   * - `undefined` (omitted): defaults to an in-memory store (tests / local conformance).
+   * - `null`: disables attachments explicitly (`501 no_files`, e.g. Worker without R2).
+   */
+  blobs?: BlobStore | null;
+  /** Optional public base URL used to form direct upload ticket URLs. */
+  uploadBaseUrl?: string;
 }
 
 /** Backend extended with the alarm/schedule firing hook invoked by Durable Object alarms. */
 export type BoardBackend = Backend & {
   fireDueSchedules(nowMs?: number): Promise<number>;
 };
+
+type AttachmentMetaFn = (
+  caller: Caller,
+  input: { id: string },
+) => Promise<{ attachment: Attachment }>;
+
+const attachmentMetaRegistry = new WeakMap<Backend, AttachmentMetaFn>();
+
+/** Internal lookup used by `handleBackendRequest` for HEAD-only direct R2 downloads. */
+export function attachmentMetaFor(
+  backend: Backend,
+): AttachmentMetaFn | undefined {
+  return attachmentMetaRegistry.get(backend);
+}
 
 /**
  * The bun:sqlite shim, Bun-local: it loads on the first file-backed construction
@@ -326,6 +279,10 @@ const shimStorage = (file: string): Storage => {
 export function createBackend(options: BackendOptions = {}): BoardBackend {
   const storage = options.storage ?? shimStorage(options.file ?? ":memory:");
   const store = new BoardStore(storage);
+  const grantsStore = new GrantsStore(storage);
+  const attachmentsStore = new AttachmentsStore(storage);
+  const blobs: BlobStore | null =
+    options.blobs === undefined ? new MemoryBlobStore() : options.blobs;
   const waiters: Waiters = createWaiters();
   store.onCommit((seqs) => waiters.wake(seqs));
   const sync = new SyncStore(storage, {
@@ -359,6 +316,13 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
   let bound: BoardBinding | null = null;
   const binding = (): BoardBinding | null => bound;
 
+  const grantsRoutes = createGrantsRoutes(grantsStore, { binding });
+  const attachmentsRoutes = createAttachmentsRoutes(attachmentsStore, blobs, {
+    binding,
+    ...(options.uploadBaseUrl !== undefined
+      ? { uploadBaseUrl: options.uploadBaseUrl }
+      : {}),
+  });
   const typingTracker = createTypingTracker(store, { binding });
   const schedulesController = createSchedulesRoutes(store, scheduleStore, {
     alarm: options.alarm ?? storage.alarm,
@@ -369,12 +333,22 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
     onPost: typingTracker.clearOnPost,
     validateBlocks,
     schedulesForThread: schedulesController.forThread,
+    prepareRename: (caller, rename) =>
+      grantsRoutes.prepareChannelRename(caller, rename),
+    resolveAttachments: attachmentsRoutes.resolveAttachments,
   });
   const events = createEventsRoutes(store, waiters, {});
   const inboxRoutes = createInboxRoutes(store, inboxStore);
-  const tasks = createTasksRoutes(store, { validateBlocks });
+  const tasks = createTasksRoutes(store, {
+    validateBlocks,
+    resolveAttachments: attachmentsRoutes.resolveAttachments,
+  });
   const watchers = createWatchersRoutes(store, sync, waiters, { binding });
-  const syncRoutes = createSyncRoutes(store, sync, { binding });
+  const syncRoutes = createSyncRoutes(store, sync, {
+    binding,
+    resolveAttachments: attachmentsRoutes.resolveAttachments,
+    resolveLinks: attachmentsRoutes.resolveLinks,
+  });
   const schemasRoutes = createSchemasRoutes(schemasStore);
 
   const refused = Object.fromEntries(
@@ -388,10 +362,13 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
       ]),
   ) as Record<Method, () => never>;
 
-  return {
+  const backend: BoardBackend = {
     ...refused,
     routes: [],
     keeps: true,
+    trust: {
+      grants: async () => grantsStore.storedGrants(),
+    },
     bind(next: BoardBinding) {
       bound = next;
     },
@@ -404,19 +381,19 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
     ...syncRoutes,
     ...typingTracker.routes,
     ...schemasRoutes,
+    grants: grantsRoutes.grants,
+    createGrant: grantsRoutes.createGrant,
+    createGrants: grantsRoutes.createGrants,
+    updateGrant: grantsRoutes.updateGrant,
+    explain: grantsRoutes.explain,
+    revokeGrant: grantsRoutes.revokeGrant,
+    upload: attachmentsRoutes.upload,
+    attachment: attachmentsRoutes.attachment,
+    uploadStart: attachmentsRoutes.uploadStart,
+    uploadFinish: attachmentsRoutes.uploadFinish,
     fireDueSchedules: (nowMs?: number) =>
       schedulesController.fireDueSchedules(nowMs),
-    // Narrowed callers lacking manage across any pattern a grant reaches are
-    // refused with 403 before the board answers 501 `no_grants`.
-    createGrant: (caller, input) => {
-      ensureGrantReach(caller, input.can);
-      throw refusalOf("createGrant");
-    },
-    createGrants: (caller, input) => {
-      for (const grant of input.grants) {
-        ensureGrantReach(caller, grant.can);
-      }
-      throw refusalOf("createGrants");
-    },
   } satisfies BoardBackend;
+  attachmentMetaRegistry.set(backend, attachmentsRoutes.attachmentMeta);
+  return backend;
 }

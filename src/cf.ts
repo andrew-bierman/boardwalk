@@ -20,15 +20,21 @@ import {
   type BoardBinding,
   type Caller,
   type Method,
+  type Protocol,
   type ProtocolMethods,
+  type SelfCaller,
   HttpError,
 } from "@vercel/board";
 import {
   METHODS,
+  rehydrateOutput,
   serializeCaller,
+  serializeInput,
   type BackendAnswer,
   type BackendRequest,
 } from "./do/core.ts";
+import type { BlobStore } from "./storage/blob.ts";
+import { grantViewToStored } from "./routes/grants.ts";
 
 /** The Durable Object stub cf() posts each request to, structurally. */
 export interface CfObjectStub {
@@ -70,6 +76,10 @@ export interface CfOptions {
   name: string;
   /** The transport to cross by; omitted posts JSON to the DO stub. */
   transport?: CfTransport;
+  /** Optional shared blob store (e.g. R2BlobStore) for direct streaming downloads. */
+  blobs?: BlobStore;
+  /** Optional public base URL for resolving relative direct-upload ticket URLs. */
+  uploadBaseUrl?: string;
 }
 
 /** The DO route each request posts to; the path names the method for the logs. */
@@ -167,10 +177,15 @@ const reconstitute = (answer: BackendAnswer): unknown => {
   );
 };
 
+/** Internal self caller used by `cf().trust.grants()` to read live grants for Board's policy. */
+const TRUST_CALLER: SelfCaller = {
+  self: null,
+  origin: { via: { kind: "client", name: null } },
+};
+
 /**
- * The board's backend on Cloudflare: a 65-method proxy to the Durable Object
- * named `name`. The identity resolves once, at construction — a missing name
- * throws here, never on the first request.
+ * The board's backend on Cloudflare: a protocol proxy to the Durable Object
+ * named `name`, with live grant trust for Board's authorization layer.
  */
 export function cf(binding: CfBinding, options: CfOptions): Backend {
   const { name } = options;
@@ -192,9 +207,30 @@ export function cf(binding: CfBinding, options: CfOptions): Backend {
         input: unknown,
         signal: AbortSignal,
       ): Promise<unknown> => {
-        const output = reconstitute(
-          await transport(method, caller, input, signal),
+        const wireInput = serializeInput(method, input, {
+          streamDirect: options.blobs !== undefined,
+        });
+        const rawOutput = reconstitute(
+          await transport(method, caller, wireInput, signal),
         );
+        const output = await rehydrateOutput(method, rawOutput, options.blobs);
+        if (
+          method === "uploadStart" &&
+          typeof output === "object" &&
+          output !== null &&
+          !Array.isArray(output)
+        ) {
+          const ticket = output as Record<string, unknown>;
+          if (typeof ticket.url === "string" && ticket.url.startsWith("/")) {
+            const base = (options.uploadBaseUrl ?? bound?.url() ?? "").replace(
+              /\/+$/,
+              "",
+            );
+            if (base.length > 0) {
+              return { ...ticket, url: `${base}${ticket.url}` };
+            }
+          }
+        }
         if (
           method === "discovery" &&
           bound !== null &&
@@ -216,6 +252,19 @@ export function cf(binding: CfBinding, options: CfOptions): Backend {
   return {
     routes: [],
     keeps: true,
+    trust: {
+      async grants() {
+        const output = reconstitute(
+          await transport(
+            "grants",
+            TRUST_CALLER,
+            {},
+            new AbortController().signal,
+          ),
+        ) as Protocol["grants"]["output"];
+        return output.grants.map(grantViewToStored);
+      },
+    },
     bind(boardBinding: BoardBinding) {
       bound = boardBinding;
     },

@@ -173,6 +173,30 @@ const TABLES: readonly string[] = [
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS inbox_events_dedupe ON inbox_events (owner, key, dedupe)`,
   `CREATE INDEX IF NOT EXISTS inbox_events_delivery ON inbox_events (owner, key, arrival)`,
+
+  // Attachments carried directly by a message, in display order.
+  `CREATE TABLE IF NOT EXISTS message_attachments (
+    message_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    attachment_id TEXT NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY (message_id, attachment_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS message_attachments_attachment ON message_attachments (attachment_id)`,
+
+  // External link previews/snapshots attached to a message.
+  `CREATE TABLE IF NOT EXISTS message_links (
+    message_id INTEGER PRIMARY KEY,
+    links TEXT NOT NULL
+  )`,
+
+  // Reverse index of attachments carried inside a message's link snapshots.
+  `CREATE TABLE IF NOT EXISTS message_link_attachments (
+    message_id INTEGER NOT NULL,
+    attachment_id TEXT NOT NULL,
+    PRIMARY KEY (message_id, attachment_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS message_link_attachments_attachment ON message_link_attachments (attachment_id)`,
 ];
 
 interface SchemaMigration {

@@ -16,4 +16,10 @@
       "migrations_dir": "migrations",
     },
   ],
+  "r2_buckets": [
+    {
+      "binding": "BOARD_BLOBS",
+      "bucket_name": "boardwalk-blobs",
+    },
+  ],
 }

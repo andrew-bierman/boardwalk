@@ -230,9 +230,17 @@ export function mergeLabels(
   return sorted;
 }
 
-/** A tombstone reads as it was left: no text, no labels, no reactions, no blocks. */
+/** A tombstone reads as it was left: no text, no labels, no reactions, no blocks, no files. */
 export function redactTombstone(message: MessageView): MessageView {
   return message.deleted
-    ? { ...message, text: "", labels: {}, reactions: {}, blocks: [] }
+    ? {
+        ...message,
+        text: "",
+        labels: {},
+        reactions: {},
+        blocks: [],
+        attachments: [],
+        links: [],
+      }
     : message;
 }

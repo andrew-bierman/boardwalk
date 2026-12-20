@@ -53,8 +53,8 @@ const expectHttpError = async (
   }
 };
 
-describe("createGrant and createGrants pre-501 validation and reach enforcement", () => {
-  test("refuses a SelfCaller narrowed out of a sub-pattern with 403 forbidden", async () => {
+describe("createGrant and createGrants validation and reach enforcement", () => {
+  test("refuses a SelfCaller narrowed out of a sub-pattern with 403 forbidden and allows in-scope grants", async () => {
     const backend = createBackend();
     const signal = new AbortController().signal;
     const narrowed = {
@@ -100,30 +100,28 @@ describe("createGrant and createGrants pre-501 validation and reach enforcement"
       "forbidden",
     );
 
-    await expectHttpError(
-      () =>
-        backend.createGrants(
-          narrowed,
+    const created = await backend.createGrants(
+      narrowed,
+      {
+        grants: [
           {
-            grants: [
-              {
-                principals: [{ kind: "github", repository: "acme/repo" }],
-                can: { "work/ci/": ["read"] },
-              },
-              {
-                principals: [{ kind: "github", repository: "acme/other" }],
-                can: { "work/ci/": "all" },
-              },
-            ],
+            principals: [{ kind: "github", repository: "acme/repo" }],
+            can: { "work/ci/": ["read"] },
           },
-          signal,
-        ),
-      501,
-      "no_grants",
+          {
+            principals: [{ kind: "github", repository: "acme/other" }],
+            can: { "work/ci/": "all" },
+          },
+        ],
+      },
+      signal,
     );
+    expect(created.grants).toHaveLength(2);
+    expect(created.grants[0]?.can).toEqual({ "work/ci/": ["read"] });
+    expect(created.grants[1]?.can).toEqual({ "work/ci/": "all" });
   });
 
-  test("maps malformed SelfCaller.can to 400 invalid_scope and lets un-narrowed SelfCaller reach 501 no_grants", async () => {
+  test("maps malformed SelfCaller.can to 400 invalid_scope and lets un-narrowed SelfCaller create grants", async () => {
     const backend = createBackend();
     const signal = new AbortController().signal;
     const grant = {
@@ -152,21 +150,20 @@ describe("createGrant and createGrants pre-501 validation and reach enforcement"
       "invalid_scope",
     );
 
-    await expectHttpError(
-      () => backend.createGrant({ self: null, origin: {} }, grant, signal),
-      501,
-      "no_grants",
+    const single = await backend.createGrant(
+      { self: null, origin: {} },
+      grant,
+      signal,
     );
-    await expectHttpError(
-      () =>
-        backend.createGrants(
-          { self: null, origin: {} },
-          { grants: [grant] },
-          signal,
-        ),
-      501,
-      "no_grants",
+    expect(single.grant.id).toBe("g4");
+
+    const batch = await backend.createGrants(
+      { self: null, origin: {} },
+      { grants: [grant] },
+      signal,
     );
+    expect(batch.grants).toHaveLength(1);
+    expect(batch.grants[0]?.id).toBe("g5");
   });
 
   test("enforces x-board-can reach on POST /grants and POST /grants/batch including 'all' permissions", async () => {
@@ -189,11 +186,10 @@ describe("createGrant and createGrants pre-501 validation and reach enforcement"
       principals: [principal],
       can: { "work/": "all" },
     });
-    expect(allowedSingle.status).toBe(501);
+    expect(allowedSingle.status).toBe(200);
     expect(
-      ((await allowedSingle.json()) as { error?: { code?: string } }).error
-        ?.code,
-    ).toBe("no_grants");
+      ((await allowedSingle.json()) as { grant?: { id?: string } }).grant?.id,
+    ).toMatch(/^g\d+$/);
 
     const deniedBatch = await postJson(
       team,
@@ -222,20 +218,18 @@ describe("createGrant and createGrants pre-501 validation and reach enforcement"
       },
       { "x-board-can": "work/ci/=all" },
     );
-    expect(narrowedAllowedBatch.status).toBe(501);
+    expect(narrowedAllowedBatch.status).toBe(200);
     expect(
-      ((await narrowedAllowedBatch.json()) as { error?: { code?: string } })
-        .error?.code,
-    ).toBe("no_grants");
+      ((await narrowedAllowedBatch.json()) as { grants?: unknown[] }).grants,
+    ).toHaveLength(2);
 
     const unnarrowedBatch = await postJson(team, "/grants/batch", {
       grants: [{ principals: [principal], can: { "*": "all" } }],
     });
-    expect(unnarrowedBatch.status).toBe(501);
+    expect(unnarrowedBatch.status).toBe(200);
     expect(
-      ((await unnarrowedBatch.json()) as { error?: { code?: string } }).error
-        ?.code,
-    ).toBe("no_grants");
+      ((await unnarrowedBatch.json()) as { grants?: unknown[] }).grants,
+    ).toHaveLength(1);
   });
 
   test("rejects malformed channel patterns and __proto__ with 400 invalid_grant on /grants and /grants/batch", async () => {
@@ -308,7 +302,7 @@ describe("createGrant and createGrants pre-501 validation and reach enforcement"
       principals: [principal],
       can: sixtyFour,
     });
-    expect(atLimit.status).toBe(501);
+    expect(atLimit.status).toBe(200);
 
     const sixtyFive: Record<string, string[]> = {
       ...sixtyFour,

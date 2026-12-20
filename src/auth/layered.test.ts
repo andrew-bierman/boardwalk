@@ -138,7 +138,7 @@ describe("layered Cloudflare authentication (BOARD_TOKEN + CF Access JWT)", () =
     });
     const expectedExpiresAt = new Date((exp + 30) * 1000);
     expect(humanRes).toEqual({
-      id: "cf:access:user:user-42",
+      id: "cf-access:user:user-42",
       kind: "person",
       handle: "andrew",
       expiresAt: expectedExpiresAt,
@@ -153,7 +153,7 @@ describe("layered Cloudflare authentication (BOARD_TOKEN + CF Access JWT)", () =
       }),
     });
     expect(cookieRes).toEqual({
-      id: "cf:access:user:user-42",
+      id: "cf-access:user:user-42",
       kind: "person",
       handle: "andrew",
       expiresAt: expectedExpiresAt,
@@ -176,7 +176,7 @@ describe("layered Cloudflare authentication (BOARD_TOKEN + CF Access JWT)", () =
       headers: new Headers({ "cf-access-jwt-assertion": serviceJwt }),
     });
     expect(serviceRes).toEqual({
-      id: "cf:access:service:ci-runner.access",
+      id: "cf-access:service:ci-runner.access",
       kind: "person",
       handle: "ci-runner.access",
       expiresAt: expectedExpiresAt,
@@ -201,7 +201,7 @@ describe("layered Cloudflare authentication (BOARD_TOKEN + CF Access JWT)", () =
       headers: new Headers({ "cf-access-jwt-assertion": rotatedJwt }),
     });
     expect(rotatedRes).toMatchObject({
-      id: "cf:access:user:user-99",
+      id: "cf-access:user:user-99",
       kind: "person",
       handle: "ops",
     });
@@ -308,7 +308,7 @@ describe("layered Cloudflare authentication (BOARD_TOKEN + CF Access JWT)", () =
       }),
     });
     expect(multiCookieRes).toMatchObject({
-      id: "cf:access:user:user-99",
+      id: "cf-access:user:user-99",
       kind: "person",
       handle: "ops",
     });
@@ -352,7 +352,7 @@ describe("layered Cloudflare authentication (BOARD_TOKEN + CF Access JWT)", () =
         audience: "https://board.example",
         headers: new Headers({ "cf-access-jwt-assertion": rotatedJwt }),
       }),
-    ).toMatchObject({ id: "cf:access:user:user-99" });
+    ).toMatchObject({ id: "cf-access:user:user-99" });
   });
 
   test("rejects non-HTTPS, IPv4, internal team domains and non-finite clockSkewSeconds", async () => {

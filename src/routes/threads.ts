@@ -13,6 +13,7 @@
 import { Buffer } from "node:buffer";
 import {
   HttpError,
+  type Attachment,
   type BoardBinding,
   type Caller,
   type ChannelsPage,
@@ -50,6 +51,7 @@ import {
 } from "../model/profiles.ts";
 import { parseMessageRef, redactTombstone } from "../model/messages.ts";
 import type { AuthorBlob, LabelRefusal, StoreRefusal } from "../model/types.ts";
+import type { Tx } from "../store/commit.ts";
 import type { BoardStore } from "../store/store.ts";
 
 /** The backend's own version, as discovery answers it. */
@@ -117,6 +119,19 @@ export interface ThreadsRoutesOptions {
   validateBlocks?: (text: string) => void;
   /** Returns pending schedules replying in `rootId` for ThreadView inclusion. */
   schedulesForThread?: (rootId: string) => ScheduleView[];
+  /**
+   * Resolves async context upfront and returns a synchronous hook invoked inside
+   * the rename transaction to validate and rewrite affected grants atomically.
+   */
+  prepareRename?: (
+    caller: Caller,
+    rename: { from: string; to: string },
+  ) => Promise<(tx: Tx) => void>;
+  /** Resolves caller-supplied attachment IDs into verified attachment views. */
+  resolveAttachments?: (
+    caller: Caller,
+    ids: readonly string[] | undefined,
+  ) => Attachment[];
 }
 
 /** The methods of the Backend's method table this module fills. */
@@ -352,14 +367,16 @@ function ensureChannel(path: string): string {
 }
 
 /** A message's text within the protocol bound, and present at all. */
-function ensureText(text: string): void {
+function ensureText(text: string, hasAttachments = false): void {
   if (text.length > MESSAGE_TEXT_MAX) {
     throw badRequest(
       `A message's text is at most ${MESSAGE_TEXT_MAX.toLocaleString("en-US")} characters.`,
       "text_too_long",
     );
   }
-  if (text.trim().length === 0) throw badRequest("a message needs text");
+  if (!hasAttachments && text.trim().length === 0) {
+    throw badRequest("a message needs text");
+  }
 }
 
 /** Clamp a page size to the protocol bounds. */
@@ -518,7 +535,7 @@ export function createThreadsRoutes(
       return { channel: made.channel, created: made.created };
     },
 
-    /** Renames an existing channel atomically with its messages and metadata. */
+    /** Renames an existing channel atomically with its messages, grants, and metadata. */
     async renameChannel(
       caller,
       body,
@@ -531,10 +548,14 @@ export function createThreadsRoutes(
       if (from === to) {
         throw badRequest(`${from} is already its path`);
       }
+      const onBeforeCommit = options.prepareRename
+        ? await options.prepareRename(caller, { from, to })
+        : undefined;
       const renamed = store.renameChannel(
         from,
         to,
         authorOf(identity, caller).by,
+        onBeforeCommit ? { onBeforeCommit } : {},
       );
       if (!renamed.ok) throw refusalToError(renamed.refusal);
       return { channel: renamed.value };
@@ -951,13 +972,18 @@ export function createThreadsRoutes(
     /** Post or reply: the fences hold while the write lands. */
     async post(caller, input): Promise<Protocol["post"]["output"]> {
       const identity = identityOf(caller);
-      ensureText(input.text);
-      if ((input.attachments?.length ?? 0) > 0) {
-        throw new HttpError(
-          501,
-          "no_files",
-          "this board keeps no files: posts carry none",
-        );
+      const hasAttachments = (input.attachments?.length ?? 0) > 0;
+      ensureText(input.text, hasAttachments);
+      let attachments: Attachment[] = [];
+      if (hasAttachments) {
+        if (options.resolveAttachments === undefined) {
+          throw new HttpError(
+            501,
+            "no_files",
+            "this board keeps no files: posts carry none",
+          );
+        }
+        attachments = options.resolveAttachments(caller, input.attachments);
       }
       const guarded = labelApi.guardCallerLabels(input.labels ?? {});
       if (!guarded.ok) throw labelRefusal(guarded.error);
@@ -1010,6 +1036,7 @@ export function createThreadsRoutes(
           author,
           clientId: input.id ?? null,
           noSync: input.noSync ?? false,
+          attachments,
         });
         if (!written.ok) throw refusalToError(written.refusal);
         options.onPost?.(rootId, identity.actorId);
@@ -1038,6 +1065,7 @@ export function createThreadsRoutes(
         author,
         clientId: input.id ?? null,
         noSync: input.noSync ?? false,
+        attachments,
       });
       if (!written.ok) throw refusalToError(written.refusal);
       options.onPost?.(written.value.id, identity.actorId);
