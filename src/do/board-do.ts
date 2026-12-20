@@ -7,9 +7,10 @@
  * Bun-run code may import this file.
  */
 import { DurableObject } from "cloudflare:workers";
-import type { Backend } from "@vercel/board";
+import type { BoardBackend } from "../backend.ts";
 import {
   createDoBackend,
+  handleAlarm,
   handleBackendRequest,
   isBackendRequest,
 } from "./core.ts";
@@ -22,11 +23,16 @@ const INVALID_REQUEST = {
 } as const;
 
 export class BoardBackendDO extends DurableObject<unknown> {
-  readonly #backend: Backend;
+  readonly #backend: BoardBackend;
 
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
     this.#backend = createDoBackend(ctx);
+  }
+
+  /** Fires any schedules due at or before now and re-arms the next alarm. */
+  async alarm(): Promise<void> {
+    await handleAlarm(this.#backend);
   }
 
   /** Answers `{ method, caller, input }` JSON with the output, or the flat error. */
@@ -35,6 +41,7 @@ export class BoardBackendDO extends DurableObject<unknown> {
       request.method === "DELETE" &&
       new URL(request.url).pathname === "/__purge"
     ) {
+      await this.ctx.storage.deleteAlarm();
       await this.ctx.storage.deleteAll();
       return Response.json({ ok: true });
     }

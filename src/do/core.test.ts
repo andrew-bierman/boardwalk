@@ -13,6 +13,7 @@ import { WAITER_DEFAULTS } from "../events/waiters.ts";
 import { ShimStorage } from "../storage/shim.ts";
 import {
   createDoBackend,
+  handleAlarm,
   handleBackendRequest,
   isBackendRequest,
   rehydrateCaller,
@@ -455,14 +456,14 @@ describe("handleBackendRequest", () => {
   test("omits hint and retryAfter when HttpError does not set them", async () => {
     const backend = createBackend();
     const answer = await handleBackendRequest(backend, {
-      method: "schedules",
+      method: "syncs",
       caller: SELF_CALLER,
-      input: { channel: "dev" },
+      input: {},
     });
     expect(answer.ok).toBe(false);
-    if (answer.ok) throw new Error("expected 501 no_scheduler");
+    if (answer.ok) throw new Error("expected 501 no_managed_sync");
     expect(answer.status).toBe(501);
-    expect(answer.code).toBe("no_scheduler");
+    expect(answer.code).toBe("no_managed_sync");
     expect("hint" in answer).toBe(false);
     expect("retryAfter" in answer).toBe(false);
   });
@@ -613,6 +614,59 @@ describe("storageFromContext and createDoBackend", () => {
       if (!read.ok) throw new Error("expected channelMessages output");
       const page = read.output as { messages: { text: string }[] };
       expect(page.messages.some((m) => m.text === "from DO storage")).toBe(
+        true,
+      );
+    } finally {
+      shim.close();
+    }
+  });
+
+  test("storageFromContext bridges setAlarm/deleteAlarm and handleAlarm executes due schedules", async () => {
+    const shim = new ShimStorage(":memory:");
+    const alarmEvents: { op: "set" | "delete"; at?: number }[] = [];
+    const context: DoStorageContext = {
+      storage: {
+        sql: shim.sql,
+        transactionSync: (cb) => shim.transactionSync(cb),
+        setAlarm(at: number | Date) {
+          alarmEvents.push({
+            op: "set",
+            at: typeof at === "number" ? at : at.getTime(),
+          });
+        },
+        deleteAlarm() {
+          alarmEvents.push({ op: "delete" });
+        },
+      },
+    };
+    try {
+      const backend = createDoBackend(context);
+      const dueAt = Date.now() + 5_000;
+      const scheduled = await handleBackendRequest(backend, {
+        method: "schedule",
+        caller: SELF_CALLER,
+        input: {
+          channel: "ops",
+          text: "alarm-driven message",
+          at: new Date(dueAt).toISOString(),
+        },
+      });
+      expect(scheduled.ok).toBe(true);
+      expect(alarmEvents).toEqual([{ op: "set", at: dueAt }]);
+
+      const fired = await handleAlarm(backend, dueAt + 1);
+      expect(fired).toBe(1);
+      expect(alarmEvents[alarmEvents.length - 1]).toEqual({ op: "delete" });
+
+      const read = await handleBackendRequest(backend, {
+        method: "channelMessages",
+        caller: SELF_CALLER,
+        input: { channel: "ops" },
+      });
+      expect(read.ok).toBe(true);
+      if (!read.ok) throw new Error("expected channelMessages output");
+      const page = read.output as { messages: { text: string }[] };
+      expect(page.messages.some((m) => m.text === "alarm-driven message")).toBe(
         true,
       );
     } finally {

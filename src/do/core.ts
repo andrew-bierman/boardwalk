@@ -15,9 +15,10 @@ import {
   HttpError,
 } from "@vercel/board";
 import { compileAccess, type Access } from "@vercel/board/access";
-import { createBackend } from "../backend.ts";
+import { createBackend, type BoardBackend } from "../backend.ts";
 import {
   createSqlCursor,
+  type AlarmScheduler,
   type SqlRow,
   type SqlValue,
   type Storage,
@@ -339,13 +340,25 @@ export interface DoStorageContext {
       exec(query: string, ...bindings: unknown[]): DoSqlCursorLike;
     };
     transactionSync<T>(callback: () => T): T;
+    setAlarm?(scheduledTime: number | Date): Promise<void> | void;
+    deleteAlarm?(): Promise<void> | void;
   };
 }
 
 /** The DO's `ctx.storage` as this package's Storage seam, mapped one-to-one. */
 export function storageFromContext(context: DoStorageContext): Storage {
   const sql = context.storage.sql;
+  const setAlarm = context.storage.setAlarm;
+  const deleteAlarm = context.storage.deleteAlarm;
+  const alarm: AlarmScheduler | undefined =
+    typeof setAlarm === "function" && typeof deleteAlarm === "function"
+      ? {
+          setAlarm: (atMs) => setAlarm.call(context.storage, atMs),
+          deleteAlarm: () => deleteAlarm.call(context.storage),
+        }
+      : undefined;
   return {
+    ...(alarm !== undefined ? { alarm } : {}),
     sql: {
       exec: (query, ...bindings) => {
         const cursor = sql.exec(query, ...bindings);
@@ -395,6 +408,18 @@ export function storageFromContext(context: DoStorageContext): Storage {
 }
 
 /** The real backend, assembled over the Durable Object's own storage. */
-export function createDoBackend(context: DoStorageContext): Backend {
+export function createDoBackend(context: DoStorageContext): BoardBackend {
   return createBackend({ storage: storageFromContext(context) });
+}
+
+/**
+ * Executes due schedules when the Durable Object's `alarm()` fires, then re-arms
+ * the next pending alarm if any schedules remain.
+ */
+export async function handleAlarm(
+  backend: Backend & { fireDueSchedules?: (nowMs?: number) => Promise<number> },
+  nowMs?: number,
+): Promise<number> {
+  if (typeof backend.fireDueSchedules !== "function") return 0;
+  return backend.fireDueSchedules(nowMs);
 }

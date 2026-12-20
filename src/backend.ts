@@ -19,12 +19,14 @@ import {
 import { BoardStore } from "./store/store.ts";
 import { SchemasStore } from "./store/schemas-store.ts";
 import { InboxStore } from "./store/inbox-store.ts";
+import { ScheduleStore } from "./store/schedule-store.ts";
 import { SyncStore } from "./store/sync-store.ts";
-import type { Storage } from "./storage/interface.ts";
+import type { AlarmScheduler, Storage } from "./storage/interface.ts";
 import { createThreadsRoutes } from "./routes/threads.ts";
 import { accessOf, createEventsRoutes } from "./routes/events.ts";
 import { assertValidBlocks, createSchemasRoutes } from "./routes/schemas.ts";
 import { createInboxRoutes } from "./routes/inbox.ts";
+import { createSchedulesRoutes } from "./routes/schedules.ts";
 import { createTasksRoutes } from "./routes/tasks.ts";
 import { createWatchersRoutes } from "./routes/watchers.ts";
 import { createSyncRoutes } from "./routes/sync.ts";
@@ -147,6 +149,9 @@ const IMPLEMENTED: ReadonlySet<Method> = new Set<Method>([
   "follow",
   "unfollow",
   "follows",
+  "schedule",
+  "schedules",
+  "cancelSchedule",
   "tasks",
   "createTask",
   "createTasks",
@@ -282,7 +287,14 @@ export interface BackendOptions {
    * over `ctx.storage` through it. Omitted builds the bun:sqlite shim (tests).
    */
   storage?: Storage;
+  /** Optional alarm scheduler hook; defaults to `storage.alarm` when present. */
+  alarm?: AlarmScheduler;
 }
+
+/** Backend extended with the alarm/schedule firing hook invoked by Durable Object alarms. */
+export type BoardBackend = Backend & {
+  fireDueSchedules(nowMs?: number): Promise<number>;
+};
 
 /**
  * The bun:sqlite shim, Bun-local: it loads on the first file-backed construction
@@ -311,7 +323,7 @@ const shimStorage = (file: string): Storage => {
  * the events long-poll, and the declared 501 table. The store initializes its schema in
  * the factory; `bind()` stays I/O-free.
  */
-export function createBackend(options: BackendOptions = {}): Backend {
+export function createBackend(options: BackendOptions = {}): BoardBackend {
   const storage = options.storage ?? shimStorage(options.file ?? ":memory:");
   const store = new BoardStore(storage);
   const waiters: Waiters = createWaiters();
@@ -337,6 +349,7 @@ export function createBackend(options: BackendOptions = {}): Backend {
       },
     },
   });
+  const scheduleStore = new ScheduleStore(storage);
 
   const schemasStore = new SchemasStore(storage);
   const validateBlocks = (text: string): void => {
@@ -347,10 +360,15 @@ export function createBackend(options: BackendOptions = {}): Backend {
   const binding = (): BoardBinding | null => bound;
 
   const typingTracker = createTypingTracker(store, { binding });
+  const schedulesController = createSchedulesRoutes(store, scheduleStore, {
+    alarm: options.alarm ?? storage.alarm,
+    onPost: typingTracker.clearOnPost,
+  });
   const threads = createThreadsRoutes(store, {
     binding,
     onPost: typingTracker.clearOnPost,
     validateBlocks,
+    schedulesForThread: schedulesController.forThread,
   });
   const events = createEventsRoutes(store, waiters, {});
   const inboxRoutes = createInboxRoutes(store, inboxStore);
@@ -400,12 +418,15 @@ export function createBackend(options: BackendOptions = {}): Backend {
     ...threads,
     events: events.events,
     ...inboxRoutes,
+    ...schedulesController.routes,
     ...tasks,
     ...watchers,
     ...syncRoutes,
     ...typingTracker.routes,
     ...schemasRoutes,
     ...refused,
+    fireDueSchedules: (nowMs?: number) =>
+      schedulesController.fireDueSchedules(nowMs),
     // Narrowed callers lacking manage across any pattern a grant reaches are
     // refused with 403 before the board answers 501 `no_grants`.
     createGrant: (caller, input) => {
@@ -418,5 +439,5 @@ export function createBackend(options: BackendOptions = {}): Backend {
       }
       throw refusalOf("createGrants");
     },
-  } satisfies Backend;
+  } satisfies BoardBackend;
 }
