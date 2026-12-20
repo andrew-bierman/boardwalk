@@ -4,9 +4,19 @@
 import {
   type Backend,
   type BoardBinding,
+  type Caller,
   type Method,
   HttpError,
 } from "@vercel/board";
+import {
+  checkGrantChange,
+  FULL_ACCESS,
+  parseCan,
+  PERMISSIONS,
+  type Access,
+  type GrantShape,
+  type Permission,
+} from "@vercel/board/access";
 import { BoardStore } from "./store/store.ts";
 import { SyncStore } from "./store/sync-store.ts";
 import type { Storage } from "./storage/interface.ts";
@@ -198,6 +208,49 @@ const schemaProblem = (definition: unknown): string | null => {
   return visit(definition, false);
 };
 
+const callerAccess = (caller: Caller): Access => {
+  if ("identity" in caller) return caller.identity.principal.access;
+  return caller.can === undefined
+    ? FULL_ACCESS
+    : FULL_ACCESS.narrow(parseCan(caller.can));
+};
+
+const PERMISSION_SET: ReadonlySet<string> = new Set(PERMISSIONS);
+
+const isPermission = (value: string): value is Permission =>
+  PERMISSION_SET.has(value);
+
+const toGrantCan = (
+  raw: Readonly<Record<string, "all" | readonly string[]>>,
+): GrantShape["can"] => {
+  const can: Record<string, "all" | Permission[]> = {};
+  for (const [pattern, perms] of Object.entries(raw)) {
+    can[pattern] = perms === "all" ? "all" : perms.filter(isPermission);
+  }
+  return can;
+};
+
+const ensureGrantReach = (
+  caller: Caller,
+  rawCan: Readonly<Record<string, "all" | readonly string[]>>,
+): void => {
+  const access = callerAccess(caller);
+  const refusal = checkGrantChange({
+    owner: false,
+    caller: access,
+    own: access,
+    changed: { can: toGrantCan(rawCan) },
+    after: [],
+  });
+  if (refusal !== null) {
+    throw new HttpError(
+      403,
+      "forbidden",
+      `this grant reaches ${refusal.pattern}, where you can't manage grants`,
+    );
+  }
+};
+
 export interface BackendOptions {
   /** Where the SQLite database lives; omitted builds an in-memory store (tests). */
   file?: string;
@@ -304,6 +357,18 @@ export function createBackend(options: BackendOptions = {}): Backend {
     ...watchers,
     ...syncRoutes,
     ...refused,
+    // Narrowed callers lacking manage across any pattern a grant reaches are
+    // refused with 403 before the board answers 501 `no_grants`.
+    createGrant: (caller, input) => {
+      ensureGrantReach(caller, input.can);
+      throw refusalOf("createGrant");
+    },
+    createGrants: (caller, input) => {
+      for (const grant of input.grants) {
+        ensureGrantReach(caller, grant.can);
+      }
+      throw refusalOf("createGrants");
+    },
     // One schemas check cannot skip on 501: a version of a built-in's name answers
     // 409 reserved_schema, and an unusable definition answers 400 invalid_schema —
     // even where the board keeps no schemas.
