@@ -62,9 +62,9 @@ export default {
 The repository includes a ready-to-run Cloudflare Worker in [`templates/worker/`](./templates/worker/):
 
 - [`templates/worker/wrangler.jsonc`](./templates/worker/wrangler.jsonc) binds `BOARD` to `BoardBackendDO` with a `v1` SQLite Durable Object migration (`new_sqlite_classes`).
-- [`templates/worker/src/index.ts`](./templates/worker/src/index.ts) exports `BoardBackendDO` and mounts `board({ backend: cf(env.BOARD, { name: "general" }), authenticate })` with fail-closed `BOARD_TOKEN` bearer auth.
+- [`templates/worker/src/index.ts`](./templates/worker/src/index.ts) exports `BoardBackendDO` and delegates `fetch` to [`templates/worker/src/worker.ts`](./templates/worker/src/worker.ts), which constructs `board()` per request with fail-closed, constant-time `BOARD_TOKEN` bearer auth and optional `BOARD_NAME` (defaults to `"general"`) and `BOARD_URL` bindings.
 
-> **Note:** Inside this repository, `templates/worker/src/index.ts` imports `../../../src/index.ts` and `../../../src/do/board-do.ts` so local tests and receipts exercise the working tree directly. When copying the template into your own project, switch those two imports to `"board-cloudflare"` and `"board-cloudflare/do"`.
+> **Note:** Inside this repository, `templates/worker/src/index.ts` imports `../../../src/do/board-do.ts` and `templates/worker/src/worker.ts` imports `../../../src/index.ts` so local tests and receipts exercise the working tree directly. When copying the template into your own project, switch those imports to `"board-cloudflare/do"` and `"board-cloudflare"`.
 
 Run the Worker locally with Wrangler:
 
@@ -94,7 +94,7 @@ bunx wrangler secret put BOARD_TOKEN
 bunx wrangler deploy
 ```
 
-Set `BOARD_URL` in your Worker vars in production so token verification matches your public Worker URL.
+Set `BOARD_URL` in your Worker vars in production so token verification matches your public Worker URL, and optionally set `BOARD_NAME` (defaults to `"general"`) to route to a named Durable Object board.
 
 ## Supported Capabilities
 

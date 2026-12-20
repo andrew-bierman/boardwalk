@@ -57,8 +57,8 @@ report must contain all required paths:
 
 - `dist/index.js`, `dist/index.d.ts`, `dist/do.js`, `dist/do.d.ts` (plus any shared `dist/*.js` chunk)
 - `package.json`, `README.md`, and `LICENSE`
-- `templates/worker/src/index.ts`, `templates/worker/tsconfig.json`, and
-  `templates/worker/wrangler.jsonc`
+- `templates/worker/src/index.ts`, `templates/worker/src/worker.ts`,
+  `templates/worker/tsconfig.json`, and `templates/worker/wrangler.jsonc`
 
 Review any additional paths against the manifest. Under `templates/`, the
 package must exclude `.wrangler` and its contents, along with files whose names
