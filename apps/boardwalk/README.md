@@ -104,7 +104,7 @@ To burst swarm/factory tasks into ephemeral Cloudflare Containers:
 
 1. Enable the `SANDBOX` Durable Object / Container binding in `apps/boardwalk/wrangler.jsonc`.
 2. Set `"RUNNER_KIND": "sandbox"` in `wrangler.jsonc` (or pass `"runner": "sandbox"` per launch/dispatch request).
-3. Scoped credentials (`BOARD_TOKEN`, claim tokens) are passed strictly through `sandbox.exec(..., { env })` — never written to disk in `/workspace/.boardwalk/job.json`.
+3. Optionally set a dedicated `SANDBOX_BOARD_TOKEN` secret (`wrangler secret put SANDBOX_BOARD_TOKEN`) to isolate sandbox containers from your operator `BOARD_TOKEN` (falls back to `BOARD_TOKEN` when unset). Scoped credentials (`BOARD_TOKEN`, claim tokens) are passed strictly through `sandbox.exec(..., { env })` — never written to disk in `/workspace/.boardwalk/job.json`.
 
 ---
 

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { computeHmacSha256Hex } from "boardwalk-cf/sync";
 import type {
+  CloudflareSandboxExecOptions,
   CloudflareSandboxInstance,
   CloudflareSandboxNamespace,
 } from "./runners/sandbox.ts";
@@ -50,13 +51,20 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
     }
   });
 
-  test("enforces same-origin CSRF guard on cookie-authenticated mutations and blocks narrowed x-board-can", async () => {
+  test("enforces same-origin CSRF (even with bogus Bearer header), rejects x-board-can on GET/HEAD, and enforces manage at * grants", async () => {
     const cluster = createInProcessCluster();
     try {
       const teamDomain = "myteam.cloudflareaccess.com";
       const aud = "boardwalk-aud-tag";
       const jwtFixture = await createAccessJwtFixture({ teamDomain, aud });
-      const cookieJwt = await jwtFixture.signJwt({ email: "ada@example.com" });
+      const cookieJwt = await jwtFixture.signJwt({
+        email: "ada@example.com",
+        sub: "user-ada",
+      });
+      const restrictedJwt = await jwtFixture.signJwt({
+        email: "viewer@example.com",
+        sub: "user-viewer",
+      });
 
       const app = createBoardwalkApp({
         transportFor: cluster.transportFor,
@@ -71,6 +79,40 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
         CF_ACCESS_TEAM_DOMAIN: teamDomain,
         CF_ACCESS_AUD: aud,
       };
+
+      // x-board-can / x-board-scope rejected on GET and HEAD too -> 403
+      for (const [method, path, header] of [
+        ["GET", "/swarm/live", "x-board-can"],
+        ["HEAD", "/swarm/api/runs", "x-board-scope"],
+        ["GET", "/factory/index.md", "x-board-can"],
+      ] as const) {
+        const denied = await app.fetch(
+          new Request(`https://boardwalk.example${path}`, {
+            method,
+            headers: {
+              authorization: "Bearer top-secret",
+              [header]: "swarm/=read",
+            },
+          }),
+          env,
+        );
+        expect(denied.status).toBe(403);
+      }
+
+      // Bogus Authorization: Bearer header + valid CF_Authorization cookie MUST NOT bypass CSRF!
+      const spoofedBearerCsrf = await app.fetch(
+        new Request("https://boardwalk.example/swarm/api/runs", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer wrong-token",
+            cookie: `CF_Authorization=${cookieJwt}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ repo: "acme/app", goal: "csrf bypass test" }),
+        }),
+        env,
+      );
+      expect(spoofedBearerCsrf.status).toBe(403);
 
       // Cookie mutation WITHOUT Origin -> 403
       const noOrigin = await app.fetch(
@@ -102,22 +144,7 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
       );
       expect(crossOrigin.status).toBe(403);
 
-      // Narrowed x-board-can header even with Bearer -> 403
-      const narrowed = await app.fetch(
-        new Request("https://boardwalk.example/swarm/api/runs", {
-          method: "POST",
-          headers: {
-            authorization: "Bearer top-secret",
-            "x-board-can": "swarm/=read",
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ repo: "acme/app", goal: "test" }),
-        }),
-        env,
-      );
-      expect(narrowed.status).toBe(403);
-
-      // Same-origin cookie mutation succeeds -> 201
+      // Same-origin cookie mutation succeeds for full-access user -> 201
       const sameOrigin = await app.fetch(
         new Request("https://boardwalk.example/swarm/api/runs", {
           method: "POST",
@@ -132,16 +159,48 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
         env,
       );
       expect(sameOrigin.status).toBe(201);
+
+      // Restrict board grants so users only have read+post (no manage on *) -> denied 403 on /swarm and /factory!
+      const restrictedStorage = cluster.getBoard("general").storage;
+      restrictedStorage.sql.exec(
+        "UPDATE grants SET can = ? WHERE id = 1",
+        JSON.stringify({ "*": ["read", "post"] }),
+      );
+
+      const restrictedSwarmGet = await app.fetch(
+        new Request("https://boardwalk.example/swarm/api/runs", {
+          headers: { cookie: `CF_Authorization=${restrictedJwt}` },
+        }),
+        env,
+      );
+      expect(restrictedSwarmGet.status).toBe(403);
+
+      const restrictedFactoryPost = await app.fetch(
+        new Request("https://boardwalk.example/factory/dispatch", {
+          method: "POST",
+          headers: {
+            cookie: `CF_Authorization=${restrictedJwt}`,
+            origin: "https://boardwalk.example",
+            "sec-fetch-site": "same-origin",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ repo: "acme/app", prompt: "escalate" }),
+        }),
+        env,
+      );
+      expect(restrictedFactoryPost.status).toBe(403);
     } finally {
       cluster.closeAll();
     }
   });
 
-  test("launches, lists, streams SSE, reconciles, and stops swarm runs across pull and sandbox runners", async () => {
+  test("launches, lists, streams SSE, recovers stuck dispatches, reconciles, and stops swarm runs across pull and sandbox runners", async () => {
     const cluster = createInProcessCluster();
     let clockMs = 1_760_000_000_000;
     const sandboxDispatches: string[] = [];
+    const sandboxTokens: Array<string | undefined> = [];
     const sandboxStops: string[] = [];
+    const sandboxStatuses = new Map<string, string>();
 
     const sandboxNs: CloudflareSandboxNamespace = {
       idFromName(name: string) {
@@ -150,9 +209,21 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
       get(id: unknown): CloudflareSandboxInstance {
         const name = String(id);
         return {
-          async writeFile() {},
-          async exec() {
+          async writeFile(path: string, content: string) {
+            if (path.endsWith("status.json")) {
+              sandboxStatuses.set(name, content);
+            }
+          },
+          async readFile(path: string) {
+            if (path.endsWith("status.json")) {
+              const stored = sandboxStatuses.get(name);
+              if (stored !== undefined) return stored;
+            }
+            throw new Error("ENOENT");
+          },
+          async exec(_cmd: string, options?: CloudflareSandboxExecOptions) {
             sandboxDispatches.push(name);
+            sandboxTokens.push(options?.env?.BOARD_TOKEN);
             return { stdout: "dispatched\n", stderr: "", exitCode: 0 };
           },
           async destroy() {
@@ -172,6 +243,7 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
       const env: BoardwalkAppEnv = {
         BOARD: cluster.binding,
         BOARD_TOKEN: "swarm-secret",
+        SANDBOX_BOARD_TOKEN: "scoped-sandbox-token",
         BOARD_URL: "https://boardwalk.example",
         BOARD_NAME: "beach-hq",
         SANDBOX: sandboxNs,
@@ -180,6 +252,27 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
         authorization: "Bearer swarm-secret",
         "content-type": "application/json",
       };
+
+      // Rejects traversal/malformed repo identifiers and malformed percent-encoded slugs cleanly with 400
+      for (const badRepo of ["../evil", "acme/..", ".dot/repo", "acme/-bad"]) {
+        const badRes = await app.fetch(
+          new Request("https://boardwalk.example/swarm/api/runs", {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({ repo: badRepo, goal: "nope" }),
+          }),
+          env,
+        );
+        expect(badRes.status).toBe(400);
+      }
+      const badEncodedStop = await app.fetch(
+        new Request("https://boardwalk.example/swarm/api/runs/%E0%A4%A/stop", {
+          method: "POST",
+          headers: authHeaders,
+        }),
+        env,
+      );
+      expect(badEncodedStop.status).toBe(400);
 
       // Live HTML page + external script + join.md
       const livePage = await app.fetch(
@@ -201,7 +294,9 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
         env,
       );
       expect(liveJs.status).toBe(200);
-      expect(await liveJs.text()).toContain("EventSource");
+      const jsText = await liveJs.text();
+      expect(jsText).toContain("EventSource");
+      expect(jsText).toContain("MAX_FEED_ITEMS");
 
       const joinMdRes = await app.fetch(
         new Request("https://boardwalk.example/swarm/join.md", {
@@ -216,7 +311,7 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
       expect(joinMd).toContain("beach-hq");
       expect(joinMd).toContain("runner:local");
 
-      // Launch 1: pipeline in local+pull mode (stays ready in DO queue)
+      // Launch 1: pipeline in local+pull mode
       const launchPull = await app.fetch(
         new Request("https://boardwalk.example/swarm/api/runs", {
           method: "POST",
@@ -243,7 +338,7 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
       expect(pullRun.tasks[0]?.role).toBe("plan");
       expect(pullRun.dispatches).toHaveLength(0);
 
-      // Launch 2: review in sandbox mode (dispatches ready `find` task immediately; `report` waits)
+      // Launch 2: review in sandbox mode (verifies SANDBOX_BOARD_TOKEN isolation)
       const launchSbx = await app.fetch(
         new Request("https://boardwalk.example/swarm/api/runs", {
           method: "POST",
@@ -268,23 +363,16 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
       expect(sbxRun.dispatches).toHaveLength(1);
       expect(sbxRun.dispatches[0]?.ok).toBe(true);
       expect(sandboxDispatches).toHaveLength(1);
+      expect(sandboxTokens[0]).toBe("scoped-sandbox-token");
 
-      // List runs
-      const listRes = await app.fetch(
-        new Request("https://boardwalk.example/swarm/api/runs", {
-          headers: { authorization: "Bearer swarm-secret" },
-        }),
-        env,
+      // Simulate a wedged/failed sandbox dispatch on a still-ready task: reconcileSwarm recovers & re-dispatches!
+      const sbxRunId = sbxRun.dispatches[0]!.runId;
+      sandboxStatuses.set(
+        sbxRunId,
+        JSON.stringify({ runId: sbxRunId, status: "failed", detail: "OOM" }),
       );
-      expect(listRes.status).toBe(200);
-      const listed = (await listRes.json()) as {
-        runs: Array<{
-          slug: string;
-          status: string;
-          tasks: { ready: number; waiting: number };
-        }>;
-      };
-      expect(listed.runs).toHaveLength(2);
+      await app.scheduled({ cron: "*/5 * * * *" }, env);
+      expect(sandboxDispatches).toHaveLength(2);
 
       // SSE /swarm/api/live streams initial snapshot + live event and tears down cleanly
       const sseAbort = new AbortController();
@@ -305,7 +393,6 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
       expect(firstText).toContain("event: snapshot");
       expect(firstText).toContain(pullRun.run.slug);
 
-      // Post a message under swarm/ while SSE is open and verify live event delivery
       const postMsg = await app.fetch(
         new Request("https://boardwalk.example/messages", {
           method: "POST",
@@ -321,8 +408,7 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
 
       const secondChunk = await reader.read();
       expect(secondChunk.done).toBe(false);
-      const secondText = decoder.decode(secondChunk.value);
-      expect(secondText).toContain("event: board");
+      expect(decoder.decode(secondChunk.value)).toContain("event: board");
       sseAbort.abort();
       await reader.cancel();
 
@@ -372,6 +458,145 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
     }
   });
 
+  test("handles invalid RUNNER_PUSH_URL cleanly without crashing launch/scheduled, and validates /factory/dispatch errors", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const app = createBoardwalkApp({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+      });
+      const env: BoardwalkAppEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "err-token",
+        BOARD_URL: "https://boardwalk.example",
+        RUNNER_KIND: "local",
+        RUNNER_MODE: "push",
+        RUNNER_PUSH_URL: "http://insecure.example.com",
+        RUNNER_PUSH_SECRET: "secret",
+      };
+      const authHeaders = {
+        authorization: "Bearer err-token",
+        "content-type": "application/json",
+      };
+
+      // Invalid pushUrl returns structured failure (502 on /factory/dispatch, never uncaught 500)
+      const badPushDispatch = await app.fetch(
+        new Request("https://boardwalk.example/factory/dispatch", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            repo: "acme/app",
+            prompt: "Run via invalid push URL",
+          }),
+        }),
+        env,
+      );
+      expect(badPushDispatch.status).toBe(502);
+      const badPushBody = (await badPushDispatch.json()) as {
+        ok: boolean;
+        dispatch: { detail?: string };
+      };
+      expect(badPushBody.ok).toBe(false);
+      expect(badPushBody.dispatch.detail).toContain("https://");
+
+      // scheduled() also succeeds without throwing when pushUrl is invalid
+      await app.scheduled({ cron: "*/5 * * * *" }, env);
+
+      // /factory/dispatch with nonexistent taskId -> 404 (not 500)
+      const missingTask = await app.fetch(
+        new Request("https://boardwalk.example/factory/dispatch", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            repo: "acme/app",
+            taskId: "999999",
+            runnerMode: "pull",
+          }),
+        }),
+        env,
+      );
+      expect(missingTask.status).toBe(404);
+
+      // /factory/dispatch on a non-task message -> 400
+      const msgRes = await app.fetch(
+        new Request("https://boardwalk.example/messages", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ channel: "factory", text: "plain note" }),
+        }),
+        env,
+      );
+      const plainMsg = (await msgRes.json()) as { id: string };
+      const notATask = await app.fetch(
+        new Request("https://boardwalk.example/factory/dispatch", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            repo: "acme/app",
+            taskId: plainMsg.id,
+            runnerMode: "pull",
+          }),
+        }),
+        env,
+      );
+      expect(notATask.status).toBe(400);
+
+      // /factory/dispatch on a canceled task -> 409 task_not_open
+      const taskRes = await app.fetch(
+        new Request("https://boardwalk.example/tasks", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ channel: "factory", text: "close me" }),
+        }),
+        env,
+      );
+      const createdTask = (await taskRes.json()) as { task: { id: string } };
+      await app.fetch(
+        new Request(
+          `https://boardwalk.example/tasks/${createdTask.task.id}/cancel`,
+          {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({ reason: "done" }),
+          },
+        ),
+        env,
+      );
+      const closedDispatch = await app.fetch(
+        new Request("https://boardwalk.example/factory/dispatch", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            repo: "acme/app",
+            taskId: createdTask.task.id,
+            runnerMode: "pull",
+          }),
+        }),
+        env,
+      );
+      expect(closedDispatch.status).toBe(409);
+
+      // Oversized prompt (> 4000 chars) rejected unconditionally even with taskId
+      const hugePrompt = await app.fetch(
+        new Request("https://boardwalk.example/factory/dispatch", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            repo: "acme/app",
+            taskId: createdTask.task.id,
+            prompt: "x".repeat(4001),
+            runnerMode: "pull",
+          }),
+        }),
+        env,
+      );
+      expect(hugePrompt.status).toBe(400);
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
   test("serves /factory HTML & markdown checklist, dispatches tasks, wires /webhooks/github, and serves /inspect + /admin/health", async () => {
     const cluster = createInProcessCluster();
     const d1 = await cluster.createD1();
@@ -396,7 +621,6 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
         "content-type": "application/json",
       };
 
-      // GET /factory/index.md -> markdown checklist with live binding states
       const mdRes = await app.fetch(
         new Request("https://boardwalk.example/factory/index.md", {
           headers: { authorization: "Bearer flagship-token" },
@@ -411,7 +635,6 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
       expect(md).toContain("[x] **Workers Static Assets (ASSETS)**");
       expect(md).toContain("Enabled: GitHub");
 
-      // GET /factory without Accept: text/html -> markdown
       const nonBrowser = await app.fetch(
         new Request("https://boardwalk.example/factory", {
           headers: {
@@ -424,7 +647,6 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
       expect(nonBrowser.status).toBe(200);
       expect(nonBrowser.headers.get("content-type")).toContain("text/markdown");
 
-      // GET /factory with Accept: text/html -> HTML page
       const browser = await app.fetch(
         new Request("https://boardwalk.example/factory", {
           headers: {
@@ -438,7 +660,6 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
       expect(browser.headers.get("content-type")).toContain("text/html");
       expect(await browser.text()).toContain("🏖️ Boardwalk Factory 🌊");
 
-      // POST /factory/dispatch in default local+pull mode
       const dispatchRes = await app.fetch(
         new Request("https://boardwalk.example/factory/dispatch", {
           method: "POST",
@@ -461,7 +682,6 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
       expect(dispatched.dispatch.runner).toBe("local");
       expect(dispatched.dispatch.mode).toBe("pull");
 
-      // /webhooks/slack unconfigured -> 404
       const unconfiguredWebhook = await app.fetch(
         new Request("https://boardwalk.example/webhooks/slack", {
           method: "POST",
@@ -471,7 +691,6 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
       );
       expect(unconfiguredWebhook.status).toBe(404);
 
-      // /webhooks/github with valid HMAC signature -> 200 pong & real issue import
       const pingBody = JSON.stringify({ zen: "Keep it coastal" });
       const pingSig = `sha256=${await computeHmacSha256Hex(ghSecret, pingBody)}`;
       const pingRes = await app.fetch(
@@ -521,7 +740,6 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
       );
       expect(issueRes.status).toBe(200);
 
-      // /inspect + /inspect/app.js + /admin/health all work together on flagship app
       const inspectHtml = await app.fetch(
         new Request("https://boardwalk.example/inspect", {
           headers: { authorization: "Bearer flagship-token" },

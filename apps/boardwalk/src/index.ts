@@ -24,8 +24,8 @@ export interface Env extends BoardwalkAppEnv {
 const app = createBoardwalkApp();
 
 export default {
-  fetch(request: Request, env: Env): Promise<Response> {
-    return app.fetch(request, env);
+  fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    return app.fetch(request, env, ctx);
   },
   scheduled(
     controller: ScheduledController,

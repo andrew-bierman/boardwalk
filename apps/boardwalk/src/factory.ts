@@ -6,6 +6,7 @@
  */
 import type { Board } from "@vercel/board";
 import type { LayeredAuthenticator } from "boardwalk-cf";
+import { CloudflareSandboxRunner } from "./runners/sandbox.ts";
 import type {
   Runner,
   RunnerDispatchResult,
@@ -18,8 +19,11 @@ import {
   appJson,
   appJsonError,
   appMarkdown,
-  checkMutationGuards,
+  authorizeAppControl,
+  checkAppRequestGuards,
   escapeHtml,
+  isValidRepoIdentifier,
+  mapAppError,
   readBoundedJsonObject,
 } from "./security.ts";
 
@@ -59,10 +63,15 @@ export interface FactoryHandlerContext {
 }
 
 const DEFAULT_FACTORY_CHANNEL = "factory";
-const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const CHANNEL_PATTERN = /^[a-z0-9][a-z0-9_-]*(\/[a-z0-9][a-z0-9_-]*)*$/;
 const ROLE_PATTERN = /^[a-z0-9][a-z0-9_-]{0,48}$/;
 const MAX_PROMPT_LENGTH = 4_000;
+const OPEN_TASK_STATES: ReadonlySet<string> = new Set([
+  "ready",
+  "claimed",
+  "waiting",
+  "blocked",
+]);
 
 export function buildFactoryChecklist(
   bindings: FactoryBindingsStatus,
@@ -371,7 +380,8 @@ function prefersHtml(request: Request): boolean {
 
 /**
  * Handles all `/factory` and `/factory/*` HTTP requests (fail-closed behind
- * layered auth, with same-origin CSRF protection on cookie mutations).
+ * layered auth, `manage` at `*` authorization, and same-origin CSRF protection
+ * on non-bearer mutations).
  */
 export async function handleFactoryRequest(
   request: Request,
@@ -385,9 +395,14 @@ export async function handleFactoryRequest(
     return authResult;
   }
 
-  const guardDenied = checkMutationGuards(request);
+  const guardDenied = checkAppRequestGuards(request, authResult);
   if (guardDenied !== null) {
     return guardDenied;
+  }
+
+  const authzDenied = await authorizeAppControl(request, ctx.board);
+  if (authzDenied !== null) {
+    return authzDenied;
   }
 
   const url = new URL(request.url);
@@ -404,201 +419,260 @@ export async function handleFactoryRequest(
   const defaultChannel = ctx.defaultChannel?.trim() || DEFAULT_FACTORY_CHANNEL;
   const reading = request.method === "GET" || request.method === "HEAD";
 
-  // GET /factory/index.md -> always markdown
-  if (subpath === "/index.md") {
-    if (!reading) {
-      return appJsonError(405, "method_not_allowed", "method not allowed", {
-        allow: "GET, HEAD",
-      });
-    }
-    const md = renderFactoryIndexMarkdown({
-      boardName: ctx.boardName,
-      boardUrl: ctx.boardUrl,
-      defaultChannel,
-      bindings: ctx.bindings,
-    });
-    return appMarkdown(md, 200, request.method === "HEAD");
-  }
-
-  // GET /factory (and /factory/) -> HTML to browsers, markdown to non-browsers
-  if (subpath === "/") {
-    if (!reading) {
-      return appJsonError(405, "method_not_allowed", "method not allowed", {
-        allow: "GET, HEAD",
-      });
-    }
-    if (prefersHtml(request)) {
-      const html = renderFactoryHtml({
+  try {
+    // GET /factory/index.md -> always markdown
+    if (subpath === "/index.md") {
+      if (!reading) {
+        return appJsonError(405, "method_not_allowed", "method not allowed", {
+          allow: "GET, HEAD",
+        });
+      }
+      const md = renderFactoryIndexMarkdown({
         boardName: ctx.boardName,
         boardUrl: ctx.boardUrl,
         defaultChannel,
         bindings: ctx.bindings,
       });
-      return appHtml(html, 200, request.method === "HEAD");
-    }
-    const md = renderFactoryIndexMarkdown({
-      boardName: ctx.boardName,
-      boardUrl: ctx.boardUrl,
-      defaultChannel,
-      bindings: ctx.bindings,
-    });
-    return appMarkdown(md, 200, request.method === "HEAD");
-  }
-
-  // POST /factory/dispatch
-  if (subpath === "/dispatch" || subpath === "/dispatch/") {
-    if (request.method !== "POST") {
-      return appJsonError(405, "method_not_allowed", "method not allowed", {
-        allow: "POST",
-      });
+      return appMarkdown(md, 200, request.method === "HEAD");
     }
 
-    const bodyResult = await readBoundedJsonObject(request);
-    if (!bodyResult.ok) return bodyResult.response;
-    const body = bodyResult.value;
-
-    const repo = typeof body.repo === "string" ? body.repo.trim() : "";
-    if (!REPO_PATTERN.test(repo)) {
-      return appJsonError(
-        400,
-        "invalid_request",
-        "repo must be in owner/repo format",
-      );
-    }
-
-    const channel =
-      typeof body.channel === "string" && body.channel.trim().length > 0
-        ? body.channel.trim()
-        : defaultChannel;
-    if (!CHANNEL_PATTERN.test(channel)) {
-      return appJsonError(400, "invalid_request", "invalid channel path");
-    }
-
-    const role =
-      typeof body.role === "string" && body.role.trim().length > 0
-        ? body.role.trim()
-        : "work";
-    if (!ROLE_PATTERN.test(role)) {
-      return appJsonError(400, "invalid_request", "invalid role name");
-    }
-
-    const runnerRaw = body.runner ?? ctx.bindings.runnerKind;
-    if (runnerRaw !== "local" && runnerRaw !== "sandbox") {
-      return appJsonError(
-        400,
-        "invalid_request",
-        'runner must be "local" or "sandbox"',
-      );
-    }
-    const runnerKind: RunnerKind = runnerRaw;
-
-    const runnerModeRaw =
-      body.runnerMode ??
-      (runnerKind === "sandbox" ? "push" : ctx.bindings.runnerMode);
-    if (runnerModeRaw !== "pull" && runnerModeRaw !== "push") {
-      return appJsonError(
-        400,
-        "invalid_request",
-        'runnerMode must be "pull" or "push"',
-      );
-    }
-    const runnerMode: RunnerMode =
-      runnerKind === "sandbox" ? "push" : runnerModeRaw;
-
-    const existingTaskId =
-      typeof body.taskId === "string" && body.taskId.trim().length > 0
-        ? body.taskId.trim()
-        : null;
-    const threadId =
-      typeof body.threadId === "string" && body.threadId.trim().length > 0
-        ? body.threadId.trim()
-        : null;
-    let prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
-
-    let taskId: string;
-    let taskChannel: string;
-
-    if (existingTaskId !== null) {
-      const thread = await ctx.board.thread(existingTaskId);
-      taskId = thread.message.id;
-      taskChannel = thread.message.channel;
-      if (prompt.length === 0) {
-        prompt = thread.message.text;
+    // GET /factory (and /factory/) -> HTML to browsers, markdown to non-browsers
+    if (subpath === "/") {
+      if (!reading) {
+        return appJsonError(405, "method_not_allowed", "method not allowed", {
+          allow: "GET, HEAD",
+        });
       }
-    } else if (threadId !== null) {
-      const promoted = await ctx.board.tasks.create({ re: threadId });
-      taskId = promoted.task.id;
-      taskChannel = promoted.task.channel;
-      if (prompt.length === 0) {
-        prompt = promoted.task.text;
+      if (prefersHtml(request)) {
+        const html = renderFactoryHtml({
+          boardName: ctx.boardName,
+          boardUrl: ctx.boardUrl,
+          defaultChannel,
+          bindings: ctx.bindings,
+        });
+        return appHtml(html, 200, request.method === "HEAD");
       }
-      await ctx.board.label(taskId, {
-        set: {
-          "factory.repo": repo,
-          "factory.role": role,
-        },
+      const md = renderFactoryIndexMarkdown({
+        boardName: ctx.boardName,
+        boardUrl: ctx.boardUrl,
+        defaultChannel,
+        bindings: ctx.bindings,
       });
-    } else {
-      if (prompt.length === 0 || prompt.length > MAX_PROMPT_LENGTH) {
+      return appMarkdown(md, 200, request.method === "HEAD");
+    }
+
+    // POST /factory/dispatch
+    if (subpath === "/dispatch" || subpath === "/dispatch/") {
+      if (request.method !== "POST") {
+        return appJsonError(405, "method_not_allowed", "method not allowed", {
+          allow: "POST",
+        });
+      }
+
+      const bodyResult = await readBoundedJsonObject(request);
+      if (!bodyResult.ok) return bodyResult.response;
+      const body = bodyResult.value;
+
+      const repo = typeof body.repo === "string" ? body.repo.trim() : "";
+      if (!isValidRepoIdentifier(repo)) {
         return appJsonError(
           400,
           "invalid_request",
-          `prompt must be a non-empty string up to ${MAX_PROMPT_LENGTH} characters`,
+          "repo must be a valid owner/repo identifier",
         );
       }
-      const created = await ctx.board.tasks.create(channel, {
-        text: prompt,
-        labels: {
-          "factory.repo": repo,
-          "factory.role": role,
-          "factory.runner": runnerKind,
-          "factory.runner_mode": runnerMode,
-        },
-      });
-      taskId = created.task.id;
-      taskChannel = created.task.channel;
-    }
 
-    const nowMs = (ctx.now ?? Date.now)();
-    const createdAt = new Date(nowMs).toISOString();
-    const job: RunnerJob = {
-      id: `factory-${taskId}-${nowMs.toString(36)}`,
-      board: ctx.boardName,
-      channel: taskChannel,
-      taskId,
-      claimEpoch: null,
-      claimToken: null,
-      repo,
-      prompt,
-      role,
-      createdAt,
-    };
+      const channel =
+        typeof body.channel === "string" && body.channel.trim().length > 0
+          ? body.channel.trim()
+          : defaultChannel;
+      if (!CHANNEL_PATTERN.test(channel)) {
+        return appJsonError(400, "invalid_request", "invalid channel path");
+      }
 
-    const activeRunner: Runner = ctx.resolveRunner(runnerKind, runnerMode);
-    const dispatch: RunnerDispatchResult = await activeRunner.dispatch(job);
+      const role =
+        typeof body.role === "string" && body.role.trim().length > 0
+          ? body.role.trim()
+          : "work";
+      if (!ROLE_PATTERN.test(role)) {
+        return appJsonError(400, "invalid_request", "invalid role name");
+      }
 
-    if (
-      dispatch.ok &&
-      (runnerKind === "sandbox" ||
-        (runnerKind === "local" && runnerMode === "push"))
-    ) {
-      await ctx.board
-        .label(taskId, { set: { "factory.dispatched": dispatch.runId } })
-        .catch(() => {});
-    }
+      const runnerRaw = body.runner ?? ctx.bindings.runnerKind;
+      if (runnerRaw !== "local" && runnerRaw !== "sandbox") {
+        return appJsonError(
+          400,
+          "invalid_request",
+          'runner must be "local" or "sandbox"',
+        );
+      }
+      const runnerKind: RunnerKind = runnerRaw;
 
-    return appJson(
-      {
-        ok: dispatch.ok,
-        taskId,
+      const runnerModeRaw =
+        body.runnerMode ??
+        (runnerKind === "sandbox" ? "push" : ctx.bindings.runnerMode);
+      if (runnerModeRaw !== "pull" && runnerModeRaw !== "push") {
+        return appJsonError(
+          400,
+          "invalid_request",
+          'runnerMode must be "pull" or "push"',
+        );
+      }
+      const runnerMode: RunnerMode =
+        runnerKind === "sandbox" ? "push" : runnerModeRaw;
+
+      const existingTaskId =
+        typeof body.taskId === "string" && body.taskId.trim().length > 0
+          ? body.taskId.trim()
+          : null;
+      const threadId =
+        typeof body.threadId === "string" && body.threadId.trim().length > 0
+          ? body.threadId.trim()
+          : null;
+      let prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+      if (prompt.length > MAX_PROMPT_LENGTH) {
+        return appJsonError(
+          400,
+          "invalid_request",
+          `prompt must be at most ${MAX_PROMPT_LENGTH} characters`,
+        );
+      }
+
+      let taskId: string;
+      let taskChannel: string;
+
+      if (existingTaskId !== null) {
+        const thread = await ctx.board.thread(existingTaskId);
+        if (!thread.message.task) {
+          return appJsonError(
+            400,
+            "invalid_request",
+            `message ${existingTaskId} is not a task`,
+          );
+        }
+        if (!OPEN_TASK_STATES.has(thread.message.task.state)) {
+          return appJsonError(
+            409,
+            "task_not_open",
+            `task ${existingTaskId} is ${thread.message.task.state} and cannot be dispatched`,
+          );
+        }
+        taskId = thread.message.id;
+        taskChannel = thread.message.channel;
+        if (prompt.length === 0) {
+          prompt = thread.message.text.slice(0, MAX_PROMPT_LENGTH);
+        }
+      } else if (threadId !== null) {
+        const promoted = await ctx.board.tasks.create({ re: threadId });
+        taskId = promoted.task.id;
+        taskChannel = promoted.task.channel;
+        if (prompt.length === 0) {
+          prompt = promoted.task.text.slice(0, MAX_PROMPT_LENGTH);
+        }
+        await ctx.board.label(taskId, {
+          set: {
+            "factory.repo": repo,
+            "factory.role": role,
+          },
+        });
+      } else {
+        if (prompt.length === 0) {
+          return appJsonError(
+            400,
+            "invalid_request",
+            `prompt must be a non-empty string up to ${MAX_PROMPT_LENGTH} characters`,
+          );
+        }
+        const created = await ctx.board.tasks.create(channel, {
+          text: prompt,
+          labels: {
+            "factory.repo": repo,
+            "factory.role": role,
+            "factory.runner": runnerKind,
+            "factory.runner_mode": runnerMode,
+          },
+        });
+        taskId = created.task.id;
+        taskChannel = created.task.channel;
+      }
+
+      const nowMs = (ctx.now ?? Date.now)();
+      const createdAt = new Date(nowMs).toISOString();
+      const job: RunnerJob = {
+        id: `factory-${taskId}-${nowMs.toString(36)}`,
+        board: ctx.boardName,
         channel: taskChannel,
-        runner: runnerKind,
-        runnerMode,
-        dispatch,
-      },
-      dispatch.ok ? 201 : 502,
-    );
-  }
+        taskId,
+        claimEpoch: null,
+        claimToken: null,
+        repo,
+        prompt,
+        role,
+        createdAt,
+      };
 
-  return appJsonError(404, "not_found", `unknown factory route: ${subpath}`);
+      const activeRunner: Runner = ctx.resolveRunner(runnerKind, runnerMode);
+      const activeDispatch =
+        runnerKind === "sandbox" ||
+        (runnerKind === "local" && runnerMode === "push");
+
+      const preRunId =
+        activeRunner instanceof CloudflareSandboxRunner
+          ? activeRunner.sandboxNameFor(job.id)
+          : job.id;
+
+      if (activeDispatch) {
+        await ctx.board.label(taskId, {
+          set: {
+            "factory.dispatched": preRunId,
+            "factory.dispatched_at": createdAt,
+          },
+        });
+      }
+
+      let dispatch: RunnerDispatchResult;
+      try {
+        dispatch = await activeRunner.dispatch(job);
+      } catch (error) {
+        if (activeDispatch) {
+          await ctx.board
+            .label(taskId, {
+              unset: ["factory.dispatched", "factory.dispatched_at"],
+            })
+            .catch(() => {});
+        }
+        throw error;
+      }
+
+      if (activeDispatch) {
+        if (!dispatch.ok) {
+          await ctx.board
+            .label(taskId, {
+              unset: ["factory.dispatched", "factory.dispatched_at"],
+            })
+            .catch(() => {});
+        } else if (dispatch.runId !== preRunId) {
+          await ctx.board
+            .label(taskId, { set: { "factory.dispatched": dispatch.runId } })
+            .catch(() => {});
+        }
+      }
+
+      return appJson(
+        {
+          ok: dispatch.ok,
+          taskId,
+          channel: taskChannel,
+          runner: runnerKind,
+          runnerMode,
+          dispatch,
+        },
+        dispatch.ok ? 201 : 502,
+      );
+    }
+
+    return appJsonError(404, "not_found", `unknown factory route: ${subpath}`);
+  } catch (error) {
+    return mapAppError(error);
+  }
 }

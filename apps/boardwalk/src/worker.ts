@@ -53,6 +53,8 @@ export interface BoardwalkAppEnv extends BoardWorkerEnv {
   RUNNER_CF_ACCESS_CLIENT_ID?: string;
   /** Optional Cloudflare Access Service Token Client Secret for push runner requests. */
   RUNNER_CF_ACCESS_CLIENT_SECRET?: string;
+  /** Optional scoped board token passed exclusively to `@cloudflare/sandbox` containers (falls back to `BOARD_TOKEN` if unset). */
+  SANDBOX_BOARD_TOKEN?: string;
   /** Optional command executed inside `@cloudflare/sandbox` containers. */
   SANDBOX_AGENT_COMMAND?: string;
   /** Channel prefix for Swarm runs & task queues (defaults to `"swarm"`). */
@@ -191,7 +193,11 @@ function buildBindingsStatus(
  * - `scheduled()` running both retention GC and `reconcileSwarm`
  */
 export function createBoardwalkApp(options: BoardwalkAppOptions = {}): {
-  fetch: (request: Request, env: BoardwalkAppEnv) => Promise<Response>;
+  fetch: (
+    request: Request,
+    env: BoardwalkAppEnv,
+    ctx?: ExecutionContextLike,
+  ) => Promise<Response>;
   scheduled: (
     controller: ScheduledControllerLike,
     env: BoardwalkAppEnv,
@@ -237,6 +243,7 @@ export function createBoardwalkApp(options: BoardwalkAppOptions = {}): {
     kind: RunnerKind,
     mode: RunnerMode,
     baseUrl: string,
+    ctx?: ExecutionContextLike,
   ): Runner => {
     if (options.runnerFor) {
       return options.runnerFor(env, kind, mode, baseUrl);
@@ -252,8 +259,9 @@ export function createBoardwalkApp(options: BoardwalkAppOptions = {}): {
       return new CloudflareSandboxRunner({
         namespace: env.SANDBOX,
         boardUrl: baseUrl,
-        boardToken: env.BOARD_TOKEN,
+        boardToken: env.SANDBOX_BOARD_TOKEN?.trim() || env.BOARD_TOKEN,
         agentCommand: env.SANDBOX_AGENT_COMMAND,
+        ...(ctx ? { waitUntil: (promise) => ctx.waitUntil(promise) } : {}),
       });
     }
     if (mode === "push") {
@@ -266,20 +274,34 @@ export function createBoardwalkApp(options: BoardwalkAppOptions = {}): {
           "Local push runner requires RUNNER_PUSH_URL and RUNNER_PUSH_SECRET",
         );
       }
-      return new PushRunner({
-        pushUrl,
-        signingSecret,
-        cfAccessClientId: env.RUNNER_CF_ACCESS_CLIENT_ID,
-        cfAccessClientSecret: env.RUNNER_CF_ACCESS_CLIENT_SECRET,
-        fetch: options.pushFetch,
-        now: options.now,
-      });
+      try {
+        return new PushRunner({
+          pushUrl,
+          signingSecret,
+          cfAccessClientId: env.RUNNER_CF_ACCESS_CLIENT_ID,
+          cfAccessClientSecret: env.RUNNER_CF_ACCESS_CLIENT_SECRET,
+          fetch: options.pushFetch,
+          now: options.now,
+        });
+      } catch (error) {
+        return createUnconfiguredRunner(
+          "local",
+          "push",
+          error instanceof Error
+            ? error.message
+            : "invalid local push runner configuration",
+        );
+      }
     }
     return new PullQueueRunner();
   };
 
   return {
-    async fetch(request: Request, env: BoardwalkAppEnv): Promise<Response> {
+    async fetch(
+      request: Request,
+      env: BoardwalkAppEnv,
+      ctx?: ExecutionContextLike,
+    ): Promise<Response> {
       const parsed = new URL(request.url);
       const pathname = parsed.pathname;
       const baseUrl = resolveBaseUrl(env.BOARD_URL, parsed);
@@ -372,7 +394,7 @@ export function createBoardwalkApp(options: BoardwalkAppOptions = {}): {
           defaultRunnerKind,
           defaultRunnerMode,
           resolveRunner: (kind, mode) =>
-            resolveRunner(env, kind, mode, baseUrl),
+            resolveRunner(env, kind, mode, baseUrl, ctx),
           authenticate,
           now: options.now,
         });
@@ -394,7 +416,7 @@ export function createBoardwalkApp(options: BoardwalkAppOptions = {}): {
           defaultChannel: env.FACTORY_CHANNEL,
           bindings: buildBindingsStatus(env, options),
           resolveRunner: (kind, mode) =>
-            resolveRunner(env, kind, mode, baseUrl),
+            resolveRunner(env, kind, mode, baseUrl, ctx),
           authenticate,
           now: options.now,
         });
@@ -424,13 +446,15 @@ export function createBoardwalkApp(options: BoardwalkAppOptions = {}): {
         defaultRunnerKind,
         defaultRunnerMode,
         baseUrl,
+        ctx,
       );
 
       await reconcileSwarm(teamBoard, defaultRunner, {
         boardName,
         channelPrefix: env.SWARM_CHANNEL,
         now: options.now,
-        resolveRunner: (kind, mode) => resolveRunner(env, kind, mode, baseUrl),
+        resolveRunner: (kind, mode) =>
+          resolveRunner(env, kind, mode, baseUrl, ctx),
       });
     },
   };

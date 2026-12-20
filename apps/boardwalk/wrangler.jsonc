@@ -46,6 +46,7 @@
   },
   // Configure secrets via `wrangler secret put`:
   //   BOARD_TOKEN                    (required for CLI/agent bearer auth)
+  //   SANDBOX_BOARD_TOKEN            (optional scoped board token for @cloudflare/sandbox containers; falls back to BOARD_TOKEN)
   //   CF_ACCESS_TEAM_DOMAIN          (optional Cloudflare Access team domain)
   //   CF_ACCESS_AUD                  (optional Cloudflare Access application AUD)
   //   RUNNER_PUSH_SECRET             (required when RUNNER_MODE=push)

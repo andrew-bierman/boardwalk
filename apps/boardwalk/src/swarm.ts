@@ -10,6 +10,7 @@
  */
 import type { Board, MessageView, ThreadSummaryView } from "@vercel/board";
 import type { LayeredAuthenticator } from "boardwalk-cf";
+import { CloudflareSandboxRunner } from "./runners/sandbox.ts";
 import type {
   Runner,
   RunnerDispatchResult,
@@ -22,9 +23,13 @@ import {
   appJson,
   appJsonError,
   appMarkdown,
-  checkMutationGuards,
+  authorizeAppControl,
+  checkAppRequestGuards,
   escapeHtml,
+  isValidRepoIdentifier,
+  mapAppError,
   readBoundedJsonObject,
+  safeDecodeURIComponent,
   SECURITY_HEADERS,
 } from "./security.ts";
 
@@ -89,12 +94,15 @@ export interface ReconcileSwarmOptions {
   channelPrefix?: string;
   boardName?: string;
   now?: () => number;
+  /** Maximum age of an unclaimed `swarm.dispatched` label before recovery (default 5 min). */
+  dispatchTtlMs?: number;
   resolveRunner?: (kind: RunnerKind, mode: RunnerMode) => Runner;
 }
 
 export interface ReconcileSwarmResult {
   checkedRuns: number;
   dispatched: RunnerDispatchResult[];
+  recoveredDispatches: string[];
   stopped: string[];
   completed: string[];
   errors: string[];
@@ -102,10 +110,13 @@ export interface ReconcileSwarmResult {
 
 const DEFAULT_SWARM_PREFIX = "swarm";
 const DEFAULT_TIME_LIMIT_MINUTES = 60;
+const DEFAULT_DISPATCH_TTL_MS = 5 * 60_000;
 const MAX_TIME_LIMIT_MINUTES = 1_440;
 const MAX_AGENTS = 64;
 const MAX_GOAL_LENGTH = 4_000;
-const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const THREADS_PAGE_SIZE = 100;
+const TASKS_PAGE_SIZE = 200;
+const MAX_PAGES = 25;
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9_-]{1,40}$/;
 const STOP_ROUTE = /^\/api\/runs\/([^/]+)\/stop$/;
 const OPEN_TASK_STATES: ReadonlySet<string> = new Set([
@@ -113,6 +124,11 @@ const OPEN_TASK_STATES: ReadonlySet<string> = new Set([
   "claimed",
   "waiting",
   "blocked",
+]);
+const RECOVERABLE_RUNNER_STATUSES: ReadonlySet<string> = new Set([
+  "failed",
+  "stopped",
+  "unknown",
 ]);
 
 function normalizePrefix(raw: string | undefined): string {
@@ -266,19 +282,88 @@ function countTasksByState(
   return counts;
 }
 
+async function listAllRunThreads(
+  board: Board,
+  runsChannel: string,
+  statusFilter?: SwarmRunStatus,
+): Promise<ThreadSummaryView[]> {
+  const results: ThreadSummaryView[] = [];
+  const seen = new Set<string>();
+  let before: string | undefined;
+
+  for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
+    const page = await board.threads({
+      channel: runsChannel,
+      limit: THREADS_PAGE_SIZE,
+      ...(before !== undefined ? { before } : {}),
+      ...(statusFilter !== undefined
+        ? { label: { "swarm.status": statusFilter } }
+        : {}),
+    });
+    for (const thread of page.threads) {
+      if (!seen.has(thread.message.id)) {
+        seen.add(thread.message.id);
+        results.push(thread);
+      }
+    }
+    if (!page.older || page.threads.length === 0) break;
+    before = page.older;
+  }
+
+  return results;
+}
+
+async function listAllTasks(
+  board: Board,
+  channel: string,
+): Promise<ThreadSummaryView[]> {
+  const results: ThreadSummaryView[] = [];
+  const seen = new Set<string>();
+  let after: string | undefined;
+
+  for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
+    const page = await board.tasks.list({
+      channel,
+      state: "all",
+      limit: TASKS_PAGE_SIZE,
+      ...(after !== undefined ? { after } : {}),
+    });
+    let added = 0;
+    for (const item of page.tasks) {
+      if (!seen.has(item.message.id)) {
+        seen.add(item.message.id);
+        results.push(item);
+        added += 1;
+      }
+    }
+    if (page.tasks.length < TASKS_PAGE_SIZE || added === 0 || !page.cursor) {
+      break;
+    }
+    after = page.cursor;
+  }
+
+  return results;
+}
+
 export async function listSwarmRuns(
   board: Board,
   channelPrefix = DEFAULT_SWARM_PREFIX,
+  options?: {
+    statusFilter?: SwarmRunStatus;
+    prefetchedTasks?: readonly ThreadSummaryView[];
+  },
 ): Promise<SwarmRunView[]> {
   const prefix = normalizePrefix(channelPrefix);
   const runsChannel = `${prefix}/runs`;
-  const [threadsPage, tasksPage] = await Promise.all([
-    board.threads({ channel: runsChannel, limit: 100 }),
-    board.tasks.list({ channel: `${prefix}/`, state: "all", limit: 500 }),
+  const [threads, allTasks] = await Promise.all([
+    listAllRunThreads(board, runsChannel, options?.statusFilter),
+    options?.prefetchedTasks !== undefined
+      ? Promise.resolve(options.prefetchedTasks)
+      : listAllTasks(board, `${prefix}/`),
   ]);
 
   const tasksByChannel = new Map<string, ThreadSummaryView[]>();
-  for (const taskSummary of tasksPage.tasks) {
+  for (const taskSummary of allTasks) {
     const ch = taskSummary.message.channel;
     const list = tasksByChannel.get(ch) ?? [];
     list.push(taskSummary);
@@ -286,7 +371,7 @@ export async function listSwarmRuns(
   }
 
   const runs: SwarmRunView[] = [];
-  for (const summary of threadsPage.threads) {
+  for (const summary of threads) {
     const parsed = parseRunFromMessage(summary.message, prefix);
     if (!parsed) continue;
     const channelTasks = tasksByChannel.get(parsed.channel) ?? [];
@@ -299,11 +384,13 @@ export async function listSwarmRuns(
 }
 
 async function buildLiveSnapshot(board: Board, prefix: string) {
-  const [runs, tasksPage, eventsPage] = await Promise.all([
-    listSwarmRuns(board, prefix),
-    board.tasks.list({ channel: `${prefix}/`, state: "all", limit: 200 }),
+  const [allTasks, eventsPage] = await Promise.all([
+    listAllTasks(board, `${prefix}/`),
     board.poll({ channel: `${prefix}/`, last: 25 }),
   ]);
+  const runs = await listSwarmRuns(board, prefix, {
+    prefetchedTasks: allTasks,
+  });
 
   const tasksByState: Record<string, SwarmTaskItem[]> = {
     ready: [],
@@ -315,7 +402,7 @@ async function buildLiveSnapshot(board: Board, prefix: string) {
     canceled: [],
   };
 
-  for (const summary of tasksPage.tasks) {
+  for (const summary of allTasks) {
     const item = summarizeTaskView(summary);
     const bucket = tasksByState[item.state];
     if (bucket) {
@@ -358,10 +445,69 @@ function makeRunnerJob(
   };
 }
 
+function expectedRunIdFor(runner: Runner, job: RunnerJob): string {
+  if (runner instanceof CloudflareSandboxRunner) {
+    return runner.sandboxNameFor(job.id);
+  }
+  return job.id;
+}
+
 /**
- * Cron-callable reconciler: checks active runs in `${prefix}/runs`, stops runs
- * past their time limit, marks finished runs completed/failed, and dispatches
- * ready tasks to push or sandbox runners up to each run's `agents` limit.
+ * Stamps `swarm.dispatched` + `swarm.dispatched_at` on the task BEFORE invoking
+ * `runner.dispatch(job)` to eliminate double-dispatch races and allow immediate
+ * `stop` discovery while dispatch is in flight. Clears the labels if dispatch
+ * definitively fails (`ok: false` or throws).
+ */
+async function stampAndDispatchTask(
+  board: Board,
+  runner: Runner,
+  job: RunnerJob,
+  nowIso: string,
+): Promise<RunnerDispatchResult> {
+  const preRunId = expectedRunIdFor(runner, job);
+  await board.label(job.taskId, {
+    set: {
+      "swarm.dispatched": preRunId,
+      "swarm.dispatched_at": nowIso,
+    },
+  });
+
+  let dispatchRes: RunnerDispatchResult;
+  try {
+    dispatchRes = await runner.dispatch(job);
+  } catch (error) {
+    await board
+      .label(job.taskId, {
+        unset: ["swarm.dispatched", "swarm.dispatched_at"],
+      })
+      .catch(() => {});
+    throw error;
+  }
+
+  if (!dispatchRes.ok) {
+    await board
+      .label(job.taskId, {
+        unset: ["swarm.dispatched", "swarm.dispatched_at"],
+      })
+      .catch(() => {});
+    return dispatchRes;
+  }
+
+  if (dispatchRes.runId !== preRunId) {
+    await board
+      .label(job.taskId, {
+        set: { "swarm.dispatched": dispatchRes.runId },
+      })
+      .catch(() => {});
+  }
+  return dispatchRes;
+}
+
+/**
+ * Cron-callable reconciler: paginates active runs in `${prefix}/runs`, stops
+ * runs past their time limit, marks finished runs completed/failed, recovers
+ * stuck/expired dispatches, and dispatches ready tasks to push or sandbox
+ * runners up to each run's `agents` limit.
  */
 export async function reconcileSwarm(
   board: Board,
@@ -373,26 +519,26 @@ export async function reconcileSwarm(
   const now = options.now ?? Date.now;
   const nowMs = now();
   const nowIso = new Date(nowMs).toISOString();
+  const dispatchTtlMs = options.dispatchTtlMs ?? DEFAULT_DISPATCH_TTL_MS;
 
   const result: ReconcileSwarmResult = {
     checkedRuns: 0,
     dispatched: [],
+    recoveredDispatches: [],
     stopped: [],
     completed: [],
     errors: [],
   };
 
-  const runs = await listSwarmRuns(board, prefix);
-  for (const run of runs) {
+  const runningRuns = await listSwarmRuns(board, prefix, {
+    statusFilter: "running",
+  });
+
+  for (const run of runningRuns) {
     if (run.status !== "running") continue;
     result.checkedRuns += 1;
 
-    const runTasksPage = await board.tasks.list({
-      channel: run.channel,
-      state: "all",
-      limit: 200,
-    });
-    const runTasks = runTasksPage.tasks;
+    const runTasks = await listAllTasks(board, run.channel);
     const openTasks = runTasks.filter((t) =>
       OPEN_TASK_STATES.has(t.message.task?.state ?? ""),
     );
@@ -463,12 +609,55 @@ export async function reconcileSwarm(
       continue;
     }
 
-    const inFlightCount = runTasks.filter(
-      (t) =>
-        t.message.task?.state === "claimed" ||
-        (t.message.task?.state === "ready" &&
-          Boolean(t.message.labels["swarm.dispatched"])),
-    ).length;
+    // Recover stuck/expired dispatches on still-`ready` tasks before computing capacity.
+    const clearedTaskIds = new Set<string>();
+    for (const taskSummary of runTasks) {
+      if (taskSummary.message.task?.state !== "ready") continue;
+      const dispatchedId = taskSummary.message.labels["swarm.dispatched"];
+      if (!dispatchedId) continue;
+
+      const dispatchedAtRaw = taskSummary.message.labels["swarm.dispatched_at"];
+      const dispatchedAtMs = dispatchedAtRaw
+        ? Date.parse(dispatchedAtRaw)
+        : NaN;
+      const ttlExpired =
+        Number.isFinite(dispatchedAtMs) &&
+        nowMs - dispatchedAtMs >= dispatchTtlMs;
+
+      let statusRecoverable = false;
+      if (!ttlExpired) {
+        try {
+          const st = await activeRunner.status(dispatchedId);
+          statusRecoverable = RECOVERABLE_RUNNER_STATUSES.has(st.status);
+        } catch {
+          statusRecoverable = true;
+        }
+      }
+
+      if (ttlExpired || statusRecoverable) {
+        try {
+          await board.label(taskSummary.message.id, {
+            unset: ["swarm.dispatched", "swarm.dispatched_at"],
+          });
+          clearedTaskIds.add(taskSummary.message.id);
+          result.recoveredDispatches.push(taskSummary.message.id);
+        } catch (error) {
+          result.errors.push(
+            `recover(${taskSummary.message.id}): ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+    }
+
+    const inFlightCount = runTasks.filter((t) => {
+      const state = t.message.task?.state;
+      if (state === "claimed") return true;
+      return (
+        state === "ready" &&
+        Boolean(t.message.labels["swarm.dispatched"]) &&
+        !clearedTaskIds.has(t.message.id)
+      );
+    }).length;
 
     const capacity = Math.max(0, run.agents - inFlightCount);
     if (capacity === 0) continue;
@@ -477,20 +666,21 @@ export async function reconcileSwarm(
       .filter(
         (t) =>
           t.message.task?.state === "ready" &&
-          !t.message.labels["swarm.dispatched"],
+          (!t.message.labels["swarm.dispatched"] ||
+            clearedTaskIds.has(t.message.id)),
       )
       .slice(0, capacity);
 
     for (const taskSummary of readyUndispatched) {
       const job = makeRunnerJob(boardName, run, taskSummary.message, nowIso);
       try {
-        const dispatchRes = await activeRunner.dispatch(job);
+        const dispatchRes = await stampAndDispatchTask(
+          board,
+          activeRunner,
+          job,
+          nowIso,
+        );
         result.dispatched.push(dispatchRes);
-        if (dispatchRes.ok) {
-          await board.label(taskSummary.message.id, {
-            set: { "swarm.dispatched": dispatchRes.runId },
-          });
-        }
       } catch (error) {
         result.errors.push(
           `dispatch(${job.id}): ${error instanceof Error ? error.message : String(error)}`,
@@ -772,20 +962,21 @@ const formEl = document.getElementById("launch-form");
 const feedbackEl = document.getElementById("launch-feedback");
 
 const STATES = ["ready", "claimed", "waiting", "blocked", "completed", "failed", "canceled"];
+const MAX_FEED_ITEMS = 100;
 
 function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
 }
 
 function renderSnapshot(snap) {
-  if (statsEl) {
+  if (statsEl && snap.tasksByState !== undefined) {
     const byState = snap.tasksByState || {};
     statsEl.innerHTML = STATES.map((state) => {
       const count = Array.isArray(byState[state]) ? byState[state].length : 0;
       return '<div class="stat"><div class="stat-label">' + esc(state) + '</div><div class="stat-value">' + count + '</div></div>';
     }).join("");
   }
-  if (runsEl) {
+  if (runsEl && snap.runs !== undefined) {
     const runs = Array.isArray(snap.runs) ? snap.runs : [];
     if (runs.length === 0) {
       runsEl.innerHTML = '<tr><td colspan="7">No swarm runs yet — launch one above or join via /swarm/join.md.</td></tr>';
@@ -809,7 +1000,7 @@ function renderSnapshot(snap) {
     }
   }
   if (feedEl && Array.isArray(snap.recentEvents)) {
-    feedEl.innerHTML = snap.recentEvents.slice(-20).reverse().map((ev) =>
+    feedEl.innerHTML = snap.recentEvents.slice(-MAX_FEED_ITEMS).reverse().map((ev) =>
       '<div class="feed-item mono">' + esc(ev.kind || "event") + ' · ' + esc(ev.channel || "") + ' · ' + esc(ev.at || "") + '</div>'
     ).join("");
   }
@@ -819,8 +1010,8 @@ async function refreshRuns() {
   const res = await fetch("/swarm/api/runs", { headers: { accept: "application/json" } });
   if (!res.ok) return;
   const data = await res.json();
-  if (runsEl && Array.isArray(data.runs)) {
-    renderSnapshot({ runs: data.runs, tasksByState: {} });
+  if (Array.isArray(data.runs)) {
+    renderSnapshot({ runs: data.runs });
   }
 }
 
@@ -859,7 +1050,10 @@ if (formEl) {
         ? "Launched run " + (data.run?.slug || "")
         : "Launch failed: " + (data.error?.message || res.status);
     }
-    if (res.ok) formEl.reset();
+    if (res.ok) {
+      formEl.reset();
+      await refreshRuns();
+    }
   });
 }
 
@@ -876,6 +1070,9 @@ source.addEventListener("board", (ev) => {
     div.className = "feed-item mono";
     div.textContent = (item.kind || "event") + " · " + (item.channel || "") + " · " + (item.at || "");
     feedEl.prepend(div);
+    while (feedEl.children.length > MAX_FEED_ITEMS) {
+      feedEl.lastElementChild?.remove();
+    }
   } catch {}
 });
 source.onerror = () => {
@@ -885,7 +1082,8 @@ source.onerror = () => {
 
 /**
  * Handles all `/swarm` and `/swarm/*` HTTP requests (fail-closed behind
- * layered auth, with same-origin CSRF protection on cookie mutations).
+ * layered auth, `manage` at `*` authorization, and same-origin CSRF protection
+ * on non-bearer mutations).
  */
 export async function handleSwarmRequest(
   request: Request,
@@ -899,9 +1097,14 @@ export async function handleSwarmRequest(
     return authResult;
   }
 
-  const guardDenied = checkMutationGuards(request);
+  const guardDenied = checkAppRequestGuards(request, authResult);
   if (guardDenied !== null) {
     return guardDenied;
+  }
+
+  const authzDenied = await authorizeAppControl(request, ctx.board);
+  if (authzDenied !== null) {
+    return authzDenied;
   }
 
   const url = new URL(request.url);
@@ -919,392 +1122,404 @@ export async function handleSwarmRequest(
   const now = ctx.now ?? Date.now;
   const reading = request.method === "GET" || request.method === "HEAD";
 
-  // GET /swarm, /swarm/, /swarm/live
-  if (subpath === "/" || subpath === "/live" || subpath === "/live/") {
-    if (!reading) {
-      return appJsonError(405, "method_not_allowed", "method not allowed", {
-        allow: "GET, HEAD",
-      });
-    }
-    const html = renderSwarmLiveHtml({
-      boardName: ctx.boardName,
-      channelPrefix: prefix,
-      defaultRunnerKind: ctx.defaultRunnerKind,
-      defaultRunnerMode: ctx.defaultRunnerMode,
-    });
-    return appHtml(html, 200, request.method === "HEAD");
-  }
-
-  // GET /swarm/live.js
-  if (subpath === "/live.js") {
-    if (!reading) {
-      return appJsonError(405, "method_not_allowed", "method not allowed", {
-        allow: "GET, HEAD",
-      });
-    }
-    return new Response(
-      request.method === "HEAD" ? null : SWARM_LIVE_CLIENT_JS,
-      {
-        status: 200,
-        headers: {
-          ...SECURITY_HEADERS,
-          "content-type": "text/javascript; charset=utf-8",
-        },
-      },
-    );
-  }
-
-  // GET /swarm/join.md
-  if (subpath === "/join.md") {
-    if (!reading) {
-      return appJsonError(405, "method_not_allowed", "method not allowed", {
-        allow: "GET, HEAD",
-      });
-    }
-    const md = renderSwarmJoinMarkdown({
-      boardUrl: ctx.boardUrl,
-      boardName: ctx.boardName,
-      channelPrefix: prefix,
-    });
-    return appMarkdown(md, 200, request.method === "HEAD");
-  }
-
-  // GET /swarm/api/runs & POST /swarm/api/runs
-  if (subpath === "/api/runs" || subpath === "/api/runs/") {
-    if (request.method === "GET") {
-      const runs = await listSwarmRuns(ctx.board, prefix);
-      return appJson({ runs });
-    }
-    if (request.method === "POST") {
-      const bodyResult = await readBoundedJsonObject(request);
-      if (!bodyResult.ok) return bodyResult.response;
-      const body = bodyResult.value;
-
-      const repo = typeof body.repo === "string" ? body.repo.trim() : "";
-      if (!REPO_PATTERN.test(repo)) {
-        return appJsonError(
-          400,
-          "invalid_request",
-          "repo must be in owner/repo format",
-        );
-      }
-
-      const goal = typeof body.goal === "string" ? body.goal.trim() : "";
-      if (goal.length === 0 || goal.length > MAX_GOAL_LENGTH) {
-        return appJsonError(
-          400,
-          "invalid_request",
-          `goal must be a non-empty string up to ${MAX_GOAL_LENGTH} characters`,
-        );
-      }
-
-      const scenarioRaw = body.scenario ?? "pipeline";
-      if (scenarioRaw !== "pipeline" && scenarioRaw !== "review") {
-        return appJsonError(
-          400,
-          "invalid_request",
-          'scenario must be "pipeline" or "review"',
-        );
-      }
-      const scenario: SwarmScenario = scenarioRaw;
-
-      const agentsRaw = body.agents ?? 2;
-      if (
-        typeof agentsRaw !== "number" ||
-        !Number.isInteger(agentsRaw) ||
-        agentsRaw < 1 ||
-        agentsRaw > MAX_AGENTS
-      ) {
-        return appJsonError(
-          400,
-          "invalid_request",
-          `agents must be an integer between 1 and ${MAX_AGENTS}`,
-        );
-      }
-
-      const runnerRaw = body.runner ?? ctx.defaultRunnerKind;
-      if (runnerRaw !== "local" && runnerRaw !== "sandbox") {
-        return appJsonError(
-          400,
-          "invalid_request",
-          'runner must be "local" or "sandbox"',
-        );
-      }
-      const runnerKind: RunnerKind = runnerRaw;
-
-      const runnerModeRaw =
-        body.runnerMode ??
-        (runnerKind === "sandbox" ? "push" : ctx.defaultRunnerMode);
-      if (runnerModeRaw !== "pull" && runnerModeRaw !== "push") {
-        return appJsonError(
-          400,
-          "invalid_request",
-          'runnerMode must be "pull" or "push"',
-        );
-      }
-      const runnerMode: RunnerMode =
-        runnerKind === "sandbox" ? "push" : runnerModeRaw;
-
-      const timeLimitRaw = body.timeLimitMinutes ?? DEFAULT_TIME_LIMIT_MINUTES;
-      if (
-        typeof timeLimitRaw !== "number" ||
-        !Number.isInteger(timeLimitRaw) ||
-        timeLimitRaw < 1 ||
-        timeLimitRaw > MAX_TIME_LIMIT_MINUTES
-      ) {
-        return appJsonError(
-          400,
-          "invalid_request",
-          `timeLimitMinutes must be an integer between 1 and ${MAX_TIME_LIMIT_MINUTES}`,
-        );
-      }
-
-      const nowMs = now();
-      const createdAt = new Date(nowMs).toISOString();
-      const slug = generateRunSlug(nowMs);
-      const runChannel = `${prefix}/${slug}`;
-      const runsChannel = `${prefix}/runs`;
-
-      const runConfigPayload = {
-        slug,
-        channel: runChannel,
-        repo,
-        goal,
-        scenario,
-        agents: agentsRaw,
-        runner: runnerKind,
-        runnerMode,
-        status: "running" as const,
-        createdAt,
-        timeLimitMinutes: timeLimitRaw,
-        startedBy: authResult.handle,
-      };
-
-      const runThread = await ctx.board.post(runsChannel, {
-        text: JSON.stringify(runConfigPayload, null, 2),
-        labels: {
-          "swarm.run": slug,
-          "swarm.status": "running",
-          "swarm.scenario": scenario,
-          "swarm.runner": runnerKind,
-          "swarm.runner_mode": runnerMode,
-          "swarm.repo": repo,
-        },
-      });
-
-      const createdTasks: MessageView[] = [];
-      if (scenario === "pipeline") {
-        const plan = await ctx.board.tasks.create(runChannel, {
-          text: `Plan swarm run \`${slug}\` for \`${repo}\`:\n\n${goal}`,
-          labels: {
-            "swarm.run": slug,
-            "swarm.role": "plan",
-            "swarm.repo": repo,
-          },
+  try {
+    // GET /swarm, /swarm/, /swarm/live
+    if (subpath === "/" || subpath === "/live" || subpath === "/live/") {
+      if (!reading) {
+        return appJsonError(405, "method_not_allowed", "method not allowed", {
+          allow: "GET, HEAD",
         });
-        createdTasks.push(plan.task);
-      } else {
-        const batch = await ctx.board.tasks.createMany(runChannel, [
-          {
-            key: "find",
-            text: `Review repository \`${repo}\` for goal:\n\n${goal}`,
-            labels: {
-              "swarm.run": slug,
-              "swarm.role": "find",
-              "swarm.repo": repo,
-            },
-          },
-          {
-            key: "report",
-            needs: [{ key: "find" }],
-            text: `Synthesize final review report for \`${repo}\` (${slug}).`,
-            labels: {
-              "swarm.run": slug,
-              "swarm.role": "report",
-              "swarm.repo": repo,
-            },
-          },
-        ]);
-        createdTasks.push(...batch);
       }
+      const html = renderSwarmLiveHtml({
+        boardName: ctx.boardName,
+        channelPrefix: prefix,
+        defaultRunnerKind: ctx.defaultRunnerKind,
+        defaultRunnerMode: ctx.defaultRunnerMode,
+      });
+      return appHtml(html, 200, request.method === "HEAD");
+    }
 
-      const runRecord: SwarmRunRecord = {
-        ...runConfigPayload,
-        threadId: runThread.id,
-      };
-
-      const dispatches: RunnerDispatchResult[] = [];
-      if (shouldActivelyDispatch(runnerKind, runnerMode)) {
-        const activeRunner = ctx.resolveRunner(runnerKind, runnerMode);
-        const readyTasks = createdTasks
-          .filter((task) => task.task?.state === "ready")
-          .slice(0, agentsRaw);
-        for (const task of readyTasks) {
-          const job = makeRunnerJob(ctx.boardName, runRecord, task, createdAt);
-          const dispatchRes = await activeRunner.dispatch(job);
-          dispatches.push(dispatchRes);
-          if (dispatchRes.ok) {
-            await ctx.board.label(task.id, {
-              set: { "swarm.dispatched": dispatchRes.runId },
-            });
-          }
-        }
+    // GET /swarm/live.js
+    if (subpath === "/live.js") {
+      if (!reading) {
+        return appJsonError(405, "method_not_allowed", "method not allowed", {
+          allow: "GET, HEAD",
+        });
       }
-
-      return appJson(
+      return new Response(
+        request.method === "HEAD" ? null : SWARM_LIVE_CLIENT_JS,
         {
-          run: runRecord,
-          tasks: createdTasks.map((t) => ({
-            id: t.id,
-            channel: t.channel,
-            state: t.task?.state ?? "ready",
-            role: t.labels["swarm.role"] ?? "work",
-          })),
-          dispatches,
+          status: 200,
+          headers: {
+            ...SECURITY_HEADERS,
+            "content-type": "text/javascript; charset=utf-8",
+          },
         },
-        201,
       );
     }
 
-    return appJsonError(405, "method_not_allowed", "method not allowed", {
-      allow: "GET, POST",
-    });
-  }
-
-  // POST /swarm/api/runs/:slug/stop
-  const stopMatch = STOP_ROUTE.exec(subpath);
-  if (stopMatch) {
-    if (request.method !== "POST") {
-      return appJsonError(405, "method_not_allowed", "method not allowed", {
-        allow: "POST",
-      });
-    }
-    const slug = decodeURIComponent(stopMatch[1]!);
-    if (!SLUG_PATTERN.test(slug)) {
-      return appJsonError(400, "invalid_request", "invalid run slug");
-    }
-
-    const runs = await listSwarmRuns(ctx.board, prefix);
-    const target = runs.find((r) => r.slug === slug);
-    if (!target) {
-      return appJsonError(404, "run_not_found", `swarm run not found: ${slug}`);
-    }
-
-    await ctx.board.label(target.threadId, {
-      set: { "swarm.status": "stopped" },
-    });
-
-    const tasksPage = await ctx.board.tasks.list({
-      channel: target.channel,
-      state: "all",
-      limit: 200,
-    });
-    const activeRunner = ctx.resolveRunner(target.runner, target.runnerMode);
-    const canceledTasks: string[] = [];
-
-    for (const summary of tasksPage.tasks) {
-      const state = summary.message.task?.state ?? "";
-      if (!OPEN_TASK_STATES.has(state)) continue;
-      await ctx.board.tasks
-        .cancel(
-          summary.message.id,
-          `swarm run ${slug} stopped by ${authResult.handle}`,
-        )
-        .catch(() => {});
-      canceledTasks.push(summary.message.id);
-      const dispatchedId = summary.message.labels["swarm.dispatched"];
-      if (dispatchedId) {
-        await activeRunner.stop(dispatchedId).catch(() => {});
+    // GET /swarm/join.md
+    if (subpath === "/join.md") {
+      if (!reading) {
+        return appJsonError(405, "method_not_allowed", "method not allowed", {
+          allow: "GET, HEAD",
+        });
       }
-    }
-
-    await ctx.board
-      .reply(
-        target.threadId,
-        `Swarm run \`${slug}\` stopped by ${authResult.handle} (${canceledTasks.length} open task(s) canceled).`,
-      )
-      .catch(() => {});
-
-    return appJson({
-      ok: true,
-      slug,
-      status: "stopped",
-      canceledTasks,
-    });
-  }
-
-  // GET /swarm/api/live (Server-Sent Events)
-  if (subpath === "/api/live" || subpath === "/api/live/") {
-    if (request.method !== "GET") {
-      return appJsonError(405, "method_not_allowed", "method not allowed", {
-        allow: "GET",
+      const md = renderSwarmJoinMarkdown({
+        boardUrl: ctx.boardUrl,
+        boardName: ctx.boardName,
+        channelPrefix: prefix,
       });
+      return appMarkdown(md, 200, request.method === "HEAD");
     }
 
-    const once = url.searchParams.get("once") === "1";
-    const { snapshot, cursor } = await buildLiveSnapshot(ctx.board, prefix);
-    const encoder = new TextEncoder();
-    const streamAbort = new AbortController();
+    // GET /swarm/api/runs & POST /swarm/api/runs
+    if (subpath === "/api/runs" || subpath === "/api/runs/") {
+      if (request.method === "GET") {
+        const runs = await listSwarmRuns(ctx.board, prefix);
+        return appJson({ runs });
+      }
+      if (request.method === "POST") {
+        const bodyResult = await readBoundedJsonObject(request);
+        if (!bodyResult.ok) return bodyResult.response;
+        const body = bodyResult.value;
 
-    const onRequestAbort = () => streamAbort.abort();
-    if (request.signal.aborted) {
-      streamAbort.abort();
-    } else {
-      request.signal.addEventListener("abort", onRequestAbort, { once: true });
-    }
-
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        const sendEvent = (eventName: string, data: unknown) => {
-          if (streamAbort.signal.aborted) return;
-          const chunk = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
-          controller.enqueue(encoder.encode(chunk));
-        };
-
-        sendEvent("snapshot", snapshot);
-        if (once || streamAbort.signal.aborted) {
-          request.signal.removeEventListener("abort", onRequestAbort);
-          controller.close();
-          return;
+        const repo = typeof body.repo === "string" ? body.repo.trim() : "";
+        if (!isValidRepoIdentifier(repo)) {
+          return appJsonError(
+            400,
+            "invalid_request",
+            "repo must be a valid owner/repo identifier",
+          );
         }
 
-        void (async () => {
-          try {
-            for await (const ev of ctx.board.events(
-              { channel: `${prefix}/`, after: cursor },
-              { signal: streamAbort.signal },
-            )) {
-              if (streamAbort.signal.aborted) break;
-              sendEvent("board", ev);
-            }
-          } catch {
-            // Stream aborted or disconnected cleanly.
-          } finally {
-            request.signal.removeEventListener("abort", onRequestAbort);
-            try {
-              controller.close();
-            } catch {
-              // Already closed or errored by cancellation.
-            }
+        const goal = typeof body.goal === "string" ? body.goal.trim() : "";
+        if (goal.length === 0 || goal.length > MAX_GOAL_LENGTH) {
+          return appJsonError(
+            400,
+            "invalid_request",
+            `goal must be a non-empty string up to ${MAX_GOAL_LENGTH} characters`,
+          );
+        }
+
+        const scenarioRaw = body.scenario ?? "pipeline";
+        if (scenarioRaw !== "pipeline" && scenarioRaw !== "review") {
+          return appJsonError(
+            400,
+            "invalid_request",
+            'scenario must be "pipeline" or "review"',
+          );
+        }
+        const scenario: SwarmScenario = scenarioRaw;
+
+        const agentsRaw = body.agents ?? 2;
+        if (
+          typeof agentsRaw !== "number" ||
+          !Number.isInteger(agentsRaw) ||
+          agentsRaw < 1 ||
+          agentsRaw > MAX_AGENTS
+        ) {
+          return appJsonError(
+            400,
+            "invalid_request",
+            `agents must be an integer between 1 and ${MAX_AGENTS}`,
+          );
+        }
+
+        const runnerRaw = body.runner ?? ctx.defaultRunnerKind;
+        if (runnerRaw !== "local" && runnerRaw !== "sandbox") {
+          return appJsonError(
+            400,
+            "invalid_request",
+            'runner must be "local" or "sandbox"',
+          );
+        }
+        const runnerKind: RunnerKind = runnerRaw;
+
+        const runnerModeRaw =
+          body.runnerMode ??
+          (runnerKind === "sandbox" ? "push" : ctx.defaultRunnerMode);
+        if (runnerModeRaw !== "pull" && runnerModeRaw !== "push") {
+          return appJsonError(
+            400,
+            "invalid_request",
+            'runnerMode must be "pull" or "push"',
+          );
+        }
+        const runnerMode: RunnerMode =
+          runnerKind === "sandbox" ? "push" : runnerModeRaw;
+
+        const timeLimitRaw =
+          body.timeLimitMinutes ?? DEFAULT_TIME_LIMIT_MINUTES;
+        if (
+          typeof timeLimitRaw !== "number" ||
+          !Number.isInteger(timeLimitRaw) ||
+          timeLimitRaw < 1 ||
+          timeLimitRaw > MAX_TIME_LIMIT_MINUTES
+        ) {
+          return appJsonError(
+            400,
+            "invalid_request",
+            `timeLimitMinutes must be an integer between 1 and ${MAX_TIME_LIMIT_MINUTES}`,
+          );
+        }
+
+        const nowMs = now();
+        const createdAt = new Date(nowMs).toISOString();
+        const slug = generateRunSlug(nowMs);
+        const runChannel = `${prefix}/${slug}`;
+        const runsChannel = `${prefix}/runs`;
+
+        const runConfigPayload = {
+          slug,
+          channel: runChannel,
+          repo,
+          goal,
+          scenario,
+          agents: agentsRaw,
+          runner: runnerKind,
+          runnerMode,
+          status: "running" as const,
+          createdAt,
+          timeLimitMinutes: timeLimitRaw,
+          startedBy: authResult.handle,
+        };
+
+        const runThread = await ctx.board.post(runsChannel, {
+          text: JSON.stringify(runConfigPayload, null, 2),
+          labels: {
+            "swarm.run": slug,
+            "swarm.status": "running",
+            "swarm.scenario": scenario,
+            "swarm.runner": runnerKind,
+            "swarm.runner_mode": runnerMode,
+            "swarm.repo": repo,
+          },
+        });
+
+        const createdTasks: MessageView[] = [];
+        if (scenario === "pipeline") {
+          const plan = await ctx.board.tasks.create(runChannel, {
+            text: `Plan swarm run \`${slug}\` for \`${repo}\`:\n\n${goal}`,
+            labels: {
+              "swarm.run": slug,
+              "swarm.role": "plan",
+              "swarm.repo": repo,
+            },
+          });
+          createdTasks.push(plan.task);
+        } else {
+          const batch = await ctx.board.tasks.createMany(runChannel, [
+            {
+              key: "find",
+              text: `Review repository \`${repo}\` for goal:\n\n${goal}`,
+              labels: {
+                "swarm.run": slug,
+                "swarm.role": "find",
+                "swarm.repo": repo,
+              },
+            },
+            {
+              key: "report",
+              needs: [{ key: "find" }],
+              text: `Synthesize final review report for \`${repo}\` (${slug}).`,
+              labels: {
+                "swarm.run": slug,
+                "swarm.role": "report",
+                "swarm.repo": repo,
+              },
+            },
+          ]);
+          createdTasks.push(...batch);
+        }
+
+        const runRecord: SwarmRunRecord = {
+          ...runConfigPayload,
+          threadId: runThread.id,
+        };
+
+        const dispatches: RunnerDispatchResult[] = [];
+        if (shouldActivelyDispatch(runnerKind, runnerMode)) {
+          const activeRunner = ctx.resolveRunner(runnerKind, runnerMode);
+          const readyTasks = createdTasks
+            .filter((task) => task.task?.state === "ready")
+            .slice(0, agentsRaw);
+          for (const task of readyTasks) {
+            const job = makeRunnerJob(
+              ctx.boardName,
+              runRecord,
+              task,
+              createdAt,
+            );
+            const dispatchRes = await stampAndDispatchTask(
+              ctx.board,
+              activeRunner,
+              job,
+              createdAt,
+            );
+            dispatches.push(dispatchRes);
           }
-        })();
-      },
-      cancel() {
+        }
+
+        return appJson(
+          {
+            run: runRecord,
+            tasks: createdTasks.map((t) => ({
+              id: t.id,
+              channel: t.channel,
+              state: t.task?.state ?? "ready",
+              role: t.labels["swarm.role"] ?? "work",
+            })),
+            dispatches,
+          },
+          201,
+        );
+      }
+
+      return appJsonError(405, "method_not_allowed", "method not allowed", {
+        allow: "GET, POST",
+      });
+    }
+
+    // POST /swarm/api/runs/:slug/stop
+    const stopMatch = STOP_ROUTE.exec(subpath);
+    if (stopMatch) {
+      if (request.method !== "POST") {
+        return appJsonError(405, "method_not_allowed", "method not allowed", {
+          allow: "POST",
+        });
+      }
+      const slug = safeDecodeURIComponent(stopMatch[1]!);
+      if (slug === null || !SLUG_PATTERN.test(slug)) {
+        return appJsonError(400, "invalid_request", "invalid run slug");
+      }
+
+      const runs = await listSwarmRuns(ctx.board, prefix);
+      const target = runs.find((r) => r.slug === slug);
+      if (!target) {
+        return appJsonError(
+          404,
+          "run_not_found",
+          `swarm run not found: ${slug}`,
+        );
+      }
+
+      await ctx.board.label(target.threadId, {
+        set: { "swarm.status": "stopped" },
+      });
+
+      const runTasks = await listAllTasks(ctx.board, target.channel);
+      const activeRunner = ctx.resolveRunner(target.runner, target.runnerMode);
+      const canceledTasks: string[] = [];
+
+      for (const summary of runTasks) {
+        const state = summary.message.task?.state ?? "";
+        if (!OPEN_TASK_STATES.has(state)) continue;
+        await ctx.board.tasks
+          .cancel(
+            summary.message.id,
+            `swarm run ${slug} stopped by ${authResult.handle}`,
+          )
+          .catch(() => {});
+        canceledTasks.push(summary.message.id);
+        const dispatchedId = summary.message.labels["swarm.dispatched"];
+        if (dispatchedId) {
+          await activeRunner.stop(dispatchedId).catch(() => {});
+        }
+      }
+
+      await ctx.board
+        .reply(
+          target.threadId,
+          `Swarm run \`${slug}\` stopped by ${authResult.handle} (${canceledTasks.length} open task(s) canceled).`,
+        )
+        .catch(() => {});
+
+      return appJson({
+        ok: true,
+        slug,
+        status: "stopped",
+        canceledTasks,
+      });
+    }
+
+    // GET /swarm/api/live (Server-Sent Events)
+    if (subpath === "/api/live" || subpath === "/api/live/") {
+      if (request.method !== "GET") {
+        return appJsonError(405, "method_not_allowed", "method not allowed", {
+          allow: "GET",
+        });
+      }
+
+      const once = url.searchParams.get("once") === "1";
+      const { snapshot, cursor } = await buildLiveSnapshot(ctx.board, prefix);
+      const encoder = new TextEncoder();
+      const streamAbort = new AbortController();
+
+      const onRequestAbort = () => streamAbort.abort();
+      if (request.signal.aborted) {
         streamAbort.abort();
-        request.signal.removeEventListener("abort", onRequestAbort);
-      },
-    });
+      } else {
+        request.signal.addEventListener("abort", onRequestAbort, {
+          once: true,
+        });
+      }
 
-    return new Response(stream, {
-      status: 200,
-      headers: {
-        "content-type": "text/event-stream; charset=utf-8",
-        "cache-control": "no-cache, no-transform",
-        "x-content-type-options": "nosniff",
-        "referrer-policy": "no-referrer",
-      },
-    });
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const sendEvent = (eventName: string, data: unknown) => {
+            if (streamAbort.signal.aborted) return;
+            const chunk = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
+            controller.enqueue(encoder.encode(chunk));
+          };
+
+          sendEvent("snapshot", snapshot);
+          if (once || streamAbort.signal.aborted) {
+            request.signal.removeEventListener("abort", onRequestAbort);
+            controller.close();
+            return;
+          }
+
+          void (async () => {
+            try {
+              for await (const ev of ctx.board.events(
+                { channel: `${prefix}/`, after: cursor },
+                { signal: streamAbort.signal },
+              )) {
+                if (streamAbort.signal.aborted) break;
+                sendEvent("board", ev);
+              }
+            } catch {
+              // Stream aborted or disconnected cleanly.
+            } finally {
+              request.signal.removeEventListener("abort", onRequestAbort);
+              try {
+                controller.close();
+              } catch {
+                // Already closed or errored by cancellation.
+              }
+            }
+          })();
+        },
+        cancel() {
+          streamAbort.abort();
+          request.signal.removeEventListener("abort", onRequestAbort);
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          "x-content-type-options": "nosniff",
+          "referrer-policy": "no-referrer",
+        },
+      });
+    }
+
+    return appJsonError(404, "not_found", `unknown swarm route: ${subpath}`);
+  } catch (error) {
+    return mapAppError(error);
   }
-
-  return appJsonError(404, "not_found", `unknown swarm route: ${subpath}`);
 }
