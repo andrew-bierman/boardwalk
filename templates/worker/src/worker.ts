@@ -2,7 +2,6 @@
 // Cloudflare Worker template. Kept separate from index.ts (which re-exports
 // BoardBackendDO from cloudflare:workers) so Bun tests can exercise the exact
 // same fetch handler in-process.
-import { createHash, timingSafeEqual } from "node:crypto";
 import { board, type CallerRequest } from "@vercel/board";
 // The package's own source while running in-repo tests/receipts. Once
 // installed from npm, replace this relative import with:
@@ -20,12 +19,22 @@ export interface WorkerEnv {
 
 const DEFAULT_BOARD_NAME = "general";
 const BEARER_SCHEME = /^bearer\s+(.+)$/i;
+const encoder = new TextEncoder();
 
-const sha256 = (value: string): Buffer =>
-  createHash("sha256").update(value, "utf8").digest();
+const sha256 = async (value: string): Promise<Uint8Array> =>
+  new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value)));
+
+const constantTimeEqual = (a: Uint8Array, b: Uint8Array): boolean => {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  }
+  return diff === 0;
+};
 
 /** Extracts a bearer token from an Authorization header with case-insensitive scheme matching. */
-export const extractBearerToken = (header: string | null): string | null => {
+const extractBearerToken = (header: string | null): string | null => {
   if (!header) return null;
   const match = BEARER_SCHEME.exec(header.trim());
   if (!match) return null;
@@ -38,30 +47,38 @@ export const extractBearerToken = (header: string | null): string | null => {
  * SHA-256 digests so token length is never leaked. Fails closed when the
  * configured secret is missing or blank.
  */
-export const verifyBearerToken = (
+const verifyBearerToken = async (
   header: string | null,
   expected: string | undefined,
-): boolean => {
-  if (!expected || expected.trim().length === 0) return false;
+): Promise<boolean> => {
+  const expectedToken = expected?.trim();
+  if (!expectedToken) return false;
   const presented = extractBearerToken(header);
   if (!presented) return false;
-  return timingSafeEqual(sha256(presented), sha256(expected));
+  const [presentedDigest, expectedDigest] = await Promise.all([
+    sha256(presented),
+    sha256(expectedToken),
+  ]);
+  return constantTimeEqual(presentedDigest, expectedDigest);
 };
 
 /** Resolves the Durable Object board name from BOARD_NAME, defaulting to "general". */
-export const resolveBoardName = (raw: string | undefined): string => {
+const resolveBoardName = (raw: string | undefined): string => {
   const trimmed = raw?.trim();
   return trimmed && trimmed.length > 0 ? trimmed : DEFAULT_BOARD_NAME;
 };
 
 /** Per-request shared-token verifier bound to that request's BOARD_TOKEN secret. */
-export const createAuthenticator =
+const createAuthenticator =
   (expectedToken: string | undefined) =>
-  (
+  async (
     request: CallerRequest,
-  ): { id: string; kind: "person"; handle: string } | Response => {
+  ): Promise<{ id: string; kind: "person"; handle: string } | Response> => {
     if (
-      !verifyBearerToken(request.headers.get("authorization"), expectedToken)
+      !(await verifyBearerToken(
+        request.headers.get("authorization"),
+        expectedToken,
+      ))
     ) {
       return new Response("unauthorized", {
         status: 401,

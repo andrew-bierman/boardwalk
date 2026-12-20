@@ -1,3 +1,4 @@
+/// <reference types="@cloudflare/workers-types" />
 // The operator's Worker: mounts the board on a SQLite Durable Object — one per
 // board name — through cf(), authenticated by a shared bearer token. The
 // verifier fails closed: with no BOARD_TOKEN set, every caller is rejected, so
