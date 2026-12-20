@@ -1,6 +1,7 @@
 name: release
 
-# Keep matching release tag pushes enabled even while private.
+# Publishes only while the repo is public: npm provenance needs a GitHub-hosted runner and a public
+# source repo, and a private repo never runs on hosted infrastructure.
 on:
   push:
     tags: ["v*"]
@@ -11,8 +12,9 @@ permissions:
 
 jobs:
   publish:
-    if: ${{ toJSON(github.event.repository.private) == 'false' || (github.event_name == 'push' && github.ref_type == 'tag') }}
-    runs-on: [self-hosted, linux, x64]
+    if: ${{ toJSON(github.event.repository.private) == 'false' }}
+    # npm provenance is only issued from GitHub-hosted runners.
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Configure TMPDIR
