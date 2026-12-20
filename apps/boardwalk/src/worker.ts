@@ -10,6 +10,7 @@
 import { board, type Board } from "@vercel/board";
 import {
   blobPrefixForId,
+  boardUrlRequired,
   cf,
   createBoardWorker,
   createLayeredAuthenticator,
@@ -302,6 +303,9 @@ export function createBoardwalkApp(options: BoardwalkAppOptions = {}): {
       env: BoardwalkAppEnv,
       ctx?: ExecutionContextLike,
     ): Promise<Response> {
+      // The app's own routes build board() with this URL, so they refuse without it too.
+      const refused = boardUrlRequired(env.BOARD_URL);
+      if (refused) return refused;
       const parsed = new URL(request.url);
       const pathname = parsed.pathname;
       const baseUrl = resolveBaseUrl(env.BOARD_URL, parsed);

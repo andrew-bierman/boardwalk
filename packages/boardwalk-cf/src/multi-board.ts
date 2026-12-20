@@ -202,6 +202,30 @@ function jsonError(error: unknown): Response {
   );
 }
 
+/**
+ * A production Worker must know the URL people reach it at: Board checks token audiences against it,
+ * and a request's Host is its sender's to choose. Without `BOARD_URL` every request fails closed
+ * here, naming the var, rather than inside Board with advice that fits `board()` callers.
+ */
+export function boardUrlRequired(
+  boardUrl: string | undefined,
+): Response | null {
+  if (boardUrl?.trim()) return null;
+  if (typeof process === "undefined" || process.env.NODE_ENV !== "production") {
+    return null;
+  }
+  return Response.json(
+    {
+      error: {
+        code: "board_url_required",
+        message: "set the BOARD_URL var to the URL people reach this Worker at",
+        hint: 'wrangler.jsonc: "vars": { "BOARD_URL": "https://<your-worker>.workers.dev" }',
+      },
+    },
+    { status: 500 },
+  );
+}
+
 function directoryNotConfigured(): Response {
   return Response.json(
     {
@@ -678,6 +702,8 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
 
   return {
     async fetch(request: Request, env: BoardWorkerEnv): Promise<Response> {
+      const refused = boardUrlRequired(env.BOARD_URL);
+      if (refused) return refused;
       const parsed = new URL(request.url);
       const baseUrl = resolveBaseUrl(env.BOARD_URL, parsed);
       const authenticate = createLayeredAuthenticator({

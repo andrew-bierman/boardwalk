@@ -66,7 +66,7 @@ export type {
   InspectHandlerOptions,
   ParsedProfileHeader,
 } from "./inspect/inspect.ts";
-export { createBoardWorker } from "./multi-board.ts";
+export { boardUrlRequired, createBoardWorker } from "./multi-board.ts";
 export type {
   AssetsFetcherLike,
   BoardWorkerEnv,

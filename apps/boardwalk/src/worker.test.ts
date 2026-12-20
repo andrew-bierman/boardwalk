@@ -51,6 +51,43 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
     }
   });
 
+  test("in production, refuses every route without BOARD_URL, naming the var", async () => {
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    const cluster = createInProcessCluster();
+    try {
+      const app = createBoardwalkApp({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+      });
+      const env: BoardwalkAppEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "top-secret",
+      };
+      for (const path of [
+        "/swarm/live",
+        "/factory",
+        "/webhooks/github",
+        "/me",
+      ]) {
+        const res = await app.fetch(
+          new Request(`https://boardwalk.example${path}`, {
+            headers: { authorization: "Bearer top-secret" },
+          }),
+          env,
+        );
+        expect(res.status).toBe(500);
+        const body = (await res.json()) as { error: { code: string } };
+        expect(body.error.code).toBe("board_url_required");
+      }
+    } finally {
+      cluster.closeAll();
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+    }
+  });
+
   test("enforces same-origin CSRF (even with bogus Bearer header), rejects x-board-can on GET/HEAD, and enforces manage at * grants", async () => {
     const cluster = createInProcessCluster();
     try {
