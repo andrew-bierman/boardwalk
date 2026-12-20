@@ -206,3 +206,10 @@ export function mergeLabels(
   for (const name of Object.keys(merged).sort()) sorted[name] = merged[name]!;
   return sorted;
 }
+
+/** A tombstone reads as it was left: no text, no labels, no reactions. */
+export function redactTombstone(message: MessageView): MessageView {
+  return message.deleted
+    ? { ...message, text: "", labels: {}, reactions: {} }
+    : message;
+}

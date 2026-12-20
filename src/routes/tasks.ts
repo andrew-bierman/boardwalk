@@ -33,7 +33,11 @@ import {
 import { FULL_ACCESS, parseCan } from "@vercel/board/access";
 import type { Access, Permission } from "@vercel/board/access";
 import { createLabels } from "../model/labels.ts";
-import { messageRef, parseMessageRef } from "../model/messages.ts";
+import {
+  messageRef,
+  parseMessageRef,
+  redactTombstone,
+} from "../model/messages.ts";
 import type {
   AuthorBlob,
   BoardLabels,
@@ -368,10 +372,8 @@ function pageLimit(
   return Math.min(limit, max);
 }
 
-/** A tombstone reads as it was left: no text, no labels. */
-function viewOf(message: MessageView): MessageView {
-  return message.deleted ? { ...message, text: "", labels: {} } : message;
-}
+/** A tombstone reads as it was left: no text, no labels, no reactions. */
+const viewOf = redactTombstone;
 
 /** A channel pattern (`work`, or the subtree `work/`) against a channel. */
 function channelMatches(channel: string, pattern: string): boolean {

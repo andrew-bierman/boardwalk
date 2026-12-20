@@ -288,6 +288,35 @@ describe("watchers routes", () => {
     expect(pulled.matches).toEqual([]);
   });
 
+  test("watcher matches redact deleted message views and payloads", async () => {
+    const fx = makeFixture();
+    await fx.routes.register(fx.caller, {
+      watch: { allDev: { tail: "dev" } },
+    });
+    const id = await post(fx, "dev", "secret watcher text", {
+      labels: { triage: "secret" },
+    });
+    fx.store.react(id, { emoji: "eyes", actor: "agent:ada" });
+    fx.store.deleteMessage(id, { actor: "agent:ada" });
+
+    const pulled = await fx.routes.matches(fx.caller, { wait: 0 });
+    expect(pulled.matches).toHaveLength(1);
+    const match = pulled.matches[0]!;
+    const msg = match.event.message as {
+      deleted?: boolean;
+      text?: string;
+      labels?: Record<string, string>;
+      reactions?: Record<string, string[]>;
+    };
+    expect(msg.deleted).toBe(true);
+    expect(msg.text).toBe("");
+    expect(msg.labels).toEqual({});
+    expect(msg.reactions).toEqual({});
+    const payload = match.event.payload as Record<string, unknown>;
+    if ("text" in payload) expect(payload.text).toBe("");
+    if ("labels" in payload) expect(payload.labels).toEqual({});
+  });
+
   test("33 watchers in one call is a protocol error", async () => {
     const fx = makeFixture();
     const watch: Record<string, { tail: string }> = {};

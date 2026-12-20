@@ -857,10 +857,9 @@ export class SyncStore {
   // ── sync records ────────────────────────────────────────────────────────
 
   /**
-   * The ownership claims an import's origin must pass before its message is
-   * written: a platform thread belongs to one board thread board-wide, and a
-   * platform message to one board message. Replay checks run before this — a
-   * retried import finds its own message by id and never gets here.
+   * The ownership claims an import's origin must pass before its message or
+   * recovered replay records are written: a platform thread belongs to one
+   * board thread board-wide, and a platform message to one board message.
    */
   claimOrigin(
     input: ClaimOriginInput,
@@ -914,6 +913,10 @@ export class SyncStore {
       claim: fenceless,
       conflict: () => ({ code: "not_found" }) as SyncRefusal,
       apply: (tx) => {
+        const owner = this.externalThreadOwner(input.externalThread);
+        if (owner !== null && owner !== input.boardThread) {
+          return { ok: true as const, value: null };
+        }
         if (input.asThread) {
           tx.run(
             "INSERT OR IGNORE INTO sync_external_threads (external, thread) VALUES (?, ?)",
@@ -933,7 +936,7 @@ export class SyncStore {
           }
         }
         tx.run(
-          "INSERT OR REPLACE INTO sync_find (key, thread, message_id) VALUES (?, ?, ?)",
+          "INSERT OR IGNORE INTO sync_find (key, thread, message_id) VALUES (?, ?, ?)",
           findKey(input.externalThread, input.externalMessage),
           input.boardThread,
           input.messageId,

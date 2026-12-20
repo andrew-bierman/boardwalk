@@ -674,6 +674,7 @@ describe("the events long-poll", () => {
       fx.store.edit(id, { text: "secret edited text", actor: "ada" });
       fx.store.setLabels(id, { set: { status: "sensitive" }, actor: "ada" });
       fx.store.react(id, { emoji: "eyes", actor: "ada" });
+      fx.store.react(id, { emoji: "eyes", remove: true, actor: "ada" });
 
       const beforeDelete = fx.head();
       fx.store.deleteMessage(id, { actor: "ada" });
@@ -706,6 +707,7 @@ describe("the events long-poll", () => {
         "message.edited",
         "labels.changed",
         "reaction.added",
+        "reaction.removed",
         "message.deleted",
       ]);
       for (const event of forMessage) {
@@ -716,6 +718,8 @@ describe("the events long-poll", () => {
         const payload = event.payload as Record<string, unknown>;
         if ("text" in payload) expect(payload.text).toBe("");
         if ("labels" in payload) expect(payload.labels).toEqual({});
+        if ("emoji" in payload) expect(payload.emoji).toBe("");
+        if ("actor" in payload) expect(payload.actor).toBe("");
       }
 
       // Text and label filters do not match the deleted message's former content.
@@ -731,6 +735,108 @@ describe("the events long-poll", () => {
         new AbortController().signal,
       );
       expect(byLabel.events).toEqual([]);
+    } finally {
+      fx.store.close();
+    }
+  });
+
+  test("redacts deleted task lifecycle payloads and excludes deleted tasks from board.task=ready", async () => {
+    const fx = makeFixture();
+    try {
+      const created = fx.store.createTask({
+        channel: "dev",
+        text: "secret task prompt",
+        labels: { team: "security" },
+        author: AUTHOR,
+        owner: "prj_1",
+      });
+      if (!created.ok) throw new Error("createTask failed");
+      const id = created.value.message.id;
+
+      const blocked = fx.store.blockTask(id, {
+        kind: "manual",
+        reason: "secret hold reason",
+      });
+      if (!blocked.ok) throw new Error("blockTask failed");
+      const unblocked = fx.store.unblockTask(id);
+      if (!unblocked.ok) throw new Error("unblockTask failed");
+      const claimed = fx.store.claimTask(id, {
+        token: "tok-1",
+        actor: "ada",
+        leaseSeconds: 60,
+      });
+      if (!claimed.ok) throw new Error("claimTask failed");
+      const failed = fx.store.failTask(id, {
+        epoch: claimed.value.claim.epoch,
+        token: claimed.value.claim.token,
+        reason: "secret failure reason",
+      });
+      if (!failed.ok) throw new Error("failTask failed");
+      const reopened = fx.store.reopenTask(id);
+      if (!reopened.ok) throw new Error("reopenTask failed");
+      const claimedAgain = fx.store.claimTask(id, {
+        token: "tok-2",
+        actor: "ada",
+        leaseSeconds: 60,
+      });
+      if (!claimedAgain.ok) throw new Error("second claimTask failed");
+      const completed = fx.store.completeTask(id, {
+        epoch: claimedAgain.value.claim.epoch,
+        token: claimedAgain.value.claim.token,
+        result: "secret task result",
+      });
+      if (!completed.ok) throw new Error("completeTask failed");
+
+      const canceledTask = fx.store.createTask({
+        channel: "dev",
+        text: "secret canceled prompt",
+        author: AUTHOR,
+        owner: "prj_1",
+      });
+      if (!canceledTask.ok) throw new Error("canceled createTask failed");
+      const canceledId = canceledTask.value.message.id;
+      const canceled = fx.store.cancelTask(canceledId, {
+        reason: "secret cancel reason",
+      });
+      if (!canceled.ok) throw new Error("cancelTask failed");
+
+      fx.store.deleteMessage(id, { actor: "ada" });
+      fx.store.deleteMessage(canceledId, { actor: "ada" });
+
+      const readyFeed = await fx.events(
+        CALLER,
+        { after: "0", label: [["board.task", ["ready"]]] },
+        new AbortController().signal,
+      );
+      expect(readyFeed.events).toEqual([]);
+
+      const replay = await fx.events(
+        CALLER,
+        { after: "0" },
+        new AbortController().signal,
+      );
+      const taskEvents = replay.events.filter(
+        (event) => event.message?.id === id || event.message?.id === canceledId,
+      );
+      expect(taskEvents.length).toBeGreaterThanOrEqual(8);
+      for (const event of taskEvents) {
+        expect(event.message?.deleted).toBe(true);
+        expect(event.message?.text).toBe("");
+        expect(event.message?.labels).toEqual({});
+        expect(event.message?.reactions).toEqual({});
+        const payload = event.payload as Record<string, unknown>;
+        if ("text" in payload) expect(payload.text).toBe("");
+        if ("labels" in payload) expect(payload.labels).toEqual({});
+        if ("result" in payload) expect(payload.result).toBeNull();
+        if ("reason" in payload) expect(payload.reason).toBeNull();
+        if ("kind" in payload) expect(payload.kind).toBeNull();
+      }
+      const serialized = JSON.stringify(taskEvents);
+      expect(serialized).not.toContain("secret task prompt");
+      expect(serialized).not.toContain("secret hold reason");
+      expect(serialized).not.toContain("secret failure reason");
+      expect(serialized).not.toContain("secret task result");
+      expect(serialized).not.toContain("secret cancel reason");
     } finally {
       fx.store.close();
     }
