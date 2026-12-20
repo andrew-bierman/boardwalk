@@ -1917,6 +1917,17 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
       env: FactoryEnv,
       _ctx?: ExecutionContextLike,
     ): Promise<FactoryCronSummary> {
+      if (boardUrlRequired(env.BOARD_URL)) {
+        console.error(
+          "boardwalk-factory: BOARD_URL is not set, so scheduled dispatch is skipped",
+        );
+        return {
+          gcRan: false,
+          gcStatus: null,
+          readyTasks: 0,
+          dispatchedTaskIds: [],
+        };
+      }
       const origin =
         env.BOARD_URL?.trim() || "https://boardwalk-factory.internal";
       const boardName = resolveBoardName(env);

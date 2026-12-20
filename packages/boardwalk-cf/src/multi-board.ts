@@ -207,6 +207,8 @@ function jsonError(error: unknown): Response {
  * and a request's Host is its sender's to choose. Without `BOARD_URL` every request fails closed
  * here, naming the var, rather than inside Board with advice that fits `board()` callers. Only a
  * build whose `NODE_ENV` is `development` or `test` (`wrangler dev`, `bun test`) may go without it.
+ * Wrangler inlines `NODE_ENV` at bundle time, so deploying from a shell that exports
+ * `NODE_ENV=development` or `test` ships a Worker without this guard.
  */
 export function boardUrlRequired(
   boardUrl: string | undefined,

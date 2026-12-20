@@ -24,5 +24,7 @@
   ],
   // Required before `wrangler deploy`: the URL people reach this Worker at. Without it a
   // production Worker refuses every request with 500 board_url_required.
+  // Wrangler inlines NODE_ENV at bundle time: deploying from a shell that exports
+  // NODE_ENV=development or test ships a Worker without this guard.
   // "vars": { "BOARD_URL": "https://boardwalk-worker.<subdomain>.workers.dev" },
 }

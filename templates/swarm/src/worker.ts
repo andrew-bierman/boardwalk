@@ -1808,6 +1808,17 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
       env: SwarmEnv,
       _ctx?: ExecutionContextLike,
     ): Promise<ReconcileSummary> {
+      if (boardUrlRequired(env.BOARD_URL)) {
+        console.error(
+          "boardwalk-swarm: BOARD_URL is not set, so scheduled reconcile is skipped",
+        );
+        return {
+          checkedRuns: 0,
+          completedRuns: [],
+          timedOutRuns: [],
+          dispatchedRuns: [],
+        };
+      }
       const origin =
         env.BOARD_URL?.trim() || "https://boardwalk-swarm.internal";
       return reconcile(env, origin);
