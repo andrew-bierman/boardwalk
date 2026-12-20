@@ -88,6 +88,37 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
     }
   });
 
+  test("in production, scheduled() without BOARD_URL skips runner dispatch without throwing", async () => {
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    const cluster = createInProcessCluster();
+    const errors: unknown[][] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args);
+    };
+    try {
+      const app = createBoardwalkApp({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+      });
+      const env: BoardwalkAppEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "top-secret",
+      };
+      await app.scheduled({ cron: "*/5 * * * *" }, env);
+      expect(errors.map((args) => String(args[0])).join("\n")).toContain(
+        "BOARD_URL is not set",
+      );
+    } finally {
+      console.error = originalError;
+      cluster.closeAll();
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+    }
+  });
+
   test("enforces same-origin CSRF (even with bogus Bearer header), rejects x-board-can on GET/HEAD, and enforces manage at * grants", async () => {
     const cluster = createInProcessCluster();
     try {

@@ -65,6 +65,62 @@ function createInProcessCluster() {
 }
 
 describe("@boardwalk/template-swarm", () => {
+  test("in production, refuses requests without BOARD_URL, naming the var", async () => {
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    const cluster = createInProcessCluster();
+    try {
+      const worker = createSwarmWorker({ transportFor: cluster.transportFor });
+      const env: SwarmEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "swarm-secret",
+      };
+      const res = await worker.fetch(
+        new Request("https://swarm.example/", {
+          headers: { authorization: "Bearer swarm-secret" },
+        }),
+        env,
+      );
+      expect(res.status).toBe(500);
+      const body = (await res.json()) as { error: { code: string } };
+      expect(body.error.code).toBe("board_url_required");
+    } finally {
+      cluster.closeAll();
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+    }
+  });
+
+  test("in production, scheduled() without BOARD_URL reconciles nothing", async () => {
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    const cluster = createInProcessCluster();
+    const errors: unknown[][] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args);
+    };
+    try {
+      const swarm = createSwarmWorker({ transportFor: cluster.transportFor });
+      const summary = await swarm.scheduled(
+        { cron: "*/5 * * * *", scheduledTime: 1_750_000_000_000 },
+        { BOARD: cluster.binding, BOARD_TOKEN: "swarm-secret" },
+      );
+      expect(summary).toEqual({
+        checkedRuns: 0,
+        completedRuns: [],
+        timedOutRuns: [],
+        dispatchedRuns: [],
+      });
+      expect(String(errors[0]?.[0])).toContain("BOARD_URL");
+    } finally {
+      console.error = originalError;
+      cluster.closeAll();
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+    }
+  });
+
   test("fails closed when unauthenticated across all routes", async () => {
     const cluster = createInProcessCluster();
     try {
