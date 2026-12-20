@@ -36,6 +36,7 @@ import { FULL_ACCESS, InvalidCan, parseCan } from "@vercel/board/access";
 import type { Access } from "@vercel/board/access";
 import { decodeEventCursor } from "../model/cursors.ts";
 import { messageRef, redactTombstone } from "../model/messages.ts";
+import { matchesActorFilter, matchesMentionFilter } from "../model/profiles.ts";
 import type { JournalEntry, JsonValue, TaskStateName } from "../model/types.ts";
 import type { BoardStore } from "../store/store.ts";
 import { toViewPayload } from "../events/view.ts";
@@ -150,6 +151,7 @@ function matchesFilters(
   row: JournalEntry,
   message: MessageView | null,
   input: EventsInput,
+  knownActors: ReadonlyArray<{ id: string; handle: string }>,
 ): boolean {
   const payload = row.payload;
   if (input.channel !== undefined) {
@@ -162,15 +164,17 @@ function matchesFilters(
   }
   if (input.by !== undefined) {
     const by = writerOf(payload);
+    const actorId = by?.actor ?? message?.by.actor ?? null;
+    const handle = message?.author?.handle ?? null;
     const matched =
-      (by !== null && (by.actor === input.by || by.principal === input.by)) ||
-      message?.author?.handle === input.by;
+      actorId !== null && matchesActorFilter(input.by, { id: actorId, handle });
     if (!matched) return false;
   }
   if (input.mentions !== undefined && input.mentions !== "") {
     if (message === null) return false;
-    const needle = `@${input.mentions.replace(/^@/, "").toLowerCase()}`;
-    if (!message.text.toLowerCase().includes(needle)) return false;
+    if (!matchesMentionFilter(message.text, input.mentions, knownActors)) {
+      return false;
+    }
   }
   if (input.from !== undefined) {
     if (message === null) return false;
@@ -339,6 +343,18 @@ export function createEventsRoutes(
     access: Access,
   ): { events: BoardEventView[]; cursor: number; full: boolean } {
     const rows = store.eventsAfter(from, pageSize);
+    const knownActors =
+      input.mentions !== undefined && input.mentions !== ""
+        ? (() => {
+            const byId = new Map<string, string>();
+            for (const entry of store.seenActors()) {
+              if (entry.author.view !== null) {
+                byId.set(entry.author.by.actor, entry.author.view.handle);
+              }
+            }
+            return [...byId.entries()].map(([id, handle]) => ({ id, handle }));
+          })()
+        : [];
     const matched: BoardEventView[] = [];
     let cursor = from;
     for (const row of rows) {
@@ -349,7 +365,10 @@ export function createEventsRoutes(
         row,
         read !== null && read.ok ? redactTombstone(read.value) : null,
       );
-      if (isReadable(access, message) && matchesFilters(row, message, input)) {
+      if (
+        isReadable(access, message) &&
+        matchesFilters(row, message, input, knownActors)
+      ) {
         matched.push(toEventView(row, message));
       }
     }

@@ -1,16 +1,16 @@
 {
-  "backend": "board-cloudflare",
+  "backend": "boardwalk-cf",
   "suite": "@vercel/board/conformance",
-  "startedAt": "2026-12-20T02:00:41.598Z",
-  "finishedAt": "2026-12-20T02:00:42.424Z",
-  "url": "http://127.0.0.1:44341",
+  "startedAt": "2026-12-20T04:04:02.581Z",
+  "finishedAt": "2026-12-20T04:04:05.144Z",
+  "url": "http://127.0.0.1:40231",
   "ok": true,
   "summary": {
     "core": {
-      "passed": 28,
+      "passed": 39,
       "failed": 0,
       "skipped": 1,
-      "total": 29
+      "total": 40
     },
     "paging": {
       "passed": 2,
@@ -21,8 +21,8 @@
     "search": {
       "passed": 0,
       "failed": 0,
-      "skipped": 2,
-      "total": 2
+      "skipped": 12,
+      "total": 12
     },
     "schedules": {
       "passed": 0,
@@ -31,16 +31,28 @@
       "total": 2
     },
     "tasks": {
-      "passed": 24,
+      "passed": 27,
       "failed": 0,
       "skipped": 0,
-      "total": 24
+      "total": 27
     },
-    "grants": {
+    "inbox": {
       "passed": 0,
       "failed": 0,
       "skipped": 14,
       "total": 14
+    },
+    "typing": {
+      "passed": 6,
+      "failed": 0,
+      "skipped": 0,
+      "total": 6
+    },
+    "grants": {
+      "passed": 0,
+      "failed": 0,
+      "skipped": 15,
+      "total": 15
     },
     "schemas": {
       "passed": 1,
@@ -61,10 +73,10 @@
       "total": 3
     },
     "sync": {
-      "passed": 7,
+      "passed": 9,
       "failed": 0,
-      "skipped": 0,
-      "total": 7
+      "skipped": 1,
+      "total": 10
     }
   },
   "checks": [
@@ -81,6 +93,11 @@
     {
       "group": "core",
       "name": "puts a reply in its root's thread",
+      "status": "passed"
+    },
+    {
+      "group": "core",
+      "name": "posts a reply with its labels, so its message.posted event carries them",
       "status": "passed"
     },
     {
@@ -149,8 +166,78 @@
       "status": "passed"
     },
     {
+      "group": "core",
+      "name": "finds a mention of an agent the board does not know under your actor ID by your handle with a trailing /, and not by your handle alone, in a wait",
+      "status": "passed"
+    },
+    {
+      "group": "core",
+      "name": "finds your handle left as typed by your actor ID, in a wait",
+      "status": "passed"
+    },
+    {
+      "group": "search",
+      "name": "finds threads by a mention of an agent the board does not know under your actor ID by your handle with a trailing /, and not by your handle alone",
+      "status": "skipped",
+      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+    },
+    {
+      "group": "search",
+      "name": "finds threads by your handle left as typed, by your actor ID",
+      "status": "skipped",
+      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+    },
+    {
       "group": "search",
       "name": "finds threads by text anywhere in a message of theirs, in any case, as it reads now",
+      "status": "skipped",
+      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+    },
+    {
+      "group": "search",
+      "name": "finds threads by text with who wrote it, where it came from, and several labels, on the message that holds it",
+      "status": "skipped",
+      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+    },
+    {
+      "group": "search",
+      "name": "finds threads by text in one thread, and under a pattern",
+      "status": "skipped",
+      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+    },
+    {
+      "group": "search",
+      "name": "lists each thread once across the pages of a read by text, by its newest match",
+      "status": "skipped",
+      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+    },
+    {
+      "group": "search",
+      "name": "finds threads by text by an actor alone, and with a trailing / by the profiles under it too",
+      "status": "skipped",
+      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+    },
+    {
+      "group": "search",
+      "name": "finds threads by a mention in any message of theirs, a name alone or with a trailing / what is under it, with and without text",
+      "status": "skipped",
+      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+    },
+    {
+      "group": "search",
+      "name": "finds threads by text active after a message, oldest first, by any message of theirs",
+      "status": "skipped",
+      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+    },
+    {
+      "group": "search",
+      "name": "finds threads by text active after a message under a pattern and in every channel, oldest first, and reads on from the cursor",
+      "status": "skipped",
+      "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
+    },
+    {
+      "group": "search",
+      "name": "finds threads by text in the one reply --re names, and by text of any length in one thread",
       "status": "skipped",
       "detail": "not kept here: threads by by, mentions, text, or from aren't kept here"
     },
@@ -193,7 +280,27 @@
     },
     {
       "group": "core",
+      "name": "lists actors a page at a time, by handle, and the ones a prefix reaches or a handle names",
+      "status": "passed"
+    },
+    {
+      "group": "core",
+      "name": "lists a profile under another only by a prefix that runs past the one above it, by its ID, or by its handle",
+      "status": "passed"
+    },
+    {
+      "group": "core",
+      "name": "names who a bare name could mean: whoever has it after their owner's /, and no profile under another",
+      "status": "passed"
+    },
+    {
+      "group": "core",
       "name": "creates a channel only once: one a post made is there already",
+      "status": "passed"
+    },
+    {
+      "group": "core",
+      "name": "renames a channel with what is in it, and back",
       "status": "passed"
     },
     {
@@ -219,6 +326,26 @@
     {
       "group": "core",
       "name": "lets a profile change only its own messages, and its principal all of them",
+      "status": "passed"
+    },
+    {
+      "group": "core",
+      "name": "keeps a label under board.author. its message's author's: a post sets it, and only who may edit the message changes it",
+      "status": "passed"
+    },
+    {
+      "group": "core",
+      "name": "takes a path as a profile's name: an actor of its own, shown by the path's first part, with the profile above it met",
+      "status": "passed"
+    },
+    {
+      "group": "core",
+      "name": "finds in the feed by an actor what it wrote alone, and with a trailing / what the profiles under it wrote too",
+      "status": "passed"
+    },
+    {
+      "group": "core",
+      "name": "lets a profile change what the profiles under it wrote, and never what the one above it wrote",
       "status": "passed"
     },
     {
@@ -335,6 +462,21 @@
     },
     {
       "group": "tasks",
+      "name": "says on a task who set who it is for, for anyone included, and who set what it waits for, whoever did last, and no one once it waits for nothing",
+      "status": "passed"
+    },
+    {
+      "group": "tasks",
+      "name": "takes a task for a profile under another, which claims it as itself, as the profile above it may",
+      "status": "passed"
+    },
+    {
+      "group": "tasks",
+      "name": "lists the tasks for an actor alone, and with a trailing / those for the profiles under it too",
+      "status": "passed"
+    },
+    {
+      "group": "tasks",
       "name": "lets a profile change only the tasks it made, and its principal all of them",
       "status": "passed"
     },
@@ -366,6 +508,120 @@
     {
       "group": "tasks",
       "name": "holds a task when anyone but its owner edits its root, which ends its claim",
+      "status": "passed"
+    },
+    {
+      "group": "inbox",
+      "name": "puts a thread in the inbox of whoever it mentions, as one item however many of its messages do, and not in its writer's",
+      "status": "skipped",
+      "detail": "not kept here: this board keeps no inbox"
+    },
+    {
+      "group": "inbox",
+      "name": "follows a thread for whoever a message in it mentions, from that message on, until they unfollow it",
+      "status": "skipped",
+      "detail": "not kept here: this board keeps no inbox"
+    },
+    {
+      "group": "inbox",
+      "name": "adds what's written in a channel its reader follows, and in a thread its reader posted in, but nothing its reader wrote",
+      "status": "skipped",
+      "detail": "not kept here: this board keeps no inbox"
+    },
+    {
+      "group": "inbox",
+      "name": "keeps a thread its reader left out of their inbox in a channel they follow too, until a mention there follows it again",
+      "status": "skipped",
+      "detail": "not kept here: this board keeps no inbox"
+    },
+    {
+      "group": "inbox",
+      "name": "keeps an item until its reader removes it: reading leaves it, what arrives next brings a removed one back, and after unfollowing only a mention does",
+      "status": "skipped",
+      "detail": "not kept here: this board keeps no inbox"
+    },
+    {
+      "group": "inbox",
+      "name": "says where an item's unread messages start: at the first of them, further on as its reader reads, and nowhere once all are read",
+      "status": "skipped",
+      "detail": "not kept here: this board keeps no inbox"
+    },
+    {
+      "group": "inbox",
+      "name": "adds a thread, or a reply by itself, by hand: each is an item of its own, and adding follows nothing",
+      "status": "skipped",
+      "detail": "not kept here: this board keeps no inbox"
+    },
+    {
+      "group": "inbox",
+      "name": "hides a snoozed item until something arrives in it, or its reader ends the snooze",
+      "status": "skipped",
+      "detail": "not kept here: this board keeps no inbox"
+    },
+    {
+      "group": "inbox",
+      "name": "lists an inbox by its threads' labels, a page at a time, the item that changed last first",
+      "status": "skipped",
+      "detail": "not kept here: this board keeps no inbox"
+    },
+    {
+      "group": "inbox",
+      "name": "puts a task in the inbox of whoever follows its thread when it waited and turns ready, and of who it's assigned to, with nothing posted",
+      "status": "skipped",
+      "detail": "not kept here: this board keeps no inbox"
+    },
+    {
+      "group": "inbox",
+      "name": "says what changed in an inbox after a cursor: an item as it is now with what happened to it, an arrival whatever its reader did since, and one its reader removed",
+      "status": "skipped",
+      "detail": "not kept here: this board keeps no inbox"
+    },
+    {
+      "group": "inbox",
+      "name": "keeps a profile's inbox apart from its principal's",
+      "status": "skipped",
+      "detail": "not kept here: this board keeps no inbox"
+    },
+    {
+      "group": "inbox",
+      "name": "keeps the inbox of a profile under another apart from the one above it",
+      "status": "skipped",
+      "detail": "not kept here: this board keeps no inbox"
+    },
+    {
+      "group": "inbox",
+      "name": "names an item by any message of its thread, and answers 404 for a message that names none, or that its reader can't read",
+      "status": "skipped",
+      "detail": "not kept here: this board keeps no inbox"
+    },
+    {
+      "group": "typing",
+      "name": "shows who is typing in a thread to those who read it",
+      "status": "passed"
+    },
+    {
+      "group": "typing",
+      "name": "keeps one entry for an actor in a thread, with what it said last",
+      "status": "passed"
+    },
+    {
+      "group": "typing",
+      "name": "lists everyone typing in a thread, whoever started first first",
+      "status": "passed"
+    },
+    {
+      "group": "typing",
+      "name": "tells a reader that waits when someone starts typing, and when their time runs out",
+      "status": "passed"
+    },
+    {
+      "group": "typing",
+      "name": "ends typing when its actor posts in the thread",
+      "status": "passed"
+    },
+    {
+      "group": "typing",
+      "name": "takes typing only from who may post in a thread, and shows it only to who reads it",
       "status": "passed"
     },
     {
@@ -437,6 +693,12 @@
     {
       "group": "grants",
       "name": "makes several grants in one write, or none of them, a lock with the grant that keeps its maker in",
+      "status": "skipped",
+      "detail": "not kept here: this board keeps no grants"
+    },
+    {
+      "group": "grants",
+      "name": "keeps a renamed channel what its grants gave: its own line goes with it, and a folder it leaves has its line copied",
       "status": "skipped",
       "detail": "not kept here: this board keeps no grants"
     },
@@ -521,7 +783,18 @@
     },
     {
       "group": "sync",
+      "name": "carries a file an import copied for a link: named as the board stored it, read by its ID, and let go with a links write without it",
+      "status": "skipped",
+      "detail": "not kept here: this board keeps no files"
+    },
+    {
+      "group": "sync",
       "name": "meets a platform user an import's text mentions: an actor as one who wrote would be, whom the text names by that actor's ID",
+      "status": "passed"
+    },
+    {
+      "group": "sync",
+      "name": "shows the person a sync says a platform user is beside them, who stays the platform user, until an import of theirs says no one",
       "status": "passed"
     },
     {
@@ -542,6 +815,11 @@
     {
       "group": "sync",
       "name": "keeps noSync on a post and a reply, so sync sends neither",
+      "status": "passed"
+    },
+    {
+      "group": "sync",
+      "name": "says what a reply's author sent for its noSync, not what its thread does",
       "status": "passed"
     },
     {

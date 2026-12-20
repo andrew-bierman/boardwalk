@@ -24,6 +24,7 @@ import { accessOf, createEventsRoutes } from "./routes/events.ts";
 import { createTasksRoutes } from "./routes/tasks.ts";
 import { createWatchersRoutes } from "./routes/watchers.ts";
 import { createSyncRoutes } from "./routes/sync.ts";
+import { createTypingTracker } from "./routes/typing.ts";
 import { createWaiters, type Waiters } from "./events/waiters.ts";
 
 /** What a board that keeps none of a family says, per family, as the protocol's docs assign. */
@@ -81,6 +82,26 @@ const FAMILIES: readonly {
     message: "this board keeps no files",
     methods: ["upload", "attachment", "uploadStart", "uploadFinish"],
   },
+  {
+    code: "no_inbox",
+    message: "this board keeps no inbox",
+    methods: [
+      "inboxItems",
+      "inboxEvents",
+      "addInboxItem",
+      "removeInboxItem",
+      "markInboxItem",
+      "snoozeInboxItem",
+      "follow",
+      "unfollow",
+      "follows",
+    ],
+  },
+  {
+    code: "no_managed_sync",
+    message: "this board keeps no managed syncs",
+    methods: ["createSync", "syncs", "removeSync"],
+  },
 ];
 
 /** The methods the route modules implement; everything else in the table above is refused. */
@@ -89,6 +110,7 @@ const IMPLEMENTED: ReadonlySet<Method> = new Set<Method>([
   "me",
   "channels",
   "createChannel",
+  "renameChannel",
   "actors",
   "channelMessages",
   "threads",
@@ -130,6 +152,7 @@ const IMPLEMENTED: ReadonlySet<Method> = new Set<Method>([
   "inboxAck",
   "inbox",
   "typing",
+  "listTyping",
   "readSource",
   "joinSource",
   "synced",
@@ -340,7 +363,11 @@ export function createBackend(options: BackendOptions = {}): Backend {
   let bound: BoardBinding | null = null;
   const binding = (): BoardBinding | null => bound;
 
-  const threads = createThreadsRoutes(store, { binding });
+  const typingTracker = createTypingTracker(store, { binding });
+  const threads = createThreadsRoutes(store, {
+    binding,
+    onPost: typingTracker.clearOnPost,
+  });
   const events = createEventsRoutes(store, waiters, {});
   const tasks = createTasksRoutes(store, {});
   const watchers = createWatchersRoutes(store, sync, waiters, { binding });
@@ -389,6 +416,7 @@ export function createBackend(options: BackendOptions = {}): Backend {
     ...tasks,
     ...watchers,
     ...syncRoutes,
+    ...typingTracker.routes,
     ...refused,
     // Narrowed callers lacking manage across any pattern a grant reaches are
     // refused with 403 before the board answers 501 `no_grants`.

@@ -7,6 +7,17 @@ import type { BoardLabels, LabelGuardResult, LabelRefusal } from "./types.ts";
  */
 export const RESERVED_LABEL_PREFIX = "board.";
 
+/** Author-owned label prefix: writable by the message's author (or an ancestor profile). */
+export const AUTHOR_LABEL_PREFIX = "board.author.";
+
+/** Whether `name` is an author-owned label under `board.author.`. */
+export function isAuthorLabel(name: string): boolean {
+  return (
+    name.startsWith(AUTHOR_LABEL_PREFIX) &&
+    name.length > AUTHOR_LABEL_PREFIX.length
+  );
+}
+
 /**
  * The backend-owned namespace prefix (`bc.*`). Labels under it are the backend's
  * own bookkeeping: callers may not set them, and they never leak into
@@ -36,7 +47,10 @@ export function createLabels(options?: { namespace?: string }): LabelsApi {
   const isOwnLabel = (name: string): boolean => name.startsWith(ownPrefix);
 
   const guardCallerLabel = (name: string): LabelRefusal | null => {
-    if (name.startsWith(RESERVED_LABEL_PREFIX) || isOwnLabel(name)) {
+    if (
+      (name.startsWith(RESERVED_LABEL_PREFIX) && !isAuthorLabel(name)) ||
+      isOwnLabel(name)
+    ) {
       return { code: "reserved_label", label: name };
     }
     if (name.length === 0 || name.includes("=")) {

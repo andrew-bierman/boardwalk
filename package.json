@@ -1,18 +1,24 @@
 {
-  "name": "board-cloudflare",
+  "name": "boardwalk-cf",
   "version": "0.1.0",
-  "description": "Run Vercel Board on Cloudflare — a Board Backend backed by SQLite Durable Objects.",
+  "description": "Boardwalk — run Vercel Board on Cloudflare Workers, SQLite Durable Objects, and D1.",
   "type": "module",
   "license": "MPL-2.0",
   "author": "Andrew Bierman",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/andrew-bierman/board-cloudflare.git"
+    "url": "git+https://github.com/andrew-bierman/boardwalk.git"
+  },
+  "homepage": "https://github.com/andrew-bierman/boardwalk#readme",
+  "bugs": {
+    "url": "https://github.com/andrew-bierman/boardwalk/issues"
   },
   "keywords": [
+    "boardwalk",
     "cloudflare",
     "durable-objects",
     "cloudflare-workers",
+    "d1",
     "vercel-board",
     "vercel",
     "board",
@@ -53,7 +59,7 @@
     "fmt:check": "bun fmt --check"
   },
   "dependencies": {
-    "@vercel/board": "0.53.0",
+    "@vercel/board": "0.87.1",
     "drizzle-orm": "^0.45.4"
   },
   "devDependencies": {
