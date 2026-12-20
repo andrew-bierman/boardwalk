@@ -1,6 +1,7 @@
 name: ci
 
-# Never run untrusted fork PRs on the self-hosted runner. Public CI runs on same-repo PRs and pushes; private CI runs on same-repo PRs, main pushes, and manual runs.
+# Public repo: GitHub-hosted runners. Private repo: the local self-hosted runner, which never runs untrusted fork PRs.
+# Public CI runs on same-repo PRs and pushes; private CI runs on same-repo PRs, main pushes, and manual runs.
 on:
   push:
     paths-ignore: ["**.md", "docs/**"]
@@ -15,7 +16,7 @@ concurrency:
 jobs:
   gates:
     if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (toJSON(github.event.repository.private) == 'false' || github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))) }}
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - name: Configure TMPDIR

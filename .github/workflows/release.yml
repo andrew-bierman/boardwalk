@@ -12,7 +12,8 @@ permissions:
 jobs:
   publish:
     if: ${{ toJSON(github.event.repository.private) == 'false' || (github.event_name == 'push' && github.ref_type == 'tag') }}
-    runs-on: [self-hosted, linux, x64]
+    # npm provenance is only issued from GitHub-hosted runners.
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Configure TMPDIR
