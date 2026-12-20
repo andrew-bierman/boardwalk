@@ -1,3 +1,4 @@
+import { and, asc, desc, eq } from "drizzle-orm";
 import type { MessageView } from "@vercel/board";
 import { guardJsonBytes, messageRef } from "../model/messages.ts";
 import type {
@@ -7,7 +8,15 @@ import type {
   TooLarge,
 } from "../model/types.ts";
 import { commit, fenceless } from "./commit.ts";
+import {
+  inboxEvents as inboxEventsTable,
+  syncExternalThreads as syncExternalThreadsTable,
+  syncFind as syncFindTable,
+  syncReceipts as syncReceiptsTable,
+  syncThreads as syncThreadsTable,
+} from "./drizzle-schema.ts";
 import { initSchema } from "./schema.ts";
+import { createBoardDb, type BoardDrizzleDb } from "../storage/drizzle.ts";
 import type { SqlRow, SqlValue, Storage } from "../storage/interface.ts";
 
 /** One registered sync entry: a key of the registrant's choosing, and its platform. */
@@ -397,6 +406,7 @@ type Consumable = {
 export class SyncStore {
   private readonly now: () => string;
   private readonly reads: SyncReads;
+  private readonly db: BoardDrizzleDb;
 
   constructor(
     private readonly storage: Storage,
@@ -404,6 +414,7 @@ export class SyncStore {
   ) {
     this.now = options.now ?? (() => new Date().toISOString());
     this.reads = options.reads;
+    this.db = createBoardDb(storage);
     initSchema(storage);
   }
 
@@ -863,7 +874,7 @@ export class SyncStore {
    */
   claimOrigin(
     input: ClaimOriginInput,
-    from: string,
+    _from: string,
   ): { ok: true } | { ok: false; refusal: SyncRefusal } {
     const read = this.storage.transactionSync(() => {
       const owner = this.externalThreadOwner(input.thread);
@@ -1096,19 +1107,22 @@ export class SyncStore {
   ): Record<string, Record<string, ExternalCopy>> {
     const out: Record<string, Record<string, ExternalCopy>> = {};
     for (const id of messageIds) {
-      const rows = this.storage.sql
-        .exec(
-          "SELECT target, data FROM sync_receipts WHERE message_id = ? ORDER BY target",
-          id,
-        )
-        .toArray();
+      const rows = this.db
+        .select({
+          target: syncReceiptsTable.target,
+          data: syncReceiptsTable.data,
+        })
+        .from(syncReceiptsTable)
+        .where(eq(syncReceiptsTable.messageId, id))
+        .orderBy(asc(syncReceiptsTable.target))
+        .all();
       const copies: Record<string, ExternalCopy> = {};
       for (const row of rows) {
-        const target = String(row.target);
+        const target = row.target;
         const keyAt = target.indexOf(":");
         const key = keyAt === -1 ? target : target.slice(0, keyAt);
         if (!entries.includes(key)) continue;
-        const data = decodeJson(row.data ?? null);
+        const data = decodeJson(row.data);
         if (!isRecord(data) || typeof data.thread !== "string") continue;
         const copy: ExternalCopy = {
           thread: data.thread,
@@ -1123,9 +1137,11 @@ export class SyncStore {
   }
 
   private readThreadRecord(boardThread: number): SyncThreadRecord | null {
-    const row = this.storage.sql
-      .exec("SELECT data FROM sync_threads WHERE thread = ?", boardThread)
-      .toArray()[0];
+    const row = this.db
+      .select({ data: syncThreadsTable.data })
+      .from(syncThreadsTable)
+      .where(eq(syncThreadsTable.thread, boardThread))
+      .get();
     const parsed = decodeJson(row?.data ?? null);
     if (!isRecord(parsed)) return null;
     const root = parsed.root;
@@ -1156,39 +1172,47 @@ export class SyncStore {
     boardThread: number,
     record: SyncThreadRecord,
   ): void {
-    this.storage.sql.exec(
-      "INSERT OR REPLACE INTO sync_threads (thread, data) VALUES (?, ?)",
-      boardThread,
-      JSON.stringify({
-        root: record.root,
-        channel: record.channel,
-        targets: record.targets,
-        external: record.external,
-      }),
-    );
+    const encoded = JSON.stringify({
+      root: record.root,
+      channel: record.channel,
+      targets: record.targets,
+      external: record.external,
+    });
+    this.db
+      .insert(syncThreadsTable)
+      .values({ thread: boardThread, data: encoded })
+      .onConflictDoUpdate({
+        target: syncThreadsTable.thread,
+        set: { data: encoded },
+      })
+      .run();
   }
 
   /** The board thread a platform thread belongs to, or null when none does. */
   private externalThreadOwner(external: string): number | null {
-    const row = this.storage.sql
-      .exec(
-        "SELECT thread FROM sync_external_threads WHERE external = ?",
-        external,
-      )
-      .toArray()[0];
-    return row ? Number(row.thread) : null;
+    const row = this.db
+      .select({ thread: syncExternalThreadsTable.thread })
+      .from(syncExternalThreadsTable)
+      .where(eq(syncExternalThreadsTable.external, external))
+      .get();
+    return row ? row.thread : null;
   }
 
   private findRow(
     key: string,
   ): { thread: number; messageId: number | null } | null {
-    const row = this.storage.sql
-      .exec("SELECT thread, message_id FROM sync_find WHERE key = ?", key)
-      .toArray()[0];
+    const row = this.db
+      .select({
+        thread: syncFindTable.thread,
+        messageId: syncFindTable.messageId,
+      })
+      .from(syncFindTable)
+      .where(eq(syncFindTable.key, key))
+      .get();
     if (!row) return null;
     return {
-      thread: Number(row.thread),
-      messageId: row.message_id === null ? null : Number(row.message_id),
+      thread: row.thread,
+      messageId: row.messageId,
     };
   }
 
@@ -1361,26 +1385,32 @@ export class SyncStore {
     key: string,
     options: { channel?: string; limit: number },
   ): InboxEntryRow[] {
-    const rows = this.storage.sql
-      .exec(
-        "SELECT id, thread, arrival, event, raw, created_at FROM inbox_events WHERE owner = ? AND key = ? ORDER BY arrival DESC",
-        owner,
-        key,
+    const rows = this.db
+      .select({
+        id: inboxEventsTable.id,
+        event: inboxEventsTable.event,
+        raw: inboxEventsTable.raw,
+        createdAt: inboxEventsTable.createdAt,
+      })
+      .from(inboxEventsTable)
+      .where(
+        and(eq(inboxEventsTable.owner, owner), eq(inboxEventsTable.key, key)),
       )
-      .toArray();
+      .orderBy(desc(inboxEventsTable.arrival))
+      .all();
     const out: InboxEntryRow[] = [];
     for (const row of rows) {
-      const event = decodeJson(row.event ?? null);
+      const event = decodeJson(row.event);
       if (!isRecord(event)) continue;
       const channel = typeof event.channel === "string" ? event.channel : "";
       if (options.channel !== undefined && channel !== options.channel)
         continue;
       out.push({
-        id: String(row.id),
+        id: row.id,
         channel,
-        createdAt: String(row.created_at),
+        createdAt: row.createdAt,
         event: event as JsonValue,
-        raw: (decodeJson(row.raw ?? null) ?? null) as JsonValue,
+        raw: (decodeJson(row.raw) ?? null) as JsonValue,
       });
       if (out.length >= options.limit) break;
     }

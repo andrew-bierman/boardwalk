@@ -8,4 +8,12 @@
     "bindings": [{ "name": "BOARD", "class_name": "BoardBackendDO" }],
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BoardBackendDO"] }],
+  "d1_databases": [
+    {
+      "binding": "BOARDS_DB",
+      "database_name": "board-cloudflare-directory",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations",
+    },
+  ],
 }

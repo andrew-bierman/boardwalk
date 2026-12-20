@@ -4,12 +4,50 @@ export type SqlValue = null | number | string | Uint8Array;
 /** One result row, keyed by column name. */
 export type SqlRow = Record<string, SqlValue>;
 
-/** One statement's results. A cursor is drained with toArray before anything awaits. */
-export interface SqlCursor {
-  toArray(): SqlRow[];
+/** Raw positional-column view of a cursor, as Cloudflare's SqlStorageCursor and Drizzle expect. */
+export interface SqlRawCursor {
+  toArray(): SqlValue[][];
+  [Symbol.iterator](): IterableIterator<SqlValue[]>;
 }
 
-/** The engine-facing SQL surface: parameterized exec, rows via toArray. */
+/**
+ * One statement's results. A cursor is drained synchronously (via `toArray`,
+ * `raw().toArray()`, or iteration) before anything awaits.
+ */
+export interface SqlCursor {
+  toArray(): SqlRow[];
+  raw(): SqlRawCursor;
+  next(): IteratorResult<SqlRow>;
+  [Symbol.iterator](): IterableIterator<SqlRow>;
+}
+
+/** Builds a full SqlCursor from materialized keyed rows and optional positional raw rows. */
+export function createSqlCursor(
+  rows: SqlRow[],
+  rawRows?: SqlValue[][],
+): SqlCursor {
+  let index = 0;
+  const cursor: SqlCursor = {
+    toArray: () => rows,
+    raw: () => {
+      const values = rawRows ?? rows.map((row) => Object.values(row));
+      return {
+        toArray: () => values,
+        [Symbol.iterator]: () => values[Symbol.iterator](),
+      };
+    },
+    next: (): IteratorResult<SqlRow> => {
+      if (index < rows.length) {
+        return { value: rows[index++]!, done: false };
+      }
+      return { value: undefined, done: true };
+    },
+    [Symbol.iterator]: () => rows[Symbol.iterator](),
+  };
+  return cursor;
+}
+
+/** The engine-facing SQL surface: parameterized exec, rows via toArray/raw/iteration. */
 export interface Sql {
   exec(query: string, ...bindings: SqlValue[]): SqlCursor;
 }

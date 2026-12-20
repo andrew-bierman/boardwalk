@@ -1,4 +1,7 @@
+import { eq, sql } from "drizzle-orm";
+import { createBoardDb } from "../storage/drizzle.ts";
 import type { Storage } from "../storage/interface.ts";
+import { meta } from "./drizzle-schema.ts";
 
 /**
  * The schema version this build reads and writes. A database stamped with a
@@ -220,21 +223,24 @@ function parseSchemaVersion(raw: unknown): number {
 
 /**
  * Creates every table and index that isn't there yet, runs any pending schema
- * migrations, and stamps the schema version. Idempotent: safe to run at every
- * bind. A corrupt or newer database version is refused rather than misread.
+ * migrations, and stamps the schema version via `drizzle-orm/durable-sqlite`.
+ * Idempotent: safe to run at every bind. A corrupt or newer database version
+ * is refused rather than misread.
  */
 export function initSchema(storage: Storage): void {
-  storage.transactionSync(() => {
-    storage.sql.exec(TABLES[0]!);
-    const stamped = storage.sql
-      .exec("SELECT value FROM meta WHERE key = 'schema_version'")
-      .toArray()[0];
+  const db = createBoardDb(storage);
+  db.transaction((tx) => {
+    tx.run(sql.raw(TABLES[0]!));
+    const stamped = tx
+      .select({ value: meta.value })
+      .from(meta)
+      .where(eq(meta.key, "schema_version"))
+      .get();
     if (stamped === undefined) {
-      for (const ddl of TABLES.slice(1)) storage.sql.exec(ddl);
-      storage.sql.exec(
-        "INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
-        String(SCHEMA_VERSION),
-      );
+      for (const ddl of TABLES.slice(1)) tx.run(sql.raw(ddl));
+      tx.insert(meta)
+        .values({ key: "schema_version", value: String(SCHEMA_VERSION) })
+        .run();
       return;
     }
     let version = parseSchemaVersion(stamped.value);
@@ -252,11 +258,11 @@ export function initSchema(storage: Storage): void {
       }
       migration.apply(storage);
       version = migration.to;
-      storage.sql.exec(
-        "UPDATE meta SET value = ? WHERE key = 'schema_version'",
-        String(version),
-      );
+      tx.update(meta)
+        .set({ value: String(version) })
+        .where(eq(meta.key, "schema_version"))
+        .run();
     }
-    for (const ddl of TABLES.slice(1)) storage.sql.exec(ddl);
+    for (const ddl of TABLES.slice(1)) tx.run(sql.raw(ddl));
   });
 }

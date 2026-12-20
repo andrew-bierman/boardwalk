@@ -13,7 +13,6 @@
 import {
   HttpError,
   type BoardBinding,
-  type Caller,
   type InboxEntry,
   type InboxItem,
   type ProtocolMethods,
@@ -138,10 +137,6 @@ function renameMentions(
       ? `@[${principalId}+${token}]`
       : whole,
   );
-}
-
-function isRecord(value: unknown): value is { [key: string]: JsonValue } {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function limitOf(

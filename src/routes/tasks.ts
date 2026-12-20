@@ -25,7 +25,6 @@ import {
   type Protocol,
   type ProtocolMethods,
   type SelfCaller,
-  type TaskClaim,
   type TaskView,
   type TasksPage,
   type ThreadSummaryView,
@@ -38,12 +37,7 @@ import {
   parseMessageRef,
   redactTombstone,
 } from "../model/messages.ts";
-import type {
-  AuthorBlob,
-  BoardLabels,
-  LabelRefusal,
-  StoreRefusal,
-} from "../model/types.ts";
+import type { AuthorBlob, LabelRefusal, StoreRefusal } from "../model/types.ts";
 import { createWaiters, type Waiters } from "../events/waiters.ts";
 import type { BoardStore, CreateTaskInput } from "../store/store.ts";
 import {

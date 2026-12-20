@@ -16,7 +16,12 @@ import {
 } from "@vercel/board";
 import { compileAccess, type Access } from "@vercel/board/access";
 import { createBackend } from "../backend.ts";
-import type { SqlRow, Storage } from "../storage/interface.ts";
+import {
+  createSqlCursor,
+  type SqlRow,
+  type SqlValue,
+  type Storage,
+} from "../storage/interface.ts";
 
 /** Every protocol method, by name, as Board's own routing lists them. */
 export const METHODS: readonly Method[] = [
@@ -307,10 +312,17 @@ export async function handleBackendRequest(
  * `ctx.storage` presents. Structural, so the DO class passes its `ctx` as-is
  * and no test needs the workerd types to assemble the same shape.
  */
+export interface DoSqlCursorLike {
+  toArray(): unknown[];
+  raw?: () => Iterable<unknown[]> & { toArray?: () => unknown[][] };
+  next?: () => { done?: boolean; value?: unknown };
+  [Symbol.iterator]?: () => IterableIterator<unknown>;
+}
+
 export interface DoStorageContext {
   storage: {
     sql: {
-      exec(query: string, ...bindings: unknown[]): { toArray(): unknown[] };
+      exec(query: string, ...bindings: unknown[]): DoSqlCursorLike;
     };
     transactionSync<T>(callback: () => T): T;
   };
@@ -322,8 +334,45 @@ export function storageFromContext(context: DoStorageContext): Storage {
   return {
     sql: {
       exec: (query, ...bindings) => {
-        const rows = sql.exec(query, ...bindings).toArray();
-        return { toArray: () => rows as SqlRow[] };
+        const cursor = sql.exec(query, ...bindings);
+        if (typeof cursor.raw === "function") {
+          let fallback: ReturnType<typeof createSqlCursor> | null = null;
+          const getFallback = (): ReturnType<typeof createSqlCursor> => {
+            if (fallback === null) {
+              fallback = createSqlCursor(cursor.toArray() as SqlRow[]);
+            }
+            return fallback;
+          };
+          return {
+            toArray: () => cursor.toArray() as SqlRow[],
+            raw: () => {
+              const rawIter = cursor.raw!();
+              const rows = (
+                typeof rawIter.toArray === "function"
+                  ? rawIter.toArray()
+                  : Array.from(rawIter)
+              ) as SqlValue[][];
+              return {
+                toArray: () => rows,
+                [Symbol.iterator]: () => rows[Symbol.iterator](),
+              };
+            },
+            next: (): IteratorResult<SqlRow> => {
+              if (typeof cursor.next === "function") {
+                const step = cursor.next();
+                return step.done
+                  ? { value: undefined, done: true }
+                  : { value: step.value as SqlRow, done: false };
+              }
+              return getFallback().next();
+            },
+            [Symbol.iterator]: () =>
+              typeof cursor[Symbol.iterator] === "function"
+                ? (cursor[Symbol.iterator]!() as IterableIterator<SqlRow>)
+                : getFallback()[Symbol.iterator](),
+          };
+        }
+        return createSqlCursor(cursor.toArray() as SqlRow[]);
       },
     },
     transactionSync: <T>(callback: () => T): T =>
