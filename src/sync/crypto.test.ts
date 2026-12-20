@@ -2,13 +2,18 @@ import { describe, expect, test } from "bun:test";
 import {
   bytesToHex,
   computeHmacSha256Hex,
+  hasValidGitHubSignatureFormat,
+  hasValidLinearSignatureFormat,
+  hasValidSlackHeaders,
   hexToBytes,
+  sha256Hex,
   timingSafeEqualBytes,
   verifyGitHubSignature,
   verifyHmacSha256Hex,
   verifyLinearSignature,
   verifySlackSignature,
 } from "./crypto.ts";
+import { readBoundedBody } from "./http.ts";
 
 describe("sync Web Crypto verification utilities", () => {
   test("timingSafeEqualBytes handles matching, differing, and mismatched lengths", () => {
@@ -23,13 +28,85 @@ describe("sync Web Crypto verification utilities", () => {
     expect(timingSafeEqualBytes(new Uint8Array(), new Uint8Array())).toBe(true);
   });
 
-  test("hexToBytes and bytesToHex round-trip and reject malformed hex", () => {
+  test("hexToBytes, bytesToHex, and sha256Hex round-trip and reject malformed hex", async () => {
     const bytes = hexToBytes("deadbeef00ff");
     expect(bytes).not.toBeNull();
     expect(bytesToHex(bytes!)).toBe("deadbeef00ff");
     expect(hexToBytes("")).toBeNull();
     expect(hexToBytes("abc")).toBeNull();
     expect(hexToBytes("zzzz")).toBeNull();
+
+    expect(await sha256Hex("abc")).toBe(
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    );
+  });
+
+  test("pre-body header format validators reject malformed headers before reading body", () => {
+    const hex64 = "a".repeat(64);
+    expect(hasValidGitHubSignatureFormat(`sha256=${hex64}`)).toBe(true);
+    expect(hasValidGitHubSignatureFormat(`sha256=${hex64.slice(0, 63)}`)).toBe(
+      false,
+    );
+    expect(hasValidGitHubSignatureFormat(null)).toBe(false);
+
+    expect(hasValidLinearSignatureFormat(hex64)).toBe(true);
+    expect(hasValidLinearSignatureFormat(`sha256=${hex64}`)).toBe(false);
+
+    expect(
+      hasValidSlackHeaders("1700000000", `v0=${hex64}`, {
+        nowMs: 1700000050 * 1000,
+      }),
+    ).toBe(true);
+    expect(
+      hasValidSlackHeaders("1700000000", `v0=${hex64}`, {
+        nowMs: 1700000500 * 1000,
+      }),
+    ).toBe(false);
+  });
+
+  test("readBoundedBody rejects malformed Content-Length (400) and overflowing bodies (413)", async () => {
+    const badCl = await readBoundedBody(
+      new Request("https://worker.test/webhook", {
+        method: "POST",
+        headers: { "content-length": "not-a-number" },
+        body: "{}",
+      }),
+      64,
+    );
+    expect(badCl.ok).toBe(false);
+    if (!badCl.ok) expect(badCl.response.status).toBe(400);
+
+    const declaredTooLarge = await readBoundedBody(
+      new Request("https://worker.test/webhook", {
+        method: "POST",
+        headers: { "content-length": "1024" },
+        body: "{}",
+      }),
+      64,
+    );
+    expect(declaredTooLarge.ok).toBe(false);
+    if (!declaredTooLarge.ok)
+      expect(declaredTooLarge.response.status).toBe(413);
+
+    let canceled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(40));
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    const streamTooLarge = await readBoundedBody(
+      new Request("https://worker.test/webhook", {
+        method: "POST",
+        body: stream,
+      }),
+      64,
+    );
+    expect(streamTooLarge.ok).toBe(false);
+    if (!streamTooLarge.ok) expect(streamTooLarge.response.status).toBe(413);
+    expect(canceled).toBe(true);
   });
 
   test("verifyHmacSha256Hex verifies string and binary payloads and fails closed", async () => {
@@ -46,7 +123,6 @@ describe("sync Web Crypto verification utilities", () => {
       await verifyHmacSha256Hex(secret, new TextEncoder().encode(body), digest),
     ).toBe(true);
 
-    // Tampered body, wrong secret, empty secret, truncated hex, non-hex
     expect(
       await verifyHmacSha256Hex(secret, '{"hello":"tampered"}', digest),
     ).toBe(false);
@@ -81,14 +157,12 @@ describe("sync Web Crypto verification utilities", () => {
     const digest = await computeHmacSha256Hex(secret, `v0:${ts}:${body}`);
     const sig = `v0=${digest}`;
 
-    // Within 5-minute window
     expect(
       await verifySlackSignature(secret, body, ts, sig, {
         nowMs: 1700000100 * 1000,
       }),
     ).toBe(true);
 
-    // Binary payload support
     expect(
       await verifySlackSignature(
         secret,
@@ -99,7 +173,6 @@ describe("sync Web Crypto verification utilities", () => {
       ),
     ).toBe(true);
 
-    // Exactly at 300s boundary succeeds; 301s fails
     expect(
       await verifySlackSignature(secret, body, ts, sig, {
         nowMs: (1700000000 + 300) * 1000,
@@ -111,14 +184,12 @@ describe("sync Web Crypto verification utilities", () => {
       }),
     ).toBe(false);
 
-    // Future timestamp beyond tolerance fails
     expect(
       await verifySlackSignature(secret, body, ts, sig, {
         nowMs: (1700000000 - 301) * 1000,
       }),
     ).toBe(false);
 
-    // Custom tolerance
     expect(
       await verifySlackSignature(secret, body, ts, sig, {
         nowMs: (1700000000 + 60) * 1000,
@@ -126,7 +197,6 @@ describe("sync Web Crypto verification utilities", () => {
       }),
     ).toBe(false);
 
-    // Malformed timestamp / missing headers / wrong prefix
     expect(
       await verifySlackSignature(secret, body, "not-a-number", sig, {
         nowMs: 1700000000 * 1000,

@@ -3,7 +3,12 @@
 export {
   bytesToHex,
   computeHmacSha256Hex,
+  DEFAULT_SLACK_TOLERANCE_SECONDS,
+  hasValidGitHubSignatureFormat,
+  hasValidLinearSignatureFormat,
+  hasValidSlackHeaders,
   hexToBytes,
+  sha256Hex,
   timingSafeEqualBytes,
   verifyGitHubSignature,
   verifyHmacSha256Hex,
@@ -11,6 +16,8 @@ export {
   verifySlackSignature,
 } from "./crypto.ts";
 export type { VerifySlackSignatureOptions } from "./crypto.ts";
+export { DEFAULT_WEBHOOK_BODY_MAX_BYTES, readBoundedBody } from "./http.ts";
+export type { BoundedBodyResult } from "./http.ts";
 export {
   createGitHubProjectsWebhookHandler,
   DEFAULT_INBOUND_ITEM_ID_LABEL,

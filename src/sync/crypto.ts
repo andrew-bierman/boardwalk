@@ -6,9 +6,12 @@
 
 const encoder = new TextEncoder();
 
-const DEFAULT_SLACK_TOLERANCE_SECONDS = 300;
+export const DEFAULT_SLACK_TOLERANCE_SECONDS = 300;
 const HEX_PATTERN = /^[0-9a-fA-F]+$/;
 const SHA256_HEX_LENGTH = 64;
+const SHA256_HEX_PATTERN = /^[0-9a-fA-F]{64}$/;
+const GITHUB_SIG_PATTERN = /^sha256=[0-9a-fA-F]{64}$/;
+const SLACK_SIG_PATTERN = /^v0=[0-9a-fA-F]{64}$/;
 const UNIX_SECONDS_PATTERN = /^\d+$/;
 
 function toArrayBufferBytes(
@@ -55,6 +58,15 @@ export function bytesToHex(bytes: Uint8Array): string {
     out += byte.toString(16).padStart(2, "0");
   }
   return out;
+}
+
+/** Computes a lowercase hexadecimal SHA-256 digest via Web Crypto. */
+export async function sha256Hex(payload: string | Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    toArrayBufferBytes(payload),
+  );
+  return bytesToHex(new Uint8Array(digest));
 }
 
 async function computeHmacSha256Bytes(
@@ -104,6 +116,16 @@ export async function verifyHmacSha256Hex(
   return timingSafeEqualBytes(actualBytes, expectedBytes);
 }
 
+/** Fast pre-body check for `X-Hub-Signature-256` format (`sha256=<64 hex>`). */
+export function hasValidGitHubSignatureFormat(
+  signatureHeader: string | null | undefined,
+): signatureHeader is string {
+  return (
+    typeof signatureHeader === "string" &&
+    GITHUB_SIG_PATTERN.test(signatureHeader)
+  );
+}
+
 /**
  * Verifies a GitHub webhook `X-Hub-Signature-256` header (`sha256=<hex>`).
  */
@@ -112,10 +134,7 @@ export async function verifyGitHubSignature(
   rawBody: string | Uint8Array,
   signatureHeader: string | null | undefined,
 ): Promise<boolean> {
-  if (
-    typeof signatureHeader !== "string" ||
-    !signatureHeader.startsWith("sha256=")
-  ) {
+  if (!hasValidGitHubSignatureFormat(signatureHeader)) {
     return false;
   }
   const hex = signatureHeader.slice("sha256=".length);
@@ -130,23 +149,19 @@ export interface VerifySlackSignatureOptions {
 }
 
 /**
- * Verifies a Slack Events API request using `X-Slack-Request-Timestamp` and
- * `X-Slack-Signature` (`v0=<hex>` over `v0:${timestamp}:${rawBody}`) with a
- * replay window guard (default 5 minutes).
+ * Fast pre-body check for Slack signature format (`v0=<64 hex>`), strict Unix
+ * seconds timestamp, and replay window tolerance.
  */
-export async function verifySlackSignature(
-  signingSecret: string,
-  rawBody: string | Uint8Array,
+export function hasValidSlackHeaders(
   timestampHeader: string | null | undefined,
   signatureHeader: string | null | undefined,
   options?: VerifySlackSignatureOptions,
-): Promise<boolean> {
+): boolean {
   if (
-    signingSecret.length === 0 ||
     typeof timestampHeader !== "string" ||
     typeof signatureHeader !== "string" ||
     !UNIX_SECONDS_PATTERN.test(timestampHeader) ||
-    !signatureHeader.startsWith("v0=")
+    !SLACK_SIG_PATTERN.test(signatureHeader)
   ) {
     return false;
   }
@@ -166,18 +181,46 @@ export async function verifySlackSignature(
   }
 
   const nowSeconds = Math.floor(nowMs / 1000);
-  if (Math.abs(nowSeconds - timestampSeconds) > toleranceSeconds) {
+  return Math.abs(nowSeconds - timestampSeconds) <= toleranceSeconds;
+}
+
+/**
+ * Verifies a Slack Events API request using `X-Slack-Request-Timestamp` and
+ * `X-Slack-Signature` (`v0=<hex>` over `v0:${timestamp}:${rawBody}`) with a
+ * replay window guard (default 5 minutes).
+ */
+export async function verifySlackSignature(
+  signingSecret: string,
+  rawBody: string | Uint8Array,
+  timestampHeader: string | null | undefined,
+  signatureHeader: string | null | undefined,
+  options?: VerifySlackSignatureOptions,
+): Promise<boolean> {
+  if (
+    signingSecret.length === 0 ||
+    !hasValidSlackHeaders(timestampHeader, signatureHeader, options)
+  ) {
     return false;
   }
 
-  const prefix = encoder.encode(`v0:${timestampHeader}:`);
+  const prefix = encoder.encode(`v0:${timestampHeader as string}:`);
   const bodyBytes = toArrayBufferBytes(rawBody);
   const signingInput = new Uint8Array(prefix.byteLength + bodyBytes.byteLength);
   signingInput.set(prefix, 0);
   signingInput.set(bodyBytes, prefix.byteLength);
 
-  const hex = signatureHeader.slice("v0=".length);
+  const hex = (signatureHeader as string).slice("v0=".length);
   return verifyHmacSha256Hex(signingSecret, signingInput, hex);
+}
+
+/** Fast pre-body check for `Linear-Signature` format (`<64 hex>`). */
+export function hasValidLinearSignatureFormat(
+  signatureHeader: string | null | undefined,
+): signatureHeader is string {
+  return (
+    typeof signatureHeader === "string" &&
+    SHA256_HEX_PATTERN.test(signatureHeader)
+  );
 }
 
 /**
@@ -188,7 +231,7 @@ export async function verifyLinearSignature(
   rawBody: string | Uint8Array,
   signatureHeader: string | null | undefined,
 ): Promise<boolean> {
-  if (typeof signatureHeader !== "string" || signatureHeader.length === 0) {
+  if (!hasValidLinearSignatureFormat(signatureHeader)) {
     return false;
   }
   return verifyHmacSha256Hex(secret, rawBody, signatureHeader);
