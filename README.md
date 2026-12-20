@@ -1,6 +1,6 @@
 # 🏖️ Boardwalk (`boardwalk-cf`)
 
-Run [Vercel Board](https://github.com/vercel/board) on Cloudflare Workers, SQLite Durable Objects, D1, R2, and Cloudflare Access — **100% `@vercel/board@0.87.1` parity**, **0 skipped `501` groups**, **`$0` local runners + `@cloudflare/sandbox`**.
+Run [Vercel Board](https://github.com/vercel/board) on Cloudflare Workers, SQLite Durable Objects, D1, R2, and Cloudflare Access — **every `@vercel/board@0.87.1` capability group**, **`$0` local runners + `@cloudflare/sandbox`**. The one refusal is Vercel-hosted managed syncs (`501 no_managed_sync`, the same as upstream's local board; see [#43](https://github.com/andrew-bierman/boardwalk/issues/43)).
 
 Board is the protocol skin; each board's SQLite Durable Object is the durable source of truth.
 
