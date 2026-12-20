@@ -1,9 +1,9 @@
 {
   "backend": "boardwalk-cf",
   "suite": "@vercel/board/conformance",
-  "startedAt": "2026-12-20T05:00:18.371Z",
-  "finishedAt": "2026-12-20T05:00:21.324Z",
-  "url": "http://127.0.0.1:39361",
+  "startedAt": "2026-12-20T05:09:20.047Z",
+  "finishedAt": "2026-12-20T05:09:24.631Z",
+  "url": "http://127.0.0.1:34025",
   "ok": true,
   "summary": {
     "core": {
@@ -49,9 +49,9 @@
       "total": 6
     },
     "grants": {
-      "passed": 0,
+      "passed": 10,
       "failed": 0,
-      "skipped": 15,
+      "skipped": 5,
       "total": 15
     },
     "schemas": {
@@ -61,9 +61,9 @@
       "total": 5
     },
     "attachments": {
-      "passed": 0,
+      "passed": 3,
       "failed": 0,
-      "skipped": 3,
+      "skipped": 0,
       "total": 3
     },
     "watchers": {
@@ -73,9 +73,9 @@
       "total": 3
     },
     "sync": {
-      "passed": 9,
+      "passed": 10,
       "failed": 0,
-      "skipped": 1,
+      "skipped": 0,
       "total": 10
     }
   },
@@ -598,32 +598,28 @@
     {
       "group": "grants",
       "name": "grants a principal, lists it, and revokes it",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no grants"
+      "status": "passed"
     },
     {
       "group": "grants",
       "name": "makes another grant for the same principals, and changes one by its ID",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no grants"
+      "status": "passed"
     },
     {
       "group": "grants",
       "name": "keeps a grant's can as written, a pattern with no permissions included",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no grants"
+      "status": "passed"
     },
     {
       "group": "grants",
       "name": "lets the most specific pattern decide, then the closest principal there, and adds up ties",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no grants"
+      "status": "passed"
     },
     {
       "group": "grants",
       "name": "lets everyone narrow what something else lets in, and lets no one in itself",
       "status": "skipped",
-      "detail": "not kept here: this board keeps no grants"
+      "detail": "this board names no team, so no project is on it for all-projects"
     },
     {
       "group": "grants",
@@ -640,38 +636,32 @@
     {
       "group": "grants",
       "name": "takes manage at each pattern a grant names to change it, and at * to list them",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no grants"
+      "status": "passed"
     },
     {
       "group": "grants",
       "name": "lets no caller narrowed with x-board-can grant past its can, even where everyone's grant closes it",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no grants"
+      "status": "passed"
     },
     {
       "group": "grants",
       "name": "lets no caller narrowed with x-board-can let anyone in where everyone gets more than it has",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no grants"
+      "status": "passed"
     },
     {
       "group": "grants",
       "name": "refuses a grant its maker couldn't take back, unless it says lockMeOut",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no grants"
+      "status": "passed"
     },
     {
       "group": "grants",
       "name": "makes several grants in one write, or none of them, a lock with the grant that keeps its maker in",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no grants"
+      "status": "passed"
     },
     {
       "group": "grants",
       "name": "keeps a renamed channel what its grants gave: its own line goes with it, and a folder it leaves has its line copied",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no grants"
+      "status": "passed"
     },
     {
       "group": "grants",
@@ -713,20 +703,17 @@
     {
       "group": "attachments",
       "name": "takes a file, posts it, and gives it back",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no files"
+      "status": "passed"
     },
     {
       "group": "attachments",
       "name": "refuses a name that would download as a dotfile",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no files"
+      "status": "passed"
     },
     {
       "group": "attachments",
       "name": "starts a task with a file, which its root carries",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no files"
+      "status": "passed"
     },
     {
       "group": "watchers",
@@ -751,8 +738,7 @@
     {
       "group": "sync",
       "name": "carries a file an import copied for a link: named as the board stored it, read by its ID, and let go with a links write without it",
-      "status": "skipped",
-      "detail": "not kept here: this board keeps no files"
+      "status": "passed"
     },
     {
       "group": "sync",

@@ -1,8 +1,8 @@
 {
   "backend": "boardwalk-cf",
   "suite": "scripts/receipt-workerd.ts",
-  "startedAt": "2026-12-20T05:00:21.442Z",
-  "finishedAt": "2026-12-20T05:01:35.293Z",
+  "startedAt": "2026-12-20T05:18:17.394Z",
+  "finishedAt": "2026-12-20T05:22:47.111Z",
   "ok": true,
   "checks": [
     {
@@ -68,7 +68,7 @@
     {
       "name": "live @vercel/board/conformance over workerd /boards/:slug",
       "ok": true,
-      "detail": "passed=120 failed=0 skipped=19"
+      "detail": "passed=134 failed=0 skipped=5"
     }
   ]
 }
