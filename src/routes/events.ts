@@ -109,8 +109,8 @@ function isRecord(value: unknown): value is { [key: string]: JsonValue } {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** What channels this caller may read, normalized across both caller shapes. */
-function accessOf(caller: Caller): Access {
+/** What channels this caller may access, normalized across both caller shapes. */
+export function accessOf(caller: Caller): Access {
   if ("identity" in caller) return caller.identity.principal.access;
   if (caller.can === undefined) return FULL_ACCESS;
   try {

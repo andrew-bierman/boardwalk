@@ -10,10 +10,9 @@ import {
 } from "@vercel/board";
 import {
   checkGrantChange,
-  FULL_ACCESS,
-  parseCan,
+  compileAccess,
+  InvalidCan,
   PERMISSIONS,
-  type Access,
   type GrantShape,
   type Permission,
 } from "@vercel/board/access";
@@ -21,7 +20,7 @@ import { BoardStore } from "./store/store.ts";
 import { SyncStore } from "./store/sync-store.ts";
 import type { Storage } from "./storage/interface.ts";
 import { createThreadsRoutes } from "./routes/threads.ts";
-import { createEventsRoutes } from "./routes/events.ts";
+import { accessOf, createEventsRoutes } from "./routes/events.ts";
 import { createTasksRoutes } from "./routes/tasks.ts";
 import { createWatchersRoutes } from "./routes/watchers.ts";
 import { createSyncRoutes } from "./routes/sync.ts";
@@ -208,13 +207,7 @@ const schemaProblem = (definition: unknown): string | null => {
   return visit(definition, false);
 };
 
-const callerAccess = (caller: Caller): Access => {
-  if ("identity" in caller) return caller.identity.principal.access;
-  return caller.can === undefined
-    ? FULL_ACCESS
-    : FULL_ACCESS.narrow(parseCan(caller.can));
-};
-
+const GRANT_PATTERNS_MAX = 64;
 const PERMISSION_SET: ReadonlySet<string> = new Set(PERMISSIONS);
 
 const isPermission = (value: string): value is Permission =>
@@ -223,9 +216,39 @@ const isPermission = (value: string): value is Permission =>
 const toGrantCan = (
   raw: Readonly<Record<string, "all" | readonly string[]>>,
 ): GrantShape["can"] => {
-  const can: Record<string, "all" | Permission[]> = {};
-  for (const [pattern, perms] of Object.entries(raw)) {
-    can[pattern] = perms === "all" ? "all" : perms.filter(isPermission);
+  const entries = Object.entries(raw);
+  if (entries.length === 0) {
+    throw new HttpError(
+      400,
+      "invalid_grant",
+      "a grant's can names at least one channel pattern, like { '*': ['read'] }",
+    );
+  }
+  if (entries.length > GRANT_PATTERNS_MAX) {
+    throw new HttpError(
+      400,
+      "invalid_grant",
+      `a grant's can names at most ${GRANT_PATTERNS_MAX} channel patterns`,
+    );
+  }
+  const can = Object.create(null) as Record<string, "all" | Permission[]>;
+  for (const [pattern, perms] of entries) {
+    if (perms === "all") {
+      can[pattern] = "all";
+      continue;
+    }
+    const valid: Permission[] = [];
+    for (const perm of perms) {
+      if (!isPermission(perm)) {
+        throw new HttpError(
+          400,
+          "invalid_grant",
+          `unknown permission ${perm} at ${pattern}: use ${PERMISSIONS.join(", ")}, or all`,
+        );
+      }
+      valid.push(perm);
+    }
+    can[pattern] = valid;
   }
   return can;
 };
@@ -234,14 +257,24 @@ const ensureGrantReach = (
   caller: Caller,
   rawCan: Readonly<Record<string, "all" | readonly string[]>>,
 ): void => {
-  const access = callerAccess(caller);
-  const refusal = checkGrantChange({
-    owner: false,
-    caller: access,
-    own: access,
-    changed: { can: toGrantCan(rawCan) },
-    after: [],
-  });
+  const access = accessOf(caller);
+  const can = toGrantCan(rawCan);
+  let refusal: ReturnType<typeof checkGrantChange>;
+  try {
+    compileAccess(can);
+    refusal = checkGrantChange({
+      owner: false,
+      caller: access,
+      own: access,
+      changed: { can },
+      after: [],
+    });
+  } catch (error) {
+    if (error instanceof InvalidCan) {
+      throw new HttpError(400, "invalid_grant", error.message);
+    }
+    throw error;
+  }
   if (refusal !== null) {
     throw new HttpError(
       403,
