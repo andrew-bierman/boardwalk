@@ -150,6 +150,7 @@ export interface ErrorAnswer {
   code: string;
   message: string;
   hint?: string;
+  retryAfter?: number;
 }
 
 /** What the DO answers for one request: the method's output, or the error flat. */
@@ -158,18 +159,95 @@ export type BackendAnswer = { ok: true; output: unknown } | ErrorAnswer;
 const isMethod = (value: unknown): value is Method =>
   typeof value === "string" && METHOD_NAMES.has(value);
 
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const isAccessPayload = (value: unknown): boolean => {
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    if (typeof (value as { can?: unknown }).can === "function") return true;
+    for (const entry of Object.values(value)) {
+      if (
+        !Array.isArray(entry) ||
+        !entry.every((item) => typeof item === "string")
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+};
+
+const isExpiresAt = (value: unknown): boolean =>
+  value === null ||
+  (value instanceof Date && Number.isFinite(value.getTime())) ||
+  (typeof value === "string" && Number.isFinite(Date.parse(value)));
+
+const isValidCaller = (value: unknown): value is Caller => {
+  if (!isPlainRecord(value)) return false;
+  if (!isPlainRecord(value.origin)) return false;
+  if (Object.hasOwn(value, "identity")) {
+    const identity = value.identity;
+    if (!isPlainRecord(identity)) return false;
+    const { principal, actor, author } = identity;
+    if (
+      !isPlainRecord(principal) ||
+      !isPlainRecord(actor) ||
+      !isPlainRecord(author)
+    ) {
+      return false;
+    }
+    if (
+      typeof principal.id !== "string" ||
+      typeof principal.handle !== "string"
+    ) {
+      return false;
+    }
+    if (!isExpiresAt(principal.expiresAt)) return false;
+    if (!isAccessPayload(principal.access)) return false;
+    return true;
+  }
+  if (!Object.hasOwn(value, "self")) return false;
+  if (value.self !== null && typeof value.self !== "string") return false;
+  if (value.can !== undefined && typeof value.can !== "string") return false;
+  return true;
+};
+
+/**
+ * Whether an unknown decoded JSON value has the wire shape of a boundary
+ * request: a plain object with a string `method` and a structurally valid
+ * `caller`. Unknown `method` names still pass so the handler answers 501
+ * `not_supported`.
+ */
+export function isBackendRequest(value: unknown): value is BackendRequest {
+  if (!isPlainRecord(value)) return false;
+  if (typeof value.method !== "string") return false;
+  if (!isValidCaller(value.caller)) return false;
+  return true;
+}
+
 /**
  * Answers one boundary request against a backend: invokes the named method with
  * the reconstructed caller and a signal, and returns the output as-is, or the
- * thrown HttpError flattened to `{ ok: false, status, code, message, hint? }`.
- * A method that throws anything else is the bug R4 names: it flattens to 500
- * `internal` here rather than escaping the protocol as a foreign object.
+ * thrown HttpError flattened to
+ * `{ ok: false, status, code, message, hint?, retryAfter? }`.
+ * Any other thrown value is a backend bug and flattens to 500 `internal` here
+ * rather than escaping the protocol as a foreign object.
  */
 export async function handleBackendRequest(
   backend: Backend,
   request: BackendRequest,
   signal: AbortSignal = new AbortController().signal,
 ): Promise<BackendAnswer> {
+  if (!isBackendRequest(request)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "invalid_request",
+      message:
+        "the board's Durable Object answers { method, caller, input } JSON",
+    };
+  }
   const handler = isMethod(request.method)
     ? (backend[request.method] as
         | ((
@@ -187,14 +265,21 @@ export async function handleBackendRequest(
       message: `this backend keeps nothing here, so ${String(request.method)} is refused`,
     };
   }
+  let caller: Caller;
+  try {
+    caller = rehydrateCaller(request.caller);
+  } catch {
+    return {
+      ok: false,
+      status: 400,
+      code: "invalid_request",
+      message: "invalid caller access",
+    };
+  }
   try {
     return {
       ok: true,
-      output: await handler(
-        rehydrateCaller(request.caller),
-        request.input,
-        signal,
-      ),
+      output: await handler(caller, request.input, signal),
     };
   } catch (error) {
     if (error instanceof HttpError) {
@@ -205,10 +290,15 @@ export async function handleBackendRequest(
         message: error.message,
       };
       if (error.hint !== undefined) answer.hint = error.hint;
+      if (error.retryAfter !== undefined) answer.retryAfter = error.retryAfter;
       return answer;
     }
-    const message = error instanceof Error ? error.message : String(error);
-    return { ok: false, status: 500, code: "internal", message };
+    return {
+      ok: false,
+      status: 500,
+      code: "internal",
+      message: "internal backend error",
+    };
   }
 }
 

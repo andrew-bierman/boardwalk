@@ -8,41 +8,43 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import type { Backend } from "@vercel/board";
-import { createDoBackend, handleBackendRequest } from "./core.ts";
-import type { BackendRequest } from "./core.ts";
+import {
+  createDoBackend,
+  handleBackendRequest,
+  isBackendRequest,
+} from "./core.ts";
 
-/** The Worker env the DO reads: the binding that reaches it. */
-interface Env {
-  BOARD: DurableObjectNamespace;
-}
+const INVALID_REQUEST = {
+  ok: false,
+  status: 400,
+  code: "invalid_request",
+  message: "the board's Durable Object answers { method, caller, input } JSON",
+} as const;
 
-export class BoardBackendDO extends DurableObject<Env> {
+export class BoardBackendDO extends DurableObject<unknown> {
   readonly #backend: Backend;
 
-  constructor(ctx: DurableObjectState, env: Env) {
+  constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env);
     this.#backend = createDoBackend(ctx);
-    void env;
   }
 
   /** Answers `{ method, caller, input }` JSON with the output, or the flat error. */
   async fetch(request: Request): Promise<Response> {
-    let parsed: BackendRequest;
+    let parsed: unknown;
     try {
-      parsed = (await request.json()) as BackendRequest;
+      parsed = await request.json();
     } catch {
-      return Response.json(
-        {
-          ok: false,
-          status: 400,
-          code: "invalid_request",
-          message:
-            "the board's Durable Object answers { method, caller, input } JSON",
-        },
-        { status: 400 },
-      );
+      return Response.json(INVALID_REQUEST, { status: 400 });
     }
-    const answer = await handleBackendRequest(this.#backend, parsed);
+    if (!isBackendRequest(parsed)) {
+      return Response.json(INVALID_REQUEST, { status: 400 });
+    }
+    const answer = await handleBackendRequest(
+      this.#backend,
+      parsed,
+      request.signal,
+    );
     return Response.json(answer, { status: answer.ok ? 200 : answer.status });
   }
 }

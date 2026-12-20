@@ -392,6 +392,7 @@ export function createWatchersRoutes(
           ? identity.access.can("sync", channel)
           : identity.access.readable(channel);
       for (;;) {
+        if (signal.aborted) return { matches: [] };
         sync.consume(identity.principalId);
         const leased = sync.leaseMatches(identity.principalId, {
           visible,
