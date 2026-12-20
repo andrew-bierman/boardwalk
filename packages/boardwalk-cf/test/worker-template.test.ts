@@ -1,8 +1,36 @@
 import { describe, expect, test } from "bun:test";
+import { readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createBackend } from "../src/backend.ts";
 import type { CfBinding } from "../src/cf.ts";
 import { handleBackendRequest, type BackendRequest } from "../src/do/core.ts";
-import { createWorkerHandler } from "../templates/worker/src/worker.ts";
+import { createWorkerHandler } from "../../../templates/worker/src/worker.ts";
+
+const newestSourceMtimeMs = (dir: string): number => {
+  let newest = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      newest = Math.max(newest, newestSourceMtimeMs(full));
+    } else if (entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts")) {
+      newest = Math.max(newest, statSync(full).mtimeMs);
+    }
+  }
+  return newest;
+};
+
+describe("boardwalk-cf dist freshness for workspace templates", () => {
+  test("packages/boardwalk-cf/dist/index.js is built and not older than src/", () => {
+    const pkgDir = fileURLToPath(
+      new URL("..", import.meta.url) as unknown as string,
+    );
+    const distIndex = join(pkgDir, "dist", "index.js");
+    const distMtime = statSync(distIndex).mtimeMs;
+    const srcMtime = newestSourceMtimeMs(join(pkgDir, "src"));
+    expect(distMtime).toBeGreaterThanOrEqual(srcMtime);
+  });
+});
 
 /**
  * In-process Durable Object namespace backed by real SQLite-shimmed backends,

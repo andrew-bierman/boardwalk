@@ -19,14 +19,18 @@ import { conformance, type ConformanceReport } from "@vercel/board/conformance";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createBackend } from "../src/backend.ts";
-import { cf, type CfBinding, type CfTransport } from "../src/cf.ts";
+import { createBackend } from "../packages/boardwalk-cf/src/backend.ts";
+import {
+  cf,
+  type CfBinding,
+  type CfTransport,
+} from "../packages/boardwalk-cf/src/cf.ts";
 import {
   handleBackendRequest,
   serializeCaller,
   type BackendAnswer,
   type BackendRequest,
-} from "../src/do/core.ts";
+} from "../packages/boardwalk-cf/src/do/core.ts";
 
 const CONFORMANCE_TOKEN = "conformance-test-token";
 const HEADER_PREFIX = /^\/__h\/([^/]+)(\/.*)?$/;

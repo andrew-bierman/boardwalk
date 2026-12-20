@@ -2,10 +2,7 @@
 // from index.ts (which re-exports BoardBackendDO from cloudflare:workers) so
 // Bun tests can exercise the exact same fetch handler in-process.
 //
-// The package's own source while running in-repo tests/receipts. Once
-// installed from npm, replace this relative import with:
-//   import { createBoardWorker, type BoardWorkerEnv } from "boardwalk-cf";
-import { createBoardWorker, type BoardWorkerEnv } from "../../../src/index.ts";
+import { createBoardWorker, type BoardWorkerEnv } from "boardwalk-cf";
 
 export type WorkerEnv = BoardWorkerEnv;
 

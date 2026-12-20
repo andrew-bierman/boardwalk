@@ -1,74 +1,28 @@
 {
-  "name": "boardwalk-cf",
-  "version": "0.1.0",
-  "description": "Boardwalk — run Vercel Board on Cloudflare Workers, SQLite Durable Objects, and D1.",
+  "name": "boardwalk-monorepo",
+  "private": true,
   "type": "module",
   "license": "MPL-2.0",
-  "author": "Andrew Bierman",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/andrew-bierman/boardwalk.git"
-  },
-  "homepage": "https://github.com/andrew-bierman/boardwalk#readme",
-  "bugs": {
-    "url": "https://github.com/andrew-bierman/boardwalk/issues"
-  },
-  "keywords": [
-    "boardwalk",
-    "cloudflare",
-    "durable-objects",
-    "cloudflare-workers",
-    "d1",
-    "vercel-board",
-    "vercel",
-    "board",
-    "backend",
-    "ai-agents",
-    "agent-orchestration",
-    "coding-agents"
+  "workspaces": [
+    "packages/*",
+    "apps/*",
+    "templates/*"
   ],
   "engines": {
     "node": ">=22.18"
   },
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
-    },
-    "./do": {
-      "types": "./dist/do.d.ts",
-      "import": "./dist/do.js"
-    },
-    "./sync": {
-      "types": "./dist/sync.d.ts",
-      "import": "./dist/sync.js"
-    },
-    "./package.json": "./package.json"
-  },
-  "files": [
-    "dist",
-    "templates",
-    "!templates/**/.wrangler",
-    "!templates/**/.wrangler/**",
-    "!templates/**/.dev.vars*",
-    "!templates/**/.env*",
-    "README.md",
-    "LICENSE"
-  ],
   "scripts": {
+    "build": "bun run --cwd packages/boardwalk-cf build",
     "conformance": "bun run scripts/conformance.ts",
-    "receipt:workerd": "bun run scripts/receipt-workerd.ts",
-    "build": "tsdown",
-    "prepublishOnly": "bun check && bun test && bun run build",
-    "fmt:check": "bun fmt --check"
-  },
-  "dependencies": {
-    "@vercel/board": "0.87.1",
-    "drizzle-orm": "^0.45.4"
+    "receipt:workerd": "bun run build && bun run scripts/receipt-workerd.ts",
+    "verify-package": "bun run build && bun run scripts/verify-package.ts",
+    "fmt:check": "bun fmt --check",
+    "typecheck": "bun run build && bun check && ./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20260830.1",
     "@types/bun": "1.4.4",
+    "@vercel/board": "0.87.1",
     "tsdown": "0.23.7",
     "typescript": "^5.8.0",
     "wrangler": "4.151.3"

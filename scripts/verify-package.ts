@@ -1,12 +1,19 @@
 /**
- * Verifies the publishable npm tarball contents via `npm pack --dry-run --json`:
- *  1. The built repository includes all required `dist/*`, `templates/worker/*`, and root
- *     package files and excludes `.wrangler`, `.dev.vars`, and `.env` artifacts.
+ * Verifies the publishable `boardwalk-cf` npm tarball contents via `npm pack --dry-run --json`:
+ *  1. The built `packages/boardwalk-cf` package includes all required `dist/*` and package
+ *     metadata files and excludes `.wrangler`, `.dev.vars`, and `.env` artifacts.
  *  2. A disposable copy under `TMPDIR` with planted canary secret/state files still ships
  *     every required entry and excludes all canaries, proving `package.json` `files` rules
  *     actively protect against leaking local credentials or Wrangler state.
  */
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,7 +21,7 @@ import { fileURLToPath } from "node:url";
 const here = (rel: string): string =>
   fileURLToPath(new URL(rel, import.meta.url) as unknown as string);
 
-const repoRoot = here("../");
+const packageDir = here("../packages/boardwalk-cf/");
 
 const REQUIRED_PATHS = [
   "dist/index.js",
@@ -23,11 +30,6 @@ const REQUIRED_PATHS = [
   "dist/do.d.ts",
   "dist/sync.js",
   "dist/sync.d.ts",
-  "templates/worker/migrations/0000_create_boards_directory.sql",
-  "templates/worker/src/index.ts",
-  "templates/worker/src/worker.ts",
-  "templates/worker/tsconfig.json",
-  "templates/worker/wrangler.jsonc",
   "package.json",
   "README.md",
   "LICENSE",
@@ -36,14 +38,14 @@ const REQUIRED_PATHS = [
 const FORBIDDEN_PATH = /(^|\/)(\.wrangler(\/|$)|\.dev\.vars|\.env)/;
 
 const CANARY_FILES: readonly { relPath: string; content: string }[] = [
-  { relPath: "templates/worker/.dev.vars", content: "BOARD_TOKEN=canary\n" },
+  { relPath: ".dev.vars", content: "BOARD_TOKEN=canary\n" },
   {
-    relPath: "templates/worker/.dev.vars.local",
+    relPath: ".dev.vars.local",
     content: "BOARD_TOKEN=canary-local\n",
   },
-  { relPath: "templates/worker/.env", content: "BOARD_TOKEN=canary-env\n" },
+  { relPath: ".env", content: "BOARD_TOKEN=canary-env\n" },
   {
-    relPath: "templates/worker/.wrangler/state/canary",
+    relPath: ".wrangler/state/canary",
     content: "canary-state\n",
   },
 ];
@@ -105,14 +107,8 @@ const verifyCanaryExclusions = (tempBase: string): string[] => {
   mkdirSync(tempBase, { recursive: true });
   const scratchDir = mkdtempSync(join(tempBase, "verify-package-"));
   try {
-    for (const entry of [
-      "package.json",
-      "README.md",
-      "LICENSE",
-      "dist",
-      "templates",
-    ]) {
-      cpSync(join(repoRoot, entry), join(scratchDir, entry), {
+    for (const entry of ["package.json", "README.md", "LICENSE", "dist"]) {
+      cpSync(join(packageDir, entry), join(scratchDir, entry), {
         recursive: true,
       });
     }
@@ -129,16 +125,43 @@ const verifyCanaryExclusions = (tempBase: string): string[] => {
   }
 };
 
+const assertNoWorkspaceSpecifiers = (): void => {
+  const pkg = JSON.parse(
+    readFileSync(join(packageDir, "package.json"), "utf8"),
+  ) as Record<string, unknown>;
+  for (const field of [
+    "dependencies",
+    "optionalDependencies",
+    "peerDependencies",
+  ]) {
+    const deps = pkg[field];
+    if (typeof deps !== "object" || deps === null || Array.isArray(deps)) {
+      continue;
+    }
+    for (const [name, spec] of Object.entries(
+      deps as Record<string, unknown>,
+    )) {
+      if (typeof spec === "string" && spec.startsWith("workspace:")) {
+        throw new Error(
+          `publishable packages/boardwalk-cf/package.json must not declare workspace protocol in ${field}.${name}: ${spec}`,
+        );
+      }
+    }
+  }
+};
+
 const main = (): void => {
   const tempBase = resolveTempBase();
   mkdirSync(tempBase, { recursive: true });
 
-  const repoPaths = packDryRunPaths(repoRoot, tempBase);
-  assertPackagePaths(repoPaths, "repo pack");
+  assertNoWorkspaceSpecifiers();
+
+  const packagePaths = packDryRunPaths(packageDir, tempBase);
+  assertPackagePaths(packagePaths, "package pack");
 
   const canaryPaths = verifyCanaryExclusions(tempBase);
   console.log(
-    `verified ${repoPaths.length} package entries (${canaryPaths.length} with ${CANARY_FILES.length} secret/state canaries excluded)`,
+    `verified ${packagePaths.length} package entries (${canaryPaths.length} with ${CANARY_FILES.length} secret/state canaries excluded)`,
   );
 };
 
