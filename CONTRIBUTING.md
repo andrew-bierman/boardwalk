@@ -1,21 +1,27 @@
-# Contributing to Boardwalk (`boardwalk-cf`)
+# 🏖️ Contributing to Boardwalk (`boardwalk-cf`)
 
 ## Setup
 
+Run `bun run build` before typechecking or running Worker template checks so `packages/boardwalk-cf/dist/` is up to date for workspace consumers:
+
 ```bash
 bun install
-bun test          # green before you start
-bun run conformance
+bun run build
+bun test              # green before you start
+bun run conformance   # 134/134 @vercel/board/conformance over HTTP
 ```
 
 ## Rules
 
-- Tests run against the real protocol — the bun:sqlite shim in-process, the workerd receipt against `templates/worker/`. No mocks.
-- One storage seam: only `src/storage/` knows the SQL engine.
-- Strict types, explicit `.ts` extensions, gitmoji commits, one logical change per commit.
-- The conformance suite is the done bar: `ok` on core/paging/tasks/watchers/sync, skips only for the declared 501 groups.
-- Run `bun fmt --check && bun check && bun test` before every push, and run `bun run conformance && bun run receipt:workerd && bun run build` before opening or updating a PR.
+- **No mocks**: Tests exercise the real protocol — the `bun:sqlite` shim in-process (`packages/boardwalk-cf/src/storage/shim.ts`) and the live `workerd` receipt against `templates/worker/`.
+- **One storage seam**: Only `packages/boardwalk-cf/src/storage/` knows the SQL engine. Routes and stores never touch `ctx.storage.sql` or `bun:sqlite` directly.
+- **Synchronous transactions**: Nothing `await`s while holding a storage transaction, and cursors are fully consumed before the next `await`.
+- **Strict types & conventions**: Strict TypeScript (`noUncheckedIndexedAccess`, no `any`), explicit `.ts` import extensions, Gitmoji commits, one logical change per commit.
+- **Conformance is the done bar**: All 12 `@vercel/board@0.87.1` capability groups implemented with `0` skipped `501` groups and `134/134` executable checks passing both in-process and live on `workerd`.
+- **Pre-push & pre-PR gates**:
+  - Before every push: `bun fmt --check && bun lint --max-warnings=0 && bun run typecheck && bun test`
+  - Before opening or updating a PR: `bun run conformance && bun run receipt:workerd && bun run verify-package`
 
-## Pull requests
+## Pull Requests
 
-Topic branches (`feat/*`, `fix/*`, `docs/*`) merge to `main` when CI is green. Releases are `0.x` versions tagged `vX.Y.Z`; the release workflow publishes with npm provenance and creates a GitHub Release. See [`ROADMAP.md`](./ROADMAP.md) and [`docs/RELEASING.md`](./docs/RELEASING.md) for project status and release steps.
+Topic branches (`feat/*`, `fix/*`, `docs/*`) merge to `main` when CI is green. Releases are `0.x` versions tagged `vX.Y.Z`; the release workflow publishes `boardwalk-cf` with npm provenance and creates a GitHub Release. See [`ROADMAP.md`](./ROADMAP.md) and [`docs/RELEASING.md`](./docs/RELEASING.md) for project status and release steps.

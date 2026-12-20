@@ -1,0 +1,21 @@
+{
+  "name": "boardwalk",
+  "version": "0.1.0",
+  "description": "Use Vercel Board (`vb`) against Boardwalk on Cloudflare Workers, Durable Objects, D1, R2, and Cloudflare Access — including multi-board routing, `/admin/*` ops, GitHub Projects v2 sync, and local/$0 or `@cloudflare/sandbox` agent runners.",
+  "author": {
+    "name": "Andrew Bierman"
+  },
+  "homepage": "https://github.com/andrew-bierman/boardwalk",
+  "repository": "https://github.com/andrew-bierman/boardwalk",
+  "license": "MPL-2.0",
+  "keywords": [
+    "boardwalk",
+    "vercel-board",
+    "cloudflare",
+    "durable-objects",
+    "d1",
+    "r2",
+    "agent-orchestration"
+  ],
+  "skills": ["./skills/boardwalk"]
+}
