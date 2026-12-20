@@ -23,10 +23,11 @@ import {
 } from "@vercel/board";
 import { FULL_ACCESS, parseCan } from "@vercel/board/access";
 import type { Access } from "@vercel/board/access";
-import { messageRef } from "../model/messages.ts";
+import { redactTombstone } from "../model/messages.ts";
 import type { JournalEntry, JsonValue } from "../model/types.ts";
 import type { BoardStore } from "../store/store.ts";
 import type { SyncStore } from "../store/sync-store.ts";
+import { toViewPayload } from "../events/view.ts";
 import type { WaiterRefusal, Waiters } from "../events/waiters.ts";
 
 /** The protocol's long-poll ceiling, in seconds. */
@@ -182,39 +183,20 @@ function isRecord(value: unknown): value is { [key: string]: JsonValue } {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** A stored payload as clients see it, ids as refs. */
-export function toViewPayload(payload: JsonValue): Record<string, JsonValue> {
-  if (!isRecord(payload)) return {};
-  const view: Record<string, JsonValue> = {};
-  for (const [key, value] of Object.entries(payload)) {
-    if (key === "token") continue;
-    if (
-      (key === "id" || key === "re" || key === "replyTo" || key === "thread") &&
-      typeof value === "number"
-    ) {
-      view[key] = messageRef(value);
-    } else if (key === "needs" && Array.isArray(value)) {
-      view[key] = value.map((need) =>
-        typeof need === "number" ? messageRef(need) : need,
-      );
-    } else {
-      view[key] = value;
-    }
-  }
-  return view;
-}
+export { toViewPayload };
 
 /** One journal row → one event view, as a match hands it to its watcher. */
 export function eventView(
   row: JournalEntry,
   message: MessageView | null,
 ): BoardEventView {
+  const view = message === null ? null : redactTombstone(message);
   const event = {
     cursor: String(row.seq),
     type: row.type,
     createdAt: row.createdAt,
-    payload: toViewPayload(row.payload),
-    ...(message !== null ? { message } : {}),
+    payload: toViewPayload(row.payload, view?.deleted === true),
+    ...(view !== null ? { message: view } : {}),
   };
   return event as unknown as BoardEventView;
 }
@@ -251,7 +233,8 @@ export function createWatchersRoutes(
         : row.payload.id;
     const read =
       payloadId === null ? null : store.getMessage(String(payloadId));
-    const message = read !== null && read.ok ? read.value : null;
+    const message =
+      read !== null && read.ok ? redactTombstone(read.value) : null;
     return {
       ...leased,
       event: eventView(

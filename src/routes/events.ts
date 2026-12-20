@@ -35,15 +35,10 @@ import {
 import { FULL_ACCESS, InvalidCan, parseCan } from "@vercel/board/access";
 import type { Access } from "@vercel/board/access";
 import { decodeEventCursor } from "../model/cursors.ts";
-import { createLabels } from "../model/labels.ts";
-import { messageRef } from "../model/messages.ts";
-import type {
-  BoardLabels,
-  JournalEntry,
-  JsonValue,
-  TaskStateName,
-} from "../model/types.ts";
+import { messageRef, redactTombstone } from "../model/messages.ts";
+import type { JournalEntry, JsonValue, TaskStateName } from "../model/types.ts";
 import type { BoardStore } from "../store/store.ts";
+import { toViewPayload } from "../events/view.ts";
 import type { WaiterRefusal, Waiters } from "../events/waiters.ts";
 
 /** The protocol's long-poll ceiling, in seconds. */
@@ -52,8 +47,6 @@ const WAIT_CAP_SECONDS = 300;
 const DEFAULT_PAGE = 200;
 /** The largest page the storage core answers in one read. */
 const MAX_PAGE = 500;
-
-const labelApi = createLabels();
 
 /** The parsed events query board() hands the backend, exactly as served. */
 export type EventsInput = Parameters<Backend["events"]>[1];
@@ -133,14 +126,6 @@ function accessOf(caller: Caller): Access {
 /** Whether the caller may read a journal row: its message's channel, or readsAll for non-message rows. */
 function isReadable(access: Access, message: MessageView | null): boolean {
   return message === null ? access.readsAll : access.readable(message.channel);
-}
-
-function isLabelMap(value: JsonValue): value is BoardLabels {
-  if (!isRecord(value)) return false;
-  for (const carried of Object.values(value)) {
-    if (typeof carried !== "string") return false;
-  }
-  return true;
 }
 
 /** The thread an event's payload names, as a ref. */
@@ -261,13 +246,6 @@ function taskStateForEvent(
   }
 }
 
-/** A tombstone reads as it was left: no text, no labels, no reactions. */
-function viewOf(message: MessageView): MessageView {
-  return message.deleted
-    ? { ...message, text: "", labels: {}, reactions: {} }
-    : message;
-}
-
 /** Projects the message snapshot at the time of a task lifecycle event. */
 function messageForEvent(
   row: JournalEntry,
@@ -333,36 +311,6 @@ function messageIdOf(payload: JsonValue): string | null {
     : null;
 }
 
-/** A stored payload as clients see it, keyed as the protocol carries it. */
-function toViewPayload(
-  payload: JsonValue,
-  redacted = false,
-): Record<string, JsonValue> {
-  if (!isRecord(payload)) return {};
-  const view: Record<string, JsonValue> = {};
-  for (const [key, value] of Object.entries(payload)) {
-    if (key === "token") continue; // a claim's token never reaches a view
-    if (redacted && key === "text") {
-      view[key] = "";
-    } else if (redacted && key === "labels") {
-      view[key] = {};
-    } else if (key === "id" || key === "re" || key === "replyTo") {
-      view[key] = typeof value === "number" ? messageRef(value) : value;
-    } else if (key === "thread" && typeof value === "number") {
-      view[key] = messageRef(value);
-    } else if (key === "needs" && Array.isArray(value)) {
-      view[key] = value.map((need) =>
-        typeof need === "number" ? messageRef(need) : need,
-      );
-    } else if (key === "labels" && isLabelMap(value)) {
-      view[key] = labelApi.fromStoredLabels(value);
-    } else {
-      view[key] = value;
-    }
-  }
-  return view;
-}
-
 export function createEventsRoutes(
   store: BoardStore,
   waiters: Waiters,
@@ -399,7 +347,7 @@ export function createEventsRoutes(
       const read = id === null ? null : store.getMessage(id);
       const message = messageForEvent(
         row,
-        read !== null && read.ok ? viewOf(read.value) : null,
+        read !== null && read.ok ? redactTombstone(read.value) : null,
       );
       if (isReadable(access, message) && matchesFilters(row, message, input)) {
         matched.push(toEventView(row, message));

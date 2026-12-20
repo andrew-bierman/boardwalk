@@ -28,6 +28,7 @@ import { FULL_ACCESS, parseCan } from "@vercel/board/access";
 import type { Access, Permission } from "@vercel/board/access";
 import { encodeThreadBoundary, type ThreadBoundary } from "../model/cursors.ts";
 import { createLabels } from "../model/labels.ts";
+import { redactTombstone } from "../model/messages.ts";
 import type { AuthorBlob, LabelRefusal, StoreRefusal } from "../model/types.ts";
 import type { BoardStore } from "../store/store.ts";
 
@@ -344,10 +345,8 @@ function pageLimit(
   return Math.min(limit, max);
 }
 
-/** A tombstone reads as it was left: no text, no labels. */
-function viewOf(message: MessageView): MessageView {
-  return message.deleted ? { ...message, text: "", labels: {} } : message;
-}
+/** A tombstone reads as it was left: no text, no labels, no reactions. */
+const viewOf = redactTombstone;
 
 // ---------------------------------------------------------------------------
 // The routes.
