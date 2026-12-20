@@ -22,4 +22,7 @@
       "bucket_name": "boardwalk-blobs",
     },
   ],
+  // Required before `wrangler deploy`: the URL people reach this Worker at. Without it a
+  // production Worker refuses every request with 500 board_url_required.
+  // "vars": { "BOARD_URL": "https://boardwalk-worker.<subdomain>.workers.dev" },
 }

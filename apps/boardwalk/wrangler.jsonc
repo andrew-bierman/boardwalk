@@ -36,6 +36,9 @@
   },
   "vars": {
     "BOARD_NAME": "general",
+    // Required before `wrangler deploy`: the URL people reach this Worker at. Without it a
+    // production Worker refuses every request with 500 board_url_required.
+    // "BOARD_URL": "https://boardwalk.<subdomain>.workers.dev",
     "RUNNER_KIND": "local",
     "RUNNER_MODE": "pull",
     // Optional push mode over cloudflared tunnel (set RUNNER_PUSH_SECRET as a Worker secret):
