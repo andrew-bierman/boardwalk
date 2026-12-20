@@ -674,6 +674,21 @@ export function createSyncRoutes(
             `an inbox event id is ${INBOX_EVENT_ID_MAX} characters at most, got ${event.id.length}`,
           );
         }
+        for (const location of [
+          event.event.channel,
+          event.event.thread,
+          "subthread" in event.event ? event.event.subthread : null,
+        ]) {
+          if (
+            location !== null &&
+            location !== undefined &&
+            !location.startsWith(`${body.key}:`)
+          ) {
+            throw badRequest(
+              `an inbox's platform locations belong to its sync key: ${location} isn't ${body.key}'s`,
+            );
+          }
+        }
       }
       const made = sync.pushInbox(
         body.key,
