@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { ShimStorage } from "../storage/shim.ts";
 import { initSchema, SCHEMA_VERSION } from "./schema.ts";
+import { SyncStore } from "./sync-store.ts";
 
 function indexColumns(storage: ShimStorage, indexName: string): string[] {
   return storage.sql
@@ -193,6 +194,112 @@ describe("schema initialization and migrations", () => {
       // Re-running initSchema after migration stays a safe no-op.
       initSchema(storage);
       expect(schemaVersion(storage)).toBe("2");
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("SyncStore on a migrated v1 database preserves legacy rows under empty owner and isolates new principal pushes", () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      storage.sql.exec(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+      );
+      storage.sql.exec(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', '1')",
+      );
+      storage.sql.exec(`
+        CREATE TABLE inbox_events (
+          id TEXT PRIMARY KEY,
+          key TEXT NOT NULL,
+          dedupe TEXT NOT NULL,
+          thread TEXT NOT NULL,
+          arrival INTEGER NOT NULL,
+          event TEXT NOT NULL,
+          raw TEXT,
+          lease_until TEXT,
+          acked INTEGER NOT NULL DEFAULT 0,
+          attempt INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        )
+      `);
+      storage.sql.exec(
+        "CREATE UNIQUE INDEX inbox_events_dedupe ON inbox_events (key, dedupe)",
+      );
+      storage.sql.exec(
+        "CREATE INDEX inbox_events_delivery ON inbox_events (key, arrival)",
+      );
+      storage.sql.exec(
+        `INSERT INTO inbox_events
+           (id, key, dedupe, thread, arrival, event, raw, lease_until, acked, attempt, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?)`,
+        "slack\u001fevt-1",
+        "slack",
+        "evt-1",
+        "slack:C1:1",
+        1,
+        '{"kind":"message","channel":"slack:C1","thread":"slack:C1:1"}',
+        '{"legacy":true}',
+        "2026-01-01T00:00:00.000Z",
+      );
+
+      const sync = new SyncStore(storage, {
+        now: () => "2026-01-02T00:00:00.000Z",
+        reads: {
+          eventsAfter: () => [],
+          journalHead: () => 0,
+          message: () => null,
+        },
+      });
+
+      expect(schemaVersion(storage)).toBe("2");
+      // Legacy row stays under owner = '' and is not visible to real principals.
+      expect(sync.listInbox("", "slack", { limit: 10 })).toHaveLength(1);
+      expect(sync.listInbox("prj_a", "slack", { limit: 10 })).toEqual([]);
+      expect(sync.listInbox("prj_b", "slack", { limit: 10 })).toEqual([]);
+
+      // New pushes with the same key and event id are isolated per principal.
+      const pushA = sync.pushInbox("prj_a", "slack", [
+        {
+          id: "evt-1",
+          event: { kind: "message", channel: "slack:C1", thread: "slack:C1:1" },
+          raw: { owner: "A" },
+        },
+      ]);
+      const pushB = sync.pushInbox("prj_b", "slack", [
+        {
+          id: "evt-1",
+          event: { kind: "message", channel: "slack:C1", thread: "slack:C1:1" },
+          raw: { owner: "B" },
+        },
+      ]);
+      expect(pushA.ok).toBe(true);
+      expect(pushB.ok).toBe(true);
+
+      const listA = sync.listInbox("prj_a", "slack", { limit: 10 });
+      const listB = sync.listInbox("prj_b", "slack", { limit: 10 });
+      expect(listA).toHaveLength(1);
+      expect(listA[0]!.raw).toEqual({ owner: "A" });
+      expect(listB).toHaveLength(1);
+      expect(listB[0]!.raw).toEqual({ owner: "B" });
+
+      const leasedA = sync.nextInbox("prj_a", "slack", {
+        visible: () => true,
+        limit: 10,
+        now: Date.parse("2026-01-02T00:00:00.000Z"),
+      });
+      expect(leasedA).toHaveLength(1);
+      expect(leasedA[0]!.raw).toEqual({ owner: "A" });
+      expect(
+        sync.ackInbox("prj_b", "slack", leasedA[0]!.id, {
+          lease: leasedA[0]!.lease,
+        }),
+      ).toBe("gone");
+      expect(
+        sync.ackInbox("prj_a", "slack", leasedA[0]!.id, {
+          lease: leasedA[0]!.lease,
+        }),
+      ).toBe("acked");
     } finally {
       storage.close();
     }
