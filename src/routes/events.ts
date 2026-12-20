@@ -32,6 +32,8 @@ import {
   type EventsPage,
   type MessageView,
 } from "@vercel/board";
+import { FULL_ACCESS, parseCan } from "@vercel/board/access";
+import type { Access } from "@vercel/board/access";
 import { decodeEventCursor } from "../model/cursors.ts";
 import { createLabels } from "../model/labels.ts";
 import { messageRef } from "../model/messages.ts";
@@ -112,6 +114,27 @@ function channelMatches(channel: string, filter: string): boolean {
 
 function isRecord(value: unknown): value is { [key: string]: JsonValue } {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** What channels this caller may read, normalized across both caller shapes. */
+function accessOf(caller: Caller): Access {
+  if ("identity" in caller) return caller.identity.principal.access;
+  return caller.can === undefined
+    ? FULL_ACCESS
+    : FULL_ACCESS.narrow(parseCan(caller.can));
+}
+
+/** Whether the caller may read a journal row based on its message or payload channel. */
+function isReadable(
+  access: Access,
+  row: JournalEntry,
+  message: MessageView | null,
+): boolean {
+  if (message !== null) return access.readable(message.channel);
+  if (isRecord(row.payload) && typeof row.payload.channel === "string") {
+    return access.readable(row.payload.channel);
+  }
+  return access.readsAll;
 }
 
 function isLabelMap(value: JsonValue): value is BoardLabels {
@@ -349,6 +372,7 @@ export function createEventsRoutes(
   function readPage(
     from: number,
     input: EventsInput,
+    access: Access,
   ): { events: BoardEventView[]; cursor: number; full: boolean } {
     const rows = store.eventsAfter(from, pageSize);
     const matched: BoardEventView[] = [];
@@ -361,7 +385,10 @@ export function createEventsRoutes(
         row,
         read !== null && read.ok ? read.value : null,
       );
-      if (matchesFilters(row, message, input)) {
+      if (
+        isReadable(access, row, message) &&
+        matchesFilters(row, message, input)
+      ) {
         matched.push(toEventView(row, message));
       }
     }
@@ -399,7 +426,8 @@ export function createEventsRoutes(
     }
   }
 
-  const events: EventsMethod = async (_caller, input, signal) => {
+  const events: EventsMethod = async (caller, input, signal) => {
+    const access = accessOf(caller);
     if (input.last !== undefined) {
       throw new HttpError(
         501,
@@ -414,7 +442,7 @@ export function createEventsRoutes(
 
     for (;;) {
       if (signal.aborted) return { events: [], cursor: String(cursor) };
-      const page = readPage(cursor, input);
+      const page = readPage(cursor, input, access);
       cursor = page.cursor;
       if (page.events.length > 0) {
         return { events: page.events, cursor: String(cursor) };

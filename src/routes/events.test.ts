@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import type { Caller } from "@vercel/board";
+import type { Caller, SelfCaller, VerifiedCaller } from "@vercel/board";
+import { FULL_ACCESS, compileAccess } from "@vercel/board/access";
 import { createEventsRoutes, type EventsMethod } from "./events.ts";
 import { createWaiters, type Waiters } from "../events/waiters.ts";
 import type { AuthorBlob } from "../model/types.ts";
 import { ShimStorage } from "../storage/shim.ts";
+import { commit, fenceless } from "../store/commit.ts";
 import { BoardStore } from "../store/store.ts";
 
 const AUTHOR: AuthorBlob = {
@@ -447,6 +449,198 @@ describe("the events long-poll", () => {
       expect("token" in (claimedEvent?.payload ?? {})).toBe(false);
     } finally {
       fx.store.close();
+    }
+  });
+
+  test("enforces caller channel read authorization for VerifiedCaller and SelfCaller", async () => {
+    const storage = new ShimStorage(":memory:");
+    const store = new BoardStore(storage);
+    const waiters = createWaiters({ cadenceMs: CADENCE_MS });
+    store.onCommit((seqs) => waiters.wake(seqs));
+    const { events } = createEventsRoutes(store, waiters);
+    try {
+      store.createChannel("dev");
+      store.createChannel("dev/sub");
+      store.createChannel("secret");
+
+      const devPost = post(store, "dev post", "dev");
+      const devSubPost = post(store, "dev sub post", "dev/sub");
+      const secretPost = post(store, "secret post", "secret");
+      store.edit(secretPost, { text: "secret edited", actor: "ada" });
+      store.deleteMessage(secretPost, { actor: "ada" });
+      const devTask = store.createTask({
+        channel: "dev",
+        text: "dev task",
+        author: AUTHOR,
+        owner: "prj_1",
+      });
+      if (!devTask.ok) throw new Error("dev task failed");
+      const secretTask = store.createTask({
+        channel: "secret",
+        text: "secret task",
+        author: AUTHOR,
+        owner: "prj_1",
+      });
+      if (!secretTask.ok) throw new Error("secret task failed");
+
+      // A board-wide row carrying no message id and no channel requires readsAll.
+      commit(storage, {
+        claim: fenceless,
+        conflict: () => null,
+        apply: (tx) => {
+          tx.journal("actor.seen", null, { actor: "agent:ada" });
+          return { ok: true, value: null };
+        },
+      });
+
+      const narrowedVerified: VerifiedCaller = {
+        identity: {
+          principal: {
+            id: "prj_run",
+            kind: "deployment",
+            handle: "run",
+            expiresAt: null,
+            scope: "dev/=read",
+            access: FULL_ACCESS.narrow(compileAccess({ "dev/": ["read"] })),
+          },
+          author: {
+            actor: "agent:narrow",
+            principal: "prj_run",
+            profile: null,
+          },
+          actor: {
+            id: "agent:narrow",
+            kind: "agent",
+            handle: "narrow",
+            name: "Narrow",
+            avatar: null,
+          },
+        },
+        origin: {},
+      };
+
+      const fullVerified: VerifiedCaller = {
+        identity: {
+          principal: {
+            id: "prj_run",
+            kind: "deployment",
+            handle: "run",
+            expiresAt: null,
+            access: FULL_ACCESS,
+          },
+          author: { actor: "agent:ada", principal: "prj_run", profile: null },
+          actor: {
+            id: "agent:ada",
+            kind: "agent",
+            handle: "ada",
+            name: "Ada",
+            avatar: null,
+          },
+        },
+        origin: {},
+      };
+
+      const narrowedSelf: SelfCaller = {
+        self: null,
+        can: "dev/=read",
+        origin: {},
+      };
+
+      for (const caller of [narrowedVerified, narrowedSelf] as const) {
+        const page = await events(
+          caller,
+          { after: "0" },
+          new AbortController().signal,
+        );
+        expect(page.cursor).toBe(String(store.journalHead()));
+        expect(
+          page.events.map((event) => ({
+            type: event.type,
+            id: event.message?.id ?? null,
+            channel:
+              event.message?.channel ??
+              (typeof (event.payload as { channel?: unknown }).channel ===
+              "string"
+                ? (event.payload as { channel: string }).channel
+                : null),
+          })),
+        ).toEqual([
+          { type: "channel.created", id: null, channel: "dev" },
+          { type: "channel.created", id: null, channel: "dev/sub" },
+          { type: "message.posted", id: devPost, channel: "dev" },
+          { type: "message.posted", id: devSubPost, channel: "dev/sub" },
+          {
+            type: "task.created",
+            id: devTask.value.message.id,
+            channel: "dev",
+          },
+        ]);
+
+        // Asking explicitly for an unreadable channel yields nothing.
+        const forbiddenChannel = await events(
+          caller,
+          { after: "0", channel: "secret" },
+          new AbortController().signal,
+        );
+        expect(forbiddenChannel.events).toEqual([]);
+      }
+
+      // Full-access callers (both VerifiedCaller and SelfCaller) see every event.
+      for (const caller of [fullVerified, CALLER] as const) {
+        const page = await events(
+          caller,
+          { after: "0" },
+          new AbortController().signal,
+        );
+        expect(page.events).toHaveLength(11);
+        expect(page.events.some((event) => event.type === "actor.seen")).toBe(
+          true,
+        );
+        expect(
+          page.events.some(
+            (event) =>
+              event.type === "channel.created" &&
+              (event.payload as { channel?: unknown }).channel === "secret",
+          ),
+        ).toBe(true);
+        expect(
+          page.events.some(
+            (event) =>
+              event.type === "message.edited" &&
+              event.message?.id === secretPost,
+          ),
+        ).toBe(true);
+        expect(
+          page.events.some(
+            (event) =>
+              event.type === "message.deleted" &&
+              event.message?.id === secretPost,
+          ),
+        ).toBe(true);
+        expect(
+          page.events.some(
+            (event) =>
+              event.type === "task.created" &&
+              event.message?.id === secretTask.value.message.id,
+          ),
+        ).toBe(true);
+      }
+
+      // A held poll for a narrowed caller stays quiet on secret writes and wakes on dev writes.
+      const held = events(
+        narrowedSelf,
+        { after: String(store.journalHead()), wait: 5 },
+        new AbortController().signal,
+      );
+      await sleep(40);
+      post(store, "another secret", "secret");
+      await sleep(40);
+      const visible = post(store, "visible now", "dev/sub");
+      const woke = await held;
+      expect(woke.events).toHaveLength(1);
+      expect(woke.events[0]?.message?.id).toBe(visible);
+    } finally {
+      store.close();
     }
   });
 });
