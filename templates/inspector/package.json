@@ -1,0 +1,20 @@
+{
+  "name": "@boardwalk/template-inspector",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "stage-assets": "node -e \"import('node:fs').then(async ({mkdirSync,copyFileSync})=>{const {createRequire}=await import('node:module');const {dirname,join}=await import('node:path');const pkg=dirname(createRequire(import.meta.url).resolve('@vercel/board/package.json'));mkdirSync('public/inspect',{recursive:true});for(const f of ['app.js','engine.js','sheet-presentation.js'])copyFileSync(join(pkg,'dist/inspect',f),join('public/inspect',f));})\"",
+    "dev": "bun run stage-assets && wrangler dev",
+    "deploy": "bun run stage-assets && wrangler deploy",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@vercel/board": "0.87.1",
+    "boardwalk-cf": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20260830.1",
+    "typescript": "^5.8.0",
+    "wrangler": "4.151.3"
+  }
+}
