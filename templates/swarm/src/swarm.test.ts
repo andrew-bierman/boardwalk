@@ -303,20 +303,44 @@ describe("@boardwalk/template-swarm", () => {
       );
       expect(valid).toBe(true);
 
-      // Non-HTTPS push URL is rejected fail-closed
-      const httpPushRes = await swarm.fetch(
-        new Request("https://swarm.example/api/runs", {
-          method: "POST",
-          headers: auth,
-          body: JSON.stringify({
-            repo: "acme/web",
-            goal: "Insecure push should fail",
-            scenario: "pipeline",
-          }),
-        }),
-        { ...pushEnv, RUNNER_PUSH_URL: "http://runner.internal/hook" },
+      // Non-HTTPS, IP literal, and internal push URLs are rejected fail-closed (503) BEFORE creating any board state
+      const beforeRunsRes = await swarm.fetch(
+        new Request("https://swarm.example/api/runs", { headers: auth }),
+        pushEnv,
       );
-      expect(httpPushRes.status).toBe(502);
+      const beforeCount = ((await beforeRunsRes.json()) as { runs: unknown[] })
+        .runs.length;
+
+      for (const badPushUrl of [
+        "http://runner.example.com/hook",
+        "https://127.0.0.1/hook",
+        "https://169.254.169.254/latest/meta-data",
+        "https://runner.internal/hook",
+        "https://runner.example.com/hook?x=1",
+        "https://runner.example.com/hook#frag",
+      ]) {
+        const badPushRes = await swarm.fetch(
+          new Request("https://swarm.example/api/runs", {
+            method: "POST",
+            headers: auth,
+            body: JSON.stringify({
+              repo: "acme/web",
+              goal: "Insecure push should fail before writing",
+              scenario: "pipeline",
+            }),
+          }),
+          { ...pushEnv, RUNNER_PUSH_URL: badPushUrl },
+        );
+        expect(badPushRes.status).toBe(503);
+      }
+
+      const afterRunsRes = await swarm.fetch(
+        new Request("https://swarm.example/api/runs", { headers: auth }),
+        pushEnv,
+      );
+      const afterCount = ((await afterRunsRes.json()) as { runs: unknown[] })
+        .runs.length;
+      expect(afterCount).toBe(beforeCount);
 
       // Sandbox runner binding adapter
       const sandboxCalls: string[] = [];
@@ -432,6 +456,151 @@ describe("@boardwalk/template-swarm", () => {
       const updated = listBody.runs.find((r) => r.slug === launchBody.run.slug);
       expect(updated?.status).toBe("timed_out");
       expect(updated?.tasks.canceled).toBe(1);
+
+      // Stopping an already-terminal run is an idempotent no-op
+      const repeatStop = await swarm.fetch(
+        new Request(
+          `https://swarm.example/api/runs/${launchBody.run.slug}/stop`,
+          {
+            method: "POST",
+            headers: { authorization: "Bearer remote-secret" },
+          },
+        ),
+        remoteSwarmEnv,
+      );
+      expect(repeatStop.status).toBe(200);
+      const repeatBody = (await repeatStop.json()) as {
+        alreadyTerminal: boolean;
+        canceledTasks: number;
+      };
+      expect(repeatBody.alreadyTerminal).toBe(true);
+      expect(repeatBody.canceledTasks).toBe(0);
+
+      // Remote /api/live emits id: <cursor> frames and honors Last-Event-ID
+      const remoteSse = await swarm.fetch(
+        new Request("https://swarm.example/api/live?once=1", {
+          headers: { authorization: "Bearer remote-secret" },
+        }),
+        remoteSwarmEnv,
+      );
+      expect(remoteSse.status).toBe(200);
+      const remoteSseText = await remoteSse.text();
+      expect(remoteSseText).toContain("event: snapshot");
+      expect(remoteSseText).toContain("id: ");
+      expect(remoteSseText).toContain("event: board");
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("enforces verified-principal CSRF on /board/* and /api/* even with spoofed Bearer header, and rejects oversized bodies", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      // Mint a real RS256 Cloudflare Access JWT with Web Crypto for cookie-auth CSRF testing
+      const keyPair = (await crypto.subtle.generateKey(
+        {
+          name: "RSASSA-PKCS1-v1_5",
+          modulusLength: 2048,
+          publicExponent: new Uint8Array([1, 0, 1]),
+          hash: "SHA-256",
+        },
+        true,
+        ["sign", "verify"],
+      )) as CryptoKeyPair;
+      const publicJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+      const b64url = (data: Uint8Array | string) => {
+        const bytes =
+          typeof data === "string" ? new TextEncoder().encode(data) : data;
+        let bin = "";
+        for (const b of bytes) bin += String.fromCharCode(b);
+        return btoa(bin)
+          .replace(/\+/g, "-")
+          .replace(/\//g, "_")
+          .replace(/=+$/, "");
+      };
+      const nowSec = Math.floor(Date.now() / 1000);
+      const header = b64url(
+        JSON.stringify({ alg: "RS256", kid: "swarm-k1", typ: "JWT" }),
+      );
+      const payload = b64url(
+        JSON.stringify({
+          iss: "https://team.cloudflareaccess.com",
+          aud: ["swarm-aud"],
+          sub: "user-123",
+          email: "ada@example.com",
+          exp: nowSec + 3600,
+        }),
+      );
+      const sig = new Uint8Array(
+        await crypto.subtle.sign(
+          "RSASSA-PKCS1-v1_5",
+          keyPair.privateKey,
+          new TextEncoder().encode(`${header}.${payload}`),
+        ),
+      );
+      const jwt = `${header}.${payload}.${b64url(sig)}`;
+
+      const swarm = createSwarmWorker({
+        transportFor: cluster.transportFor,
+        jwksFetch: (async () =>
+          Response.json({
+            keys: [{ ...publicJwk, kid: "swarm-k1", use: "sig", alg: "RS256" }],
+          })) as unknown as typeof globalThis.fetch,
+      });
+      const env: SwarmEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "real-bearer-token",
+        CF_ACCESS_TEAM_DOMAIN: "team.cloudflareaccess.com",
+        CF_ACCESS_AUD: "swarm-aud",
+      };
+
+      // Cross-origin cookie POST to /board/messages with spoofed Bearer header MUST be rejected (403)
+      const spoofedBoardPost = await swarm.fetch(
+        new Request("https://swarm.example/board/messages", {
+          method: "POST",
+          headers: {
+            cookie: `CF_Authorization=${jwt}`,
+            authorization: "Bearer bogus-not-the-real-token",
+            origin: "https://evil.example",
+            "sec-fetch-site": "cross-site",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ channel: "general", text: "csrf attempt" }),
+        }),
+        env,
+      );
+      expect(spoofedBoardPost.status).toBe(403);
+
+      // Same-origin cookie POST to /board/messages succeeds
+      const okBoardPost = await swarm.fetch(
+        new Request("https://swarm.example/board/messages", {
+          method: "POST",
+          headers: {
+            cookie: `CF_Authorization=${jwt}`,
+            origin: "https://swarm.example",
+            "sec-fetch-site": "same-origin",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ channel: "general", text: "same-origin ok" }),
+        }),
+        env,
+      );
+      expect(okBoardPost.status).toBe(201);
+
+      // Oversized body on POST /api/runs returns 413
+      const huge = "x".repeat(70_000);
+      const oversized = await swarm.fetch(
+        new Request("https://swarm.example/api/runs", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer real-bearer-token",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ repo: "acme/web", goal: huge }),
+        }),
+        env,
+      );
+      expect(oversized.status).toBe(413);
     } finally {
       cluster.closeAll();
     }

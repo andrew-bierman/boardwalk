@@ -380,4 +380,167 @@ describe("@boardwalk/template-inspector", () => {
       cluster.closeAll();
     }
   });
+
+  test("rejects non-loopback HTTP/query/hash BOARD_URL, handles /admin/health upstream failures & HEAD, and skips BOARDS_DB on static/API paths", async () => {
+    const auth = { authorization: "Bearer inspector-secret" };
+
+    // Non-loopback cleartext HTTP, query strings, and fragments are refused fail-closed (503)
+    const validator = createInspectorWorker();
+    for (const badUrl of [
+      "http://board.example",
+      "https://board.example?foo=bar",
+      "https://board.example#frag",
+      "https://user:pass@board.example",
+    ]) {
+      const res = await validator.fetch(
+        new Request("https://inspect.example/inspect", { headers: auth }),
+        {
+          BOARD_URL: badUrl,
+          BOARD_TOKEN: "inspector-secret",
+        },
+      );
+      expect(res.status).toBe(503);
+    }
+
+    // Loopback HTTP is permitted for local development
+    let loopbackHit = false;
+    const loopbackWorker = createInspectorWorker({
+      upstreamFetch: async (req) => {
+        loopbackHit = req.url === "http://127.0.0.1:18790/admin/health";
+        return Response.json({ ok: true });
+      },
+    });
+    const loopbackRes = await loopbackWorker.fetch(
+      new Request("https://inspect.example/admin/health", { headers: auth }),
+      {
+        BOARD_URL: "http://127.0.0.1:18790",
+        BOARD_TOKEN: "inspector-secret",
+      },
+    );
+    expect(loopbackRes.status).toBe(200);
+    expect(loopbackHit).toBe(true);
+
+    // Upstream health failure returns 502 instead of throwing
+    const failingWorker = createInspectorWorker({
+      upstreamFetch: async () => {
+        throw new Error("connection refused");
+      },
+    });
+    const badGateway = await failingWorker.fetch(
+      new Request("https://inspect.example/admin/health", { headers: auth }),
+      {
+        BOARD_URL: "https://board.example",
+        BOARD_TOKEN: "inspector-secret",
+      },
+    );
+    expect(badGateway.status).toBe(502);
+
+    // HEAD /admin/health cancels upstream body stream
+    let canceled = false;
+    const headWorker = createInspectorWorker({
+      upstreamFetch: async () =>
+        new Response(
+          new ReadableStream({
+            cancel() {
+              canceled = true;
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const headRes = await headWorker.fetch(
+      new Request("https://inspect.example/admin/health", {
+        method: "HEAD",
+        headers: auth,
+      }),
+      {
+        BOARD_URL: "https://board.example",
+        BOARD_TOKEN: "inspector-secret",
+      },
+    );
+    expect(headRes.status).toBe(200);
+    expect(canceled).toBe(true);
+
+    // Lazy BOARDS_DB: static JS assets, /inspect/board/* API calls, and /admin/health do NOT query D1
+    const rawD1 = new ShimD1Database(":memory:");
+    try {
+      await applyDirectoryMigrations(rawD1);
+      let d1Queries = 0;
+      const countingD1: InspectorEnv["BOARDS_DB"] = {
+        prepare(sql: string) {
+          d1Queries += 1;
+          return rawD1.prepare(sql);
+        },
+        batch(statements) {
+          d1Queries += 1;
+          return rawD1.batch(statements);
+        },
+        exec(sql: string) {
+          d1Queries += 1;
+          return rawD1.exec(sql);
+        },
+      };
+
+      const lazyWorker = createInspectorWorker({
+        upstreamFetch: async () => Response.json({ channels: [] }),
+      });
+      const lazyEnv: InspectorEnv = {
+        BOARD_URL: "https://board.example",
+        BOARD_TOKEN: "inspector-secret",
+        BOARDS_DB: countingD1,
+        ASSETS: createStaticAssets({
+          "/inspect/app.js": "export const ok = true;",
+        }),
+      };
+
+      expect(
+        (
+          await lazyWorker.fetch(
+            new Request("https://inspect.example/inspect/app.js", {
+              headers: auth,
+            }),
+            lazyEnv,
+          )
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await lazyWorker.fetch(
+            new Request("https://inspect.example/inspect/board/channels", {
+              headers: {
+                ...auth,
+                "x-inspect-token": INSPECT_TOKEN,
+                "sec-fetch-site": "same-origin",
+              },
+            }),
+            lazyEnv,
+          )
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await lazyWorker.fetch(
+            new Request("https://inspect.example/admin/health", {
+              headers: auth,
+            }),
+            lazyEnv,
+          )
+        ).status,
+      ).toBe(200);
+      expect(d1Queries).toBe(0);
+
+      // HTML shell DOES query D1 for the multi-board switcher
+      expect(
+        (
+          await lazyWorker.fetch(
+            new Request("https://inspect.example/inspect", { headers: auth }),
+            lazyEnv,
+          )
+        ).status,
+      ).toBe(200);
+      expect(d1Queries).toBeGreaterThan(0);
+    } finally {
+      rawD1.close();
+    }
+  });
 });

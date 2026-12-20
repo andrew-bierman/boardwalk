@@ -3,14 +3,20 @@
 // cloudflare:workers) so Bun tests exercise the exact handler in-process.
 import {
   board,
+  BoardError,
+  HttpError,
   type Board,
+  type ClaimedTask,
+  type HeldTask,
   type MessageView,
+  type TaskClaim,
   type TasksPage,
   type ThreadView,
 } from "@vercel/board";
 import {
   cf,
   createLayeredAuthenticator,
+  type AuthenticatedPrincipal,
   type CfBinding,
   type CfTransport,
   type ExecutionContextLike,
@@ -21,6 +27,10 @@ import {
   createSyncWebhookRouter,
   GitHubGraphQLError,
   GitHubProjectsClient,
+  hasValidGitHubSignatureFormat,
+  hasValidLinearSignatureFormat,
+  hasValidSlackHeaders,
+  readBoundedBody,
   syncTaskToGitHubProject,
   type FetchLike,
   type SyncDeliveryMode,
@@ -140,7 +150,21 @@ interface SetupChecklistItem {
 const DEFAULT_FACTORY_NAME = "boardwalk-factory";
 const DEFAULT_FACTORY_CHANNEL = "factory";
 const DEFAULT_BOARD_NAME = "factory";
-const BEARER_HEADER = /^bearer\s+\S/i;
+const OUTBOUND_TIMEOUT_MS = 10_000;
+const MUTATION_BODY_MAX_BYTES = 65_536;
+const STALE_DISPATCH_TTL_MS = 5 * 60_000;
+const MAX_PAGINATION_PAGES = 20;
+const PAGE_LIMIT = 100;
+
+const IPV4_LITERAL = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const INTERNAL_HOST_SUFFIX =
+  /\.(?:localhost|local|internal|home|lan|corp|intranet)$/;
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
+  "localhost",
+  "127.0.0.1",
+  "[::1]",
+  "::1",
+]);
 
 const SECURITY_HEADERS = {
   "cache-control": "no-store",
@@ -157,21 +181,59 @@ const FACTORY_CSP = [
   "frame-ancestors 'none'",
 ].join("; ");
 
+const textDecoder = new TextDecoder();
+
 function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
 }
 
-function jsonError(status: number, code: string, message: string): Response {
+function jsonError(
+  status: number,
+  code: string,
+  message: string,
+  extraHeaders?: Record<string, string>,
+): Response {
   return Response.json(
     { error: { code, message } },
-    { status, headers: SECURITY_HEADERS },
+    { status, headers: { ...SECURITY_HEADERS, ...extraHeaders } },
   );
 }
 
-function checkCookieCsrf(request: Request): Response | null {
+function combineTimeoutSignal(
+  requestSignal: AbortSignal | undefined,
+  timeoutMs: number = OUTBOUND_TIMEOUT_MS,
+): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!requestSignal) return timeoutSignal;
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([requestSignal, timeoutSignal]);
+  }
+  return requestSignal;
+}
+
+function boardErrorResponse(error: unknown): Response {
+  if (error instanceof HttpError || error instanceof BoardError) {
+    return jsonError(error.status, error.code, error.message);
+  }
+  return jsonError(
+    500,
+    "internal",
+    error instanceof Error ? error.message : "internal error",
+  );
+}
+
+/**
+ * Enforces same-origin CSRF on non-GET/HEAD mutations for any caller that did
+ * not authenticate via verified `BOARD_TOKEN` Bearer credentials (i.e. browser
+ * Cloudflare Access cookies). Never inspects raw `Authorization` headers.
+ */
+function checkCookieCsrf(
+  request: Request,
+  principal: AuthenticatedPrincipal,
+): Response | null {
   const reading = request.method === "GET" || request.method === "HEAD";
   if (reading) return null;
-  if (BEARER_HEADER.test(request.headers.get("authorization")?.trim() ?? "")) {
+  if (principal.id === "vercel:user:operator") {
     return null;
   }
   const fetchSite = request.headers.get("sec-fetch-site");
@@ -204,6 +266,52 @@ function checkCookieCsrf(request: Request): Response | null {
   return null;
 }
 
+async function readBoundedJsonObject(
+  request: Request,
+): Promise<
+  | { ok: true; value: Record<string, unknown> }
+  | { ok: false; response: Response }
+> {
+  const bodyRead = await readBoundedBody(request, MUTATION_BODY_MAX_BYTES);
+  if (!bodyRead.ok) {
+    return { ok: false, response: bodyRead.response };
+  }
+  if (bodyRead.bytes.byteLength === 0) {
+    return {
+      ok: false,
+      response: jsonError(
+        400,
+        "invalid_request",
+        "request body must be a JSON object",
+      ),
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(textDecoder.decode(bodyRead.bytes));
+  } catch {
+    return {
+      ok: false,
+      response: jsonError(
+        400,
+        "invalid_request",
+        "request body must be valid JSON",
+      ),
+    };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      response: jsonError(
+        400,
+        "invalid_request",
+        "request body must be a JSON object",
+      ),
+    };
+  }
+  return { ok: true, value: parsed as Record<string, unknown> };
+}
+
 function resolveFactoryName(env: FactoryEnv): string {
   const trimmed = env.FACTORY_NAME?.trim();
   return trimmed && trimmed.length > 0 ? trimmed : DEFAULT_FACTORY_NAME;
@@ -234,10 +342,11 @@ function resolveRunnerConfig(env: FactoryEnv): {
   return { kind, mode };
 }
 
-function parseValidatedUrl(
-  raw: string | undefined,
-  opts: { requireHttps?: boolean } = {},
-): string | null {
+/**
+ * Validates a remote Boardwalk base URL (`https:` or loopback `http:` only;
+ * no credentials, query string, or fragment).
+ */
+function parseValidatedBoardUrl(raw: string | undefined): string | null {
   const trimmed = raw?.trim();
   if (!trimmed) return null;
   let parsed: URL;
@@ -246,13 +355,78 @@ function parseValidatedUrl(
   } catch {
     return null;
   }
-  if (opts.requireHttps) {
-    if (parsed.protocol !== "https:") return null;
-  } else if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+  if (parsed.protocol === "http:") {
+    if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return null;
+    }
+  } else if (parsed.protocol !== "https:") {
     return null;
   }
-  if (parsed.username !== "" || parsed.password !== "") return null;
+  if (
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    return null;
+  }
   return parsed.toString().replace(/\/+$/, "");
+}
+
+/**
+ * Validates an outbound push webhook URL: strictly `https:`, no credentials,
+ * no query/fragment, and rejects IPv4/IPv6 literals and internal/metadata hostnames.
+ */
+function parseValidatedPushUrl(raw: string | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  if (
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === "localhost" ||
+    host === "169.254.169.254" ||
+    host.includes(":") ||
+    host.startsWith("[") ||
+    IPV4_LITERAL.test(host) ||
+    INTERNAL_HOST_SUFFIX.test(host) ||
+    !host.includes(".")
+  ) {
+    return null;
+  }
+  return parsed.toString().replace(/\/+$/, "");
+}
+
+function validateRunnerConfig(env: FactoryEnv): string | null {
+  const { kind, mode } = resolveRunnerConfig(env);
+  if (kind === "sandbox") {
+    if (!env.SANDBOX) {
+      return "RUNNER_KIND=sandbox requires a SANDBOX binding";
+    }
+    return null;
+  }
+  if (mode === "push") {
+    if (!parseValidatedPushUrl(env.RUNNER_PUSH_URL)) {
+      return "RUNNER_MODE=push requires a public HTTPS RUNNER_PUSH_URL without IP literals, internal hosts, query strings, fragments, or credentials";
+    }
+    if ((env.RUNNER_PUSH_SECRET?.trim() ?? "").length === 0) {
+      return "RUNNER_MODE=push requires a non-empty RUNNER_PUSH_SECRET";
+    }
+  }
+  return null;
 }
 
 function parseChannelMapping(raw: string | undefined): Record<string, string> {
@@ -306,6 +480,155 @@ function sanitizeChannelSegment(value: string): string {
   return cleaned.length > 0 ? cleaned.slice(0, 64) : "repo";
 }
 
+function normalizeWebhookPath(pathname: string): string {
+  return pathname.length > 1 && pathname.endsWith("/")
+    ? pathname.slice(0, -1)
+    : pathname;
+}
+
+/**
+ * Cheaply validates webhook method, route configuration, and provider signature
+ * header syntax BEFORE opening a Durable Object or registering sync keys.
+ */
+function preflightWebhookRequest(
+  request: Request,
+  env: FactoryEnv,
+):
+  | { ok: true; provider: "github" | "github-projects" | "slack" | "linear" }
+  | { ok: false; response: Response } {
+  const path = normalizeWebhookPath(new URL(request.url).pathname);
+  let provider: "github" | "github-projects" | "slack" | "linear" | null = null;
+  if (path === "/webhooks/github") provider = "github";
+  else if (path === "/webhooks/github-projects") provider = "github-projects";
+  else if (path === "/webhooks/slack") provider = "slack";
+  else if (path === "/webhooks/linear") provider = "linear";
+
+  if (provider === null) {
+    return {
+      ok: false,
+      response: jsonError(
+        404,
+        "webhook_not_configured",
+        "unknown webhook route",
+      ),
+    };
+  }
+
+  if (request.method !== "POST") {
+    return {
+      ok: false,
+      response: jsonError(405, "method_not_allowed", "method not allowed", {
+        allow: "POST",
+      }),
+    };
+  }
+
+  const githubSecret = env.GITHUB_WEBHOOK_SECRET?.trim() ?? "";
+  const projectsSecret =
+    env.GITHUB_PROJECTS_WEBHOOK_SECRET?.trim() || githubSecret;
+  const slackSecret = env.SLACK_SIGNING_SECRET?.trim() ?? "";
+  const linearSecret = env.LINEAR_WEBHOOK_SECRET?.trim() ?? "";
+
+  if (provider === "github") {
+    if (githubSecret.length === 0) {
+      return {
+        ok: false,
+        response: jsonError(
+          404,
+          "webhook_not_configured",
+          "GITHUB_WEBHOOK_SECRET is not configured",
+        ),
+      };
+    }
+    if (
+      !hasValidGitHubSignatureFormat(request.headers.get("x-hub-signature-256"))
+    ) {
+      return {
+        ok: false,
+        response: jsonError(
+          401,
+          "invalid_signature",
+          "missing or malformed X-Hub-Signature-256 header",
+        ),
+      };
+    }
+  } else if (provider === "github-projects") {
+    if (projectsSecret.length === 0) {
+      return {
+        ok: false,
+        response: jsonError(
+          404,
+          "webhook_not_configured",
+          "GITHUB_PROJECTS_WEBHOOK_SECRET is not configured",
+        ),
+      };
+    }
+    if (
+      !hasValidGitHubSignatureFormat(request.headers.get("x-hub-signature-256"))
+    ) {
+      return {
+        ok: false,
+        response: jsonError(
+          401,
+          "invalid_signature",
+          "missing or malformed X-Hub-Signature-256 header",
+        ),
+      };
+    }
+  } else if (provider === "slack") {
+    if (slackSecret.length === 0) {
+      return {
+        ok: false,
+        response: jsonError(
+          404,
+          "webhook_not_configured",
+          "SLACK_SIGNING_SECRET is not configured",
+        ),
+      };
+    }
+    if (
+      !hasValidSlackHeaders(
+        request.headers.get("x-slack-request-timestamp"),
+        request.headers.get("x-slack-signature"),
+      )
+    ) {
+      return {
+        ok: false,
+        response: jsonError(
+          401,
+          "invalid_signature",
+          "missing or malformed Slack signature headers",
+        ),
+      };
+    }
+  } else if (provider === "linear") {
+    if (linearSecret.length === 0) {
+      return {
+        ok: false,
+        response: jsonError(
+          404,
+          "webhook_not_configured",
+          "LINEAR_WEBHOOK_SECRET is not configured",
+        ),
+      };
+    }
+    if (
+      !hasValidLinearSignatureFormat(request.headers.get("linear-signature"))
+    ) {
+      return {
+        ok: false,
+        response: jsonError(
+          401,
+          "invalid_signature",
+          "missing or malformed Linear-Signature header",
+        ),
+      };
+    }
+  }
+
+  return { ok: true, provider };
+}
+
 /**
  * Minimal workerd-native HTTP Board adapter for deployments pointing at a
  * remote Boardwalk Worker (`BOARD_URL` + `BOARD_TOKEN`) without a local DO binding.
@@ -317,7 +640,7 @@ function createRemoteFactoryBoard(
 ): Board {
   const reqJson = async <T>(
     path: string,
-    init: { method?: string; body?: unknown } = {},
+    init: { method?: string; body?: unknown; signal?: AbortSignal } = {},
   ): Promise<T> => {
     const headers: Record<string, string> = {
       authorization: `Bearer ${token}`,
@@ -331,22 +654,114 @@ function createRemoteFactoryBoard(
     const res = await fetchFn(`${baseUrl}${path}`, {
       method: init.method ?? "GET",
       headers,
-      redirect: "manual",
+      redirect: "error",
+      signal: combineTimeoutSignal(init.signal),
       ...(body !== undefined ? { body } : {}),
     });
     if (!res.ok) {
-      const detail = await res.text().catch(() => "");
-      throw new Error(
-        `Remote Boardwalk ${init.method ?? "GET"} ${path} failed (${res.status}): ${detail.slice(0, 200)}`,
-      );
+      const text = await res.text().catch(() => "");
+      let code = "upstream_error";
+      let message = text.slice(0, 200) || `HTTP ${res.status}`;
+      try {
+        const parsed = JSON.parse(text) as {
+          error?: { code?: unknown; message?: unknown };
+        };
+        if (typeof parsed.error?.code === "string") code = parsed.error.code;
+        if (typeof parsed.error?.message === "string") {
+          message = parsed.error.message;
+        }
+      } catch {
+        // Non-JSON error body.
+      }
+      throw new HttpError(res.status, code, message);
     }
     return (await res.json()) as T;
   };
 
+  const makeHeldTask = (
+    id: string,
+    proof: { epoch: number; token: string },
+  ): HeldTask => ({
+    async renew(lease?: number): Promise<ClaimedTask> {
+      const res = await reqJson<{ task: MessageView; claim: TaskClaim }>(
+        `/tasks/${encodeURIComponent(id)}/renew`,
+        {
+          method: "POST",
+          body: {
+            epoch: proof.epoch,
+            token: proof.token,
+            ...(lease !== undefined ? { lease } : {}),
+          },
+        },
+      );
+      return {
+        ...res.claim,
+        task: res.task,
+        ...makeHeldTask(id, {
+          epoch: res.claim.epoch,
+          token: res.claim.token,
+        }),
+      };
+    },
+    async release(): Promise<MessageView> {
+      const res = await reqJson<{ task?: MessageView } & MessageView>(
+        `/tasks/${encodeURIComponent(id)}/release`,
+        {
+          method: "POST",
+          body: { epoch: proof.epoch, token: proof.token },
+        },
+      );
+      return res.task ?? res;
+    },
+    async complete(result?: string): Promise<MessageView> {
+      const res = await reqJson<{ task?: MessageView } & MessageView>(
+        `/tasks/${encodeURIComponent(id)}/complete`,
+        {
+          method: "POST",
+          body: {
+            epoch: proof.epoch,
+            token: proof.token,
+            ...(result !== undefined ? { result } : {}),
+          },
+        },
+      );
+      return res.task ?? res;
+    },
+    async fail(reason: string): Promise<MessageView> {
+      const res = await reqJson<{ task?: MessageView } & MessageView>(
+        `/tasks/${encodeURIComponent(id)}/fail`,
+        {
+          method: "POST",
+          body: { epoch: proof.epoch, token: proof.token, reason },
+        },
+      );
+      return res.task ?? res;
+    },
+    async block(
+      reason: string,
+      opts?: { kind?: string },
+    ): Promise<MessageView> {
+      const res = await reqJson<{ task?: MessageView } & MessageView>(
+        `/tasks/${encodeURIComponent(id)}/block`,
+        {
+          method: "POST",
+          body: {
+            epoch: proof.epoch,
+            token: proof.token,
+            reason,
+            ...(opts?.kind ? { kind: opts.kind } : {}),
+          },
+        },
+      );
+      return res.task ?? res;
+    },
+  });
+
   const remote = {
     url: baseUrl,
     me: () => reqJson("/me"),
-    watchers: () => reqJson("/watchers"),
+    watchers: async () =>
+      (await reqJson<{ watchers: unknown[] }>("/watchers")).watchers,
     register: (input: unknown) =>
       reqJson("/watchers", { method: "POST", body: input }),
     inboxPush: (key: string, events: unknown[]) =>
@@ -449,6 +864,51 @@ function createRemoteFactoryBoard(
           body: { ...base, ...extra },
         });
       },
+      claim: async (
+        target: string | Record<string, unknown>,
+        opts?: { lease?: number; token?: string; signal?: AbortSignal },
+      ): Promise<ClaimedTask | null> => {
+        if (typeof target === "string") {
+          const res = await reqJson<{ task: MessageView; claim: TaskClaim }>(
+            `/tasks/${encodeURIComponent(target)}/claim`,
+            {
+              method: "POST",
+              body: {
+                ...(opts?.lease !== undefined ? { lease: opts.lease } : {}),
+                ...(opts?.token !== undefined ? { token: opts.token } : {}),
+              },
+              signal: opts?.signal,
+            },
+          );
+          return {
+            ...res.claim,
+            task: res.task,
+            ...makeHeldTask(target, {
+              epoch: res.claim.epoch,
+              token: res.claim.token,
+            }),
+          };
+        }
+        const res = await reqJson<{
+          task: MessageView | null;
+          claim?: TaskClaim;
+        }>("/tasks/claim", {
+          method: "POST",
+          body: target,
+          signal: opts?.signal,
+        });
+        if (!res.task || !res.claim) return null;
+        return {
+          ...res.claim,
+          task: res.task,
+          ...makeHeldTask(res.task.id, {
+            epoch: res.claim.epoch,
+            token: res.claim.token,
+          }),
+        };
+      },
+      held: (id: string, proof: { epoch: number; token: string }): HeldTask =>
+        makeHeldTask(id, proof),
       block: async (id: string, reason: string, opts?: { kind?: string }) => {
         const res = await reqJson<{ task?: MessageView } & MessageView>(
           `/tasks/${encodeURIComponent(id)}/block`,
@@ -486,6 +946,56 @@ function createRemoteFactoryBoard(
   return remote as unknown as Board;
 }
 
+async function listReadyTasksForChannel(
+  team: Board,
+  channel: string,
+): Promise<MessageView[]> {
+  const results: MessageView[] = [];
+  const seen = new Set<string>();
+  let after: string | undefined;
+
+  for (let pageIndex = 0; pageIndex < MAX_PAGINATION_PAGES; pageIndex += 1) {
+    const page = await team.tasks.list({
+      channel,
+      state: "ready",
+      limit: PAGE_LIMIT,
+      ...(after ? { after } : {}),
+    });
+    for (const item of page.tasks) {
+      if (seen.has(item.message.id)) continue;
+      seen.add(item.message.id);
+      results.push(item.message);
+    }
+    if (
+      page.tasks.length < PAGE_LIMIT ||
+      !page.cursor ||
+      page.cursor === after
+    ) {
+      break;
+    }
+    after = page.cursor;
+  }
+  return results;
+}
+
+async function listAllFactoryReadyTasks(
+  team: Board,
+  factoryChannel: string,
+): Promise<MessageView[]> {
+  const [rootReady, subReady] = await Promise.all([
+    listReadyTasksForChannel(team, factoryChannel),
+    listReadyTasksForChannel(team, `${factoryChannel}/`),
+  ]);
+  const seen = new Set<string>();
+  const combined: MessageView[] = [];
+  for (const msg of [...rootReady, ...subReady]) {
+    if (seen.has(msg.id)) continue;
+    seen.add(msg.id);
+    combined.push(msg);
+  }
+  return combined;
+}
+
 /** Dispatches a factory task/thread to the active pluggable runner. */
 export async function dispatchFactoryTask(
   env: FactoryEnv,
@@ -497,7 +1007,7 @@ export async function dispatchFactoryTask(
     repo?: string;
     source: "api" | "cron";
   },
-  options: { fetchFn: FetchLike; now: () => number },
+  options: { fetchFn: FetchLike; now: () => number; signal?: AbortSignal },
 ): Promise<RunnerDispatchResult> {
   const { kind, mode } = resolveRunnerConfig(env);
 
@@ -523,6 +1033,8 @@ export async function dispatchFactoryTask(
           "x-boardwalk-event": "factory.dispatch",
         },
         body: JSON.stringify(payload),
+        redirect: "error",
+        signal: combineTimeoutSignal(options.signal),
       },
     );
     await response.body?.cancel().catch(() => {});
@@ -547,12 +1059,10 @@ export async function dispatchFactoryTask(
     };
   }
 
-  const pushUrl = parseValidatedUrl(env.RUNNER_PUSH_URL, {
-    requireHttps: true,
-  });
+  const pushUrl = parseValidatedPushUrl(env.RUNNER_PUSH_URL);
   if (!pushUrl) {
     throw new Error(
-      "RUNNER_MODE=push requires a valid HTTPS RUNNER_PUSH_URL without embedded credentials",
+      "RUNNER_MODE=push requires a public HTTPS RUNNER_PUSH_URL without IP literals, internal hosts, query strings, fragments, or credentials",
     );
   }
   const secret = env.RUNNER_PUSH_SECRET?.trim() ?? "";
@@ -586,6 +1096,7 @@ export async function dispatchFactoryTask(
     headers,
     body,
     redirect: "error",
+    signal: combineTimeoutSignal(options.signal),
   });
   await response.body?.cancel().catch(() => {});
   return {
@@ -607,7 +1118,19 @@ function buildChecklist(
     env.BOARD_TOKEN?.trim() ||
     (env.CF_ACCESS_TEAM_DOMAIN?.trim() && env.CF_ACCESS_AUD?.trim()),
   );
-  const hasBoard = Boolean(env.BOARD || parseValidatedUrl(env.BOARD_URL));
+  // Match resolveBoard precedence: UPSTREAM_BOARD_URL > BOARD > BOARD_URL
+  const explicitRemote = parseValidatedBoardUrl(env.UPSTREAM_BOARD_URL);
+  const fallbackRemote =
+    env.BOARD === undefined ? parseValidatedBoardUrl(env.BOARD_URL) : null;
+  const hasBoard = Boolean(explicitRemote || env.BOARD || fallbackRemote);
+  const boardDetail = explicitRemote
+    ? `Remote Boardwalk (${explicitRemote})`
+    : env.BOARD
+      ? `Local Durable Object (${resolveBoardName(env)})`
+      : fallbackRemote
+        ? `Remote Boardwalk (${fallbackRemote})`
+        : "Bind BOARD Durable Object or set a valid HTTPS BOARD_URL";
+
   const hasGitHubWebhook = Boolean(env.GITHUB_WEBHOOK_SECRET?.trim());
   const hasProjectsWebhook = Boolean(
     env.GITHUB_PROJECTS_WEBHOOK_SECRET?.trim() ||
@@ -618,14 +1141,7 @@ function buildChecklist(
   );
   const hasSlack = Boolean(env.SLACK_SIGNING_SECRET?.trim());
   const hasLinear = Boolean(env.LINEAR_WEBHOOK_SECRET?.trim());
-  const runnerReady =
-    runner.kind === "sandbox"
-      ? Boolean(env.SANDBOX)
-      : runner.mode === "pull" ||
-        Boolean(
-          parseValidatedUrl(env.RUNNER_PUSH_URL, { requireHttps: true }) &&
-          env.RUNNER_PUSH_SECRET?.trim(),
-        );
+  const runnerReady = validateRunnerConfig(env) === null;
 
   return [
     {
@@ -640,11 +1156,7 @@ function buildChecklist(
       id: "board",
       label: "Boardwalk storage (BOARD DO or remote BOARD_URL)",
       ready: hasBoard,
-      detail: env.BOARD
-        ? `Local Durable Object (${resolveBoardName(env)})`
-        : hasBoard
-          ? `Remote Boardwalk (${env.BOARD_URL})`
-          : "Bind BOARD Durable Object or set BOARD_URL",
+      detail: boardDetail,
     },
     {
       id: "github",
@@ -808,6 +1320,19 @@ function prefersHtml(request: Request): boolean {
   return accept.includes("text/html");
 }
 
+function isDispatchStale(
+  msg: MessageView,
+  nowMs: number,
+  ttlMs: number = STALE_DISPATCH_TTL_MS,
+): boolean {
+  if (msg.labels["factory.dispatched"] !== "true") return true;
+  const raw = msg.labels["factory.dispatched_at"];
+  if (!raw) return true;
+  const dispatchedMs = Date.parse(raw);
+  if (!Number.isFinite(dispatchedMs)) return true;
+  return nowMs - dispatchedMs >= ttlMs;
+}
+
 /**
  * Creates the standalone Boardwalk Coding Factory Worker (`fetch` + `scheduled`).
  */
@@ -825,16 +1350,33 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
       globalThis.fetch(input, init));
   const githubFetch: FetchLike = options.githubFetch ?? fetchFn;
   const now = options.now ?? Date.now;
+  // Isolate-level cache of already-registered sync keys per board target so
+  // repeated webhook deliveries do not re-call `board.register()` on every request.
+  const registeredSyncKeysByBoard = new Map<string, Set<string>>();
 
   const resolveBoard = (
     env: FactoryEnv,
     publicOrigin: string,
     authenticate: ReturnType<typeof createLayeredAuthenticator>,
-  ): { team: Board; isLocalDo: boolean; publicBoardUrl: string } => {
-    const explicitRemote = parseValidatedUrl(env.UPSTREAM_BOARD_URL);
+  ): {
+    team: Board;
+    isLocalDo: boolean;
+    publicBoardUrl: string;
+    cacheKey: string;
+  } => {
+    const explicitRemoteRaw = env.UPSTREAM_BOARD_URL?.trim();
+    if (
+      explicitRemoteRaw &&
+      parseValidatedBoardUrl(explicitRemoteRaw) === null
+    ) {
+      throw new Error(
+        "UPSTREAM_BOARD_URL must be an HTTPS URL (or loopback HTTP) with no query string, fragment, or credentials",
+      );
+    }
+    const explicitRemote = parseValidatedBoardUrl(explicitRemoteRaw);
     const remoteUrl =
       explicitRemote ??
-      (env.BOARD === undefined ? parseValidatedUrl(env.BOARD_URL) : null);
+      (env.BOARD === undefined ? parseValidatedBoardUrl(env.BOARD_URL) : null);
 
     if (remoteUrl !== null) {
       const token =
@@ -848,12 +1390,13 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
         team: createRemoteFactoryBoard(remoteUrl, token, fetchFn),
         isLocalDo: false,
         publicBoardUrl: remoteUrl,
+        cacheKey: `remote:${remoteUrl}`,
       };
     }
 
     if (env.BOARD === undefined) {
       throw new Error(
-        "Factory requires either a BOARD Durable Object binding or a valid BOARD_URL",
+        "Factory requires either a BOARD Durable Object binding or a valid HTTPS BOARD_URL (or loopback HTTP)",
       );
     }
 
@@ -870,10 +1413,22 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
       authenticate,
       url: publicBoardUrl,
     });
-    return { team, isLocalDo: true, publicBoardUrl };
+    return {
+      team,
+      isLocalDo: true,
+      publicBoardUrl,
+      cacheKey: `do:${boardName}`,
+    };
   };
 
-  const buildWebhookRouter = (env: FactoryEnv, team: Board) => {
+  const buildWebhookRouter = (
+    env: FactoryEnv,
+    team: Board,
+    boardCacheKey: string,
+  ): {
+    router: ReturnType<typeof createSyncWebhookRouter>;
+    activeImportKeys: string[];
+  } => {
     const factoryChannel = resolveFactoryChannel(env);
     const mode = resolveSyncMode(env);
     const repoMap = parseChannelMapping(env.FACTORY_REPO_CHANNELS);
@@ -886,7 +1441,16 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
     const slackSecret = env.SLACK_SIGNING_SECRET?.trim() ?? "";
     const linearSecret = env.LINEAR_WEBHOOK_SECRET?.trim() ?? "";
 
-    return createSyncWebhookRouter({
+    const alreadyRegistered =
+      registeredSyncKeysByBoard.get(boardCacheKey) ?? new Set<string>();
+    const activeImportKeys: string[] = [];
+    if (mode === "import") {
+      if (githubSecret.length > 0) activeImportKeys.push("github");
+      if (slackSecret.length > 0) activeImportKeys.push("slack");
+      if (linearSecret.length > 0) activeImportKeys.push("linear");
+    }
+
+    const router = createSyncWebhookRouter({
       basePath: "/webhooks",
       ...(githubSecret.length > 0
         ? {
@@ -895,6 +1459,7 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
               board: team,
               syncKey: "github",
               mode,
+              autoRegister: !alreadyRegistered.has("github"),
               channelForRepo: (repo: string) => {
                 if (Object.hasOwn(repoMap, repo)) return repoMap[repo];
                 if (Object.keys(repoMap).length > 0) return null;
@@ -929,6 +1494,7 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
               board: team,
               syncKey: "slack",
               mode,
+              autoRegister: !alreadyRegistered.has("slack"),
               channelForSlackChannel:
                 Object.keys(slackMap).length > 0
                   ? slackMap
@@ -945,6 +1511,7 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
               board: team,
               syncKey: "linear",
               mode,
+              autoRegister: !alreadyRegistered.has("linear"),
               channelForTeam:
                 Object.keys(linearMap).length > 0
                   ? linearMap
@@ -955,6 +1522,8 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
           }
         : {}),
     });
+
+    return { router, activeImportKeys };
   };
 
   return {
@@ -970,7 +1539,13 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
       });
 
       // 1. Cryptographically signed webhooks (`/webhooks/{github,github-projects,slack,linear}`).
+      // Pre-validate method, config, and signature header format BEFORE touching the DO.
       if (url.pathname.startsWith("/webhooks/")) {
+        const preflight = preflightWebhookRequest(request, env);
+        if (!preflight.ok) {
+          await request.body?.cancel().catch(() => {});
+          return preflight.response;
+        }
         let resolved: ReturnType<typeof resolveBoard>;
         try {
           resolved = resolveBoard(env, publicOrigin, authenticate);
@@ -983,9 +1558,25 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
               : "Factory board not configured",
           );
         }
-        const webhookRouter = buildWebhookRouter(env, resolved.team);
-        const webhookResponse = await webhookRouter(request);
-        if (webhookResponse !== null) return webhookResponse;
+        const { router, activeImportKeys } = buildWebhookRouter(
+          env,
+          resolved.team,
+          resolved.cacheKey,
+        );
+        const webhookResponse = await router(request);
+        if (webhookResponse !== null) {
+          if (webhookResponse.ok && activeImportKeys.length > 0) {
+            let cached = registeredSyncKeysByBoard.get(resolved.cacheKey);
+            if (!cached) {
+              cached = new Set<string>();
+              registeredSyncKeysByBoard.set(resolved.cacheKey, cached);
+            }
+            for (const key of activeImportKeys) {
+              cached.add(key);
+            }
+          }
+          return webhookResponse;
+        }
         return jsonError(
           404,
           "webhook_not_configured",
@@ -999,6 +1590,7 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
         headers: request.headers,
       });
       if (authResult instanceof Response) return authResult;
+      const principal: AuthenticatedPrincipal = authResult;
 
       let resolved: ReturnType<typeof resolveBoard>;
       try {
@@ -1017,11 +1609,14 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
       const factoryChannel = resolveFactoryChannel(env);
       const runner = resolveRunnerConfig(env);
 
-      // Optional single-Worker convenience: expose local DO Board API under `/board/*`.
+      // Optional single-Worker convenience: expose local DO Board API under `/board/*`
+      // with same-origin CSRF enforcement on cookie-authenticated mutations.
       if (
         isLocalDo &&
         (url.pathname === "/board" || url.pathname.startsWith("/board/"))
       ) {
+        const csrfDenied = checkCookieCsrf(request, principal);
+        if (csrfDenied) return csrfDenied;
         const stripped = url.pathname.slice("/board".length) || "/";
         const rewritten = new URL(request.url);
         rewritten.pathname = stripped;
@@ -1036,12 +1631,11 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
         const checklist = buildChecklist(env, runner);
         let readyTaskCount: number;
         try {
-          const readyPage = await team.tasks.list({
-            channel: `${factoryChannel}/`,
-            state: "ready",
-            limit: 100,
-          });
-          readyTaskCount = readyPage.tasks.length;
+          const readyTasks = await listAllFactoryReadyTasks(
+            team,
+            factoryChannel,
+          );
+          readyTaskCount = readyTasks.length;
         } catch {
           readyTaskCount = 0;
         }
@@ -1086,31 +1680,19 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
         if (request.method !== "POST") {
           return jsonError(405, "method_not_allowed", "method not allowed");
         }
-        const csrfDenied = checkCookieCsrf(request);
+        const csrfDenied = checkCookieCsrf(request, principal);
         if (csrfDenied) return csrfDenied;
 
-        let rawBody: unknown;
-        try {
-          rawBody = await request.json();
-        } catch {
-          return jsonError(
-            400,
-            "invalid_request",
-            "request body must be valid JSON",
-          );
+        const parsedBody = await readBoundedJsonObject(request);
+        if (!parsedBody.ok) return parsedBody.response;
+        const body = parsedBody.value;
+
+        // Pre-validate runner config BEFORE creating or promoting any task.
+        const runnerConfigError = validateRunnerConfig(env);
+        if (runnerConfigError !== null) {
+          return jsonError(503, "not_configured", runnerConfigError);
         }
-        if (
-          typeof rawBody !== "object" ||
-          rawBody === null ||
-          Array.isArray(rawBody)
-        ) {
-          return jsonError(
-            400,
-            "invalid_request",
-            "request body must be a JSON object",
-          );
-        }
-        const body = rawBody as Record<string, unknown>;
+
         const existingId =
           typeof body.threadId === "string" && body.threadId.trim().length > 0
             ? body.threadId.trim()
@@ -1119,47 +1701,53 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
               : null;
 
         let taskMessage: MessageView;
-        if (existingId !== null) {
-          const thread = await team.thread(existingId);
-          if (thread.message.task) {
-            taskMessage = thread.message;
-          } else {
-            const promoted = await team.tasks.create({ re: thread.message.id });
-            taskMessage = promoted.task;
-          }
-        } else {
-          const text = typeof body.text === "string" ? body.text.trim() : "";
-          if (text.length === 0) {
-            return jsonError(
-              400,
-              "invalid_request",
-              "provide either threadId/taskId or a non-empty text field",
-            );
-          }
-          const channel =
-            typeof body.channel === "string" && body.channel.trim().length > 0
-              ? body.channel.trim()
-              : factoryChannel;
-          const labels: Record<string, string> = {};
-          if (
-            typeof body.labels === "object" &&
-            body.labels !== null &&
-            !Array.isArray(body.labels)
-          ) {
-            for (const [k, v] of Object.entries(
-              body.labels as Record<string, unknown>,
-            )) {
-              if (typeof v === "string") labels[k] = v;
+        try {
+          if (existingId !== null) {
+            const thread = await team.thread(existingId);
+            if (thread.message.task) {
+              taskMessage = thread.message;
+            } else {
+              const promoted = await team.tasks.create({
+                re: thread.message.id,
+              });
+              taskMessage = promoted.task;
             }
+          } else {
+            const text = typeof body.text === "string" ? body.text.trim() : "";
+            if (text.length === 0) {
+              return jsonError(
+                400,
+                "invalid_request",
+                "provide either threadId/taskId or a non-empty text field",
+              );
+            }
+            const channel =
+              typeof body.channel === "string" && body.channel.trim().length > 0
+                ? body.channel.trim()
+                : factoryChannel;
+            const labels: Record<string, string> = {};
+            if (
+              typeof body.labels === "object" &&
+              body.labels !== null &&
+              !Array.isArray(body.labels)
+            ) {
+              for (const [k, v] of Object.entries(
+                body.labels as Record<string, unknown>,
+              )) {
+                if (typeof v === "string") labels[k] = v;
+              }
+            }
+            if (typeof body.repo === "string" && body.repo.trim().length > 0) {
+              labels["github.repo"] = body.repo.trim();
+            }
+            const created = await team.tasks.create(channel, {
+              text,
+              ...(Object.keys(labels).length > 0 ? { labels } : {}),
+            });
+            taskMessage = created.task;
           }
-          if (typeof body.repo === "string" && body.repo.trim().length > 0) {
-            labels["github.repo"] = body.repo.trim();
-          }
-          const created = await team.tasks.create(channel, {
-            text,
-            ...(Object.keys(labels).length > 0 ? { labels } : {}),
-          });
-          taskMessage = created.task;
+        } catch (error) {
+          return boardErrorResponse(error);
         }
 
         let dispatch: RunnerDispatchResult;
@@ -1177,7 +1765,7 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
                   : taskMessage.labels["github.repo"],
               source: "api",
             },
-            { fetchFn, now },
+            { fetchFn, now, signal: request.signal },
           );
         } catch (error) {
           return jsonError(
@@ -1218,7 +1806,7 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
         if (request.method !== "POST") {
           return jsonError(405, "method_not_allowed", "method not allowed");
         }
-        const csrfDenied = checkCookieCsrf(request);
+        const csrfDenied = checkCookieCsrf(request, principal);
         if (csrfDenied) return csrfDenied;
 
         const githubToken = env.GITHUB_TOKEN?.trim() ?? "";
@@ -1230,28 +1818,10 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
           );
         }
 
-        let rawBody: unknown;
-        try {
-          rawBody = await request.json();
-        } catch {
-          return jsonError(
-            400,
-            "invalid_request",
-            "request body must be valid JSON",
-          );
-        }
-        if (
-          typeof rawBody !== "object" ||
-          rawBody === null ||
-          Array.isArray(rawBody)
-        ) {
-          return jsonError(
-            400,
-            "invalid_request",
-            "request body must be a JSON object",
-          );
-        }
-        const body = rawBody as Record<string, unknown>;
+        const parsedBody = await readBoundedJsonObject(request);
+        if (!parsedBody.ok) return parsedBody.response;
+        const body = parsedBody.value;
+
         const taskId =
           typeof body.taskId === "string" ? body.taskId.trim() : "";
         const projectId =
@@ -1269,7 +1839,12 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
           );
         }
 
-        const thread = await team.thread(taskId);
+        let thread: ThreadView;
+        try {
+          thread = await team.thread(taskId);
+        } catch (error) {
+          return boardErrorResponse(error);
+        }
         if (!thread.message.task) {
           return jsonError(
             400,
@@ -1372,7 +1947,7 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
         }
       }
 
-      // 2. Watcher dispatch for ready tasks under the factory channel prefix.
+      // 2. Watcher dispatch for ready tasks (paginated, with stale dispatch recovery).
       const authenticate = createLayeredAuthenticator({
         boardToken: env.BOARD_TOKEN,
         cfAccessTeamDomain: env.CF_ACCESS_TEAM_DOMAIN,
@@ -1381,31 +1956,16 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
         now,
       });
       const { team, publicBoardUrl } = resolveBoard(env, origin, authenticate);
-      const [rootReady, subReady] = await Promise.all([
-        team.tasks.list({
-          channel: factoryChannel,
-          state: "ready",
-          limit: 100,
-        }),
-        team.tasks.list({
-          channel: `${factoryChannel}/`,
-          state: "ready",
-          limit: 100,
-        }),
-      ]);
+      const readyMessages = await listAllFactoryReadyTasks(
+        team,
+        factoryChannel,
+      );
 
-      const seen = new Set<string>();
-      const readyMessages: MessageView[] = [];
-      for (const item of [...rootReady.tasks, ...subReady.tasks]) {
-        if (seen.has(item.message.id)) continue;
-        seen.add(item.message.id);
-        readyMessages.push(item.message);
-      }
-
+      const nowMs = now();
       const dispatchedTaskIds: string[] = [];
       if (runner.kind === "sandbox" || runner.mode === "push") {
         for (const msg of readyMessages) {
-          if (msg.labels["factory.dispatched"] === "true") continue;
+          if (!isDispatchStale(msg, nowMs)) continue;
           const result = await dispatchFactoryTask(
             env,
             {

@@ -35,13 +35,16 @@ A standalone Cloudflare Worker serving `@vercel/board`'s prebuilt Inspector UI o
 
 ## Local development 🌴
 
+Point `BOARD_URL` at your local Boardwalk Worker (e.g. `18790`) and run the Inspector on a distinct port (`8788`) so it never proxies to itself:
+
 ```bash
 cat <<'EOF' > .dev.vars
-BOARD_URL=http://127.0.0.1:8787
+BOARD_URL=http://127.0.0.1:18790
 BOARD_TOKEN=dev-secret
 EOF
 
-bun run dev
+bun run stage-assets
+wrangler dev --port 8788
 ```
 
-Open `http://127.0.0.1:8787/inspect` (with `Authorization: Bearer dev-secret` or behind Cloudflare Access).
+Open `http://127.0.0.1:8788/inspect` (with `Authorization: Bearer dev-secret` or behind Cloudflare Access).

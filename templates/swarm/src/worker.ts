@@ -3,6 +3,8 @@
 // cloudflare:workers) so Bun tests exercise the exact handler in-process.
 import {
   board,
+  BoardError,
+  HttpError,
   type Board,
   type BoardEventView,
   type MessageView,
@@ -13,12 +15,13 @@ import {
 import {
   cf,
   createLayeredAuthenticator,
+  type AuthenticatedPrincipal,
   type CfBinding,
   type CfTransport,
   type ExecutionContextLike,
   type ScheduledControllerLike,
 } from "boardwalk-cf";
-import { computeHmacSha256Hex } from "boardwalk-cf/sync";
+import { computeHmacSha256Hex, readBoundedBody } from "boardwalk-cf/sync";
 
 /** Minimal structural slice of a `@cloudflare/sandbox` Durable Object binding. */
 export interface SandboxStubLike {
@@ -150,7 +153,11 @@ interface SwarmBoard {
     id: string,
     input: { text: string; labels?: Record<string, string> },
   ): Promise<MessageView>;
-  threads(query?: { channel?: string; limit?: number }): Promise<ThreadsPage>;
+  threads(query?: {
+    channel?: string;
+    limit?: number;
+    before?: string;
+  }): Promise<ThreadsPage>;
   thread(id: string): Promise<ThreadView>;
   label(
     id: string,
@@ -170,6 +177,7 @@ interface SwarmBoard {
         | "failed"
         | "canceled";
       limit?: number;
+      after?: string;
     }): Promise<TasksPage>;
     create(
       channel: string,
@@ -191,9 +199,31 @@ const DEFAULT_SWARM_NAME = "boardwalk-swarm";
 const DEFAULT_SWARM_CHANNEL = "swarm";
 const DEFAULT_BOARD_NAME = "swarm";
 const DEFAULT_STREAM_MAX_MS = 25_000;
+const OUTBOUND_TIMEOUT_MS = 10_000;
+const LONG_POLL_WAIT_SECONDS = 10;
+const LONG_POLL_TIMEOUT_MS = 20_000;
+const MUTATION_BODY_MAX_BYTES = 65_536;
+const MAX_AREA_LENGTH = 128;
+const MAX_PAGINATION_PAGES = 20;
+const PAGE_LIMIT = 100;
+
 const RUN_STOP_ROUTE = /^\/api\/runs\/([a-z0-9][a-z0-9-]{0,47})\/stop$/;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const BEARER_HEADER = /^bearer\s+\S/i;
+const IPV4_LITERAL = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const INTERNAL_HOST_SUFFIX =
+  /\.(?:localhost|local|internal|home|lan|corp|intranet)$/;
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
+  "localhost",
+  "127.0.0.1",
+  "[::1]",
+  "::1",
+]);
+const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set([
+  "stopped",
+  "completed",
+  "failed",
+  "timed_out",
+]);
 
 const SECURITY_HEADERS = {
   "cache-control": "no-store",
@@ -210,6 +240,8 @@ const SWARM_CSP = [
   "frame-ancestors 'none'",
 ].join("; ");
 
+const textDecoder = new TextDecoder();
+
 function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
 }
@@ -221,10 +253,42 @@ function jsonError(status: number, code: string, message: string): Response {
   );
 }
 
-function checkCookieCsrf(request: Request): Response | null {
+function combineTimeoutSignal(
+  requestSignal: AbortSignal | undefined,
+  timeoutMs: number = OUTBOUND_TIMEOUT_MS,
+): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!requestSignal) return timeoutSignal;
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([requestSignal, timeoutSignal]);
+  }
+  return requestSignal;
+}
+
+function isConflictError(error: unknown): boolean {
+  if (error instanceof HttpError || error instanceof BoardError) {
+    return error.status === 409;
+  }
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "status" in error &&
+    (error as { status?: unknown }).status === 409
+  );
+}
+
+/**
+ * Enforces same-origin CSRF on non-GET/HEAD mutations for any caller that did
+ * not authenticate via verified `BOARD_TOKEN` Bearer credentials (i.e. browser
+ * Cloudflare Access cookies). Never inspects raw `Authorization` headers.
+ */
+function checkCookieCsrf(
+  request: Request,
+  principal: AuthenticatedPrincipal,
+): Response | null {
   const reading = request.method === "GET" || request.method === "HEAD";
   if (reading) return null;
-  if (BEARER_HEADER.test(request.headers.get("authorization")?.trim() ?? "")) {
+  if (principal.id === "vercel:user:operator") {
     return null;
   }
   const fetchSite = request.headers.get("sec-fetch-site");
@@ -257,6 +321,56 @@ function checkCookieCsrf(request: Request): Response | null {
   return null;
 }
 
+async function readBoundedJsonObject(
+  request: Request,
+  options: { allowEmpty?: boolean } = {},
+): Promise<
+  | { ok: true; value: Record<string, unknown> }
+  | { ok: false; response: Response }
+> {
+  const bodyRead = await readBoundedBody(request, MUTATION_BODY_MAX_BYTES);
+  if (!bodyRead.ok) {
+    return { ok: false, response: bodyRead.response };
+  }
+  if (bodyRead.bytes.byteLength === 0) {
+    if (options.allowEmpty) {
+      return { ok: true, value: {} };
+    }
+    return {
+      ok: false,
+      response: jsonError(
+        400,
+        "invalid_request",
+        "request body must be a JSON object",
+      ),
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(textDecoder.decode(bodyRead.bytes));
+  } catch {
+    return {
+      ok: false,
+      response: jsonError(
+        400,
+        "invalid_request",
+        "request body must be valid JSON",
+      ),
+    };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      response: jsonError(
+        400,
+        "invalid_request",
+        "request body must be a JSON object",
+      ),
+    };
+  }
+  return { ok: true, value: parsed as Record<string, unknown> };
+}
+
 function resolveSwarmName(env: SwarmEnv): string {
   const trimmed = env.SWARM_NAME?.trim();
   return trimmed && trimmed.length > 0 ? trimmed : DEFAULT_SWARM_NAME;
@@ -283,10 +397,11 @@ function resolveRunnerConfig(env: SwarmEnv): {
   return { kind, mode };
 }
 
-function parseValidatedUrl(
-  raw: string | undefined,
-  opts: { requireHttps?: boolean } = {},
-): string | null {
+/**
+ * Validates a remote Boardwalk base URL (`https:` or loopback `http:` only;
+ * no credentials, query string, or fragment).
+ */
+function parseValidatedBoardUrl(raw: string | undefined): string | null {
   const trimmed = raw?.trim();
   if (!trimmed) return null;
   let parsed: URL;
@@ -295,13 +410,78 @@ function parseValidatedUrl(
   } catch {
     return null;
   }
-  if (opts.requireHttps) {
-    if (parsed.protocol !== "https:") return null;
-  } else if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+  if (parsed.protocol === "http:") {
+    if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return null;
+    }
+  } else if (parsed.protocol !== "https:") {
     return null;
   }
-  if (parsed.username !== "" || parsed.password !== "") return null;
+  if (
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    return null;
+  }
   return parsed.toString().replace(/\/+$/, "");
+}
+
+/**
+ * Validates an outbound push webhook URL: strictly `https:`, no credentials,
+ * no query/fragment, and rejects IPv4/IPv6 literals and internal/metadata hostnames.
+ */
+function parseValidatedPushUrl(raw: string | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  if (
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === "localhost" ||
+    host === "169.254.169.254" ||
+    host.includes(":") ||
+    host.startsWith("[") ||
+    IPV4_LITERAL.test(host) ||
+    INTERNAL_HOST_SUFFIX.test(host) ||
+    !host.includes(".")
+  ) {
+    return null;
+  }
+  return parsed.toString().replace(/\/+$/, "");
+}
+
+function validateRunnerConfig(env: SwarmEnv): string | null {
+  const { kind, mode } = resolveRunnerConfig(env);
+  if (kind === "sandbox") {
+    if (!env.SANDBOX) {
+      return "RUNNER_KIND=sandbox requires a SANDBOX binding";
+    }
+    return null;
+  }
+  if (mode === "push") {
+    if (!parseValidatedPushUrl(env.RUNNER_PUSH_URL)) {
+      return "RUNNER_MODE=push requires a public HTTPS RUNNER_PUSH_URL without IP literals, internal hosts, query strings, fragments, or credentials";
+    }
+    if ((env.RUNNER_PUSH_SECRET?.trim() ?? "").length === 0) {
+      return "RUNNER_MODE=push requires a non-empty RUNNER_PUSH_SECRET";
+    }
+  }
+  return null;
 }
 
 function createRunSlug(nowMs: number): string {
@@ -327,9 +507,11 @@ function emptyTaskCounts(): SwarmTaskCounts {
   };
 }
 
-function countTasks(page: TasksPage): SwarmTaskCounts {
+function countTasks(
+  tasks: readonly TasksPage["tasks"][number][],
+): SwarmTaskCounts {
   const counts = emptyTaskCounts();
-  for (const item of page.tasks) {
+  for (const item of tasks) {
     const state = item.message.task?.state;
     if (state === "waiting") counts.waiting += 1;
     else if (state === "ready") counts.ready += 1;
@@ -399,6 +581,41 @@ function parseRunConfigFromThread(root: MessageView): SwarmRunConfig | null {
   }
 }
 
+async function listAllTasks(
+  client: SwarmBoard,
+  query: {
+    channel: string;
+    state: "open" | "all";
+  },
+): Promise<TasksPage["tasks"]> {
+  const items: TasksPage["tasks"] = [];
+  const seen = new Set<string>();
+  let after: string | undefined;
+
+  for (let pageIndex = 0; pageIndex < MAX_PAGINATION_PAGES; pageIndex += 1) {
+    const page = await client.tasks.list({
+      channel: query.channel,
+      state: query.state,
+      limit: PAGE_LIMIT,
+      ...(after ? { after } : {}),
+    });
+    for (const item of page.tasks) {
+      if (seen.has(item.message.id)) continue;
+      seen.add(item.message.id);
+      items.push(item);
+    }
+    if (
+      page.tasks.length < PAGE_LIMIT ||
+      !page.cursor ||
+      page.cursor === after
+    ) {
+      break;
+    }
+    after = page.cursor;
+  }
+  return items;
+}
+
 /**
  * Minimal workerd-native remote HTTP Boardwalk client for deployments where
  * `BOARD` DO is unbound and `BOARD_URL` + `BOARD_TOKEN` point to a remote Boardwalk Worker.
@@ -413,7 +630,12 @@ function createRemoteSwarmBoard(
 ): SwarmBoard {
   const requestJson = async <T>(
     path: string,
-    init: { method?: string; body?: unknown; signal?: AbortSignal } = {},
+    init: {
+      method?: string;
+      body?: unknown;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    } = {},
   ): Promise<T> => {
     const headers: Record<string, string> = {
       authorization: `Bearer ${token}`,
@@ -427,15 +649,29 @@ function createRemoteSwarmBoard(
     const res = await fetchFn(`${baseUrl}${path}`, {
       method: init.method ?? "GET",
       headers,
-      redirect: "manual",
+      redirect: "error",
+      signal: combineTimeoutSignal(
+        init.signal,
+        init.timeoutMs ?? OUTBOUND_TIMEOUT_MS,
+      ),
       ...(body !== undefined ? { body } : {}),
-      ...(init.signal ? { signal: init.signal } : {}),
     });
     if (!res.ok) {
-      const detail = await res.text().catch(() => "");
-      throw new Error(
-        `Remote Boardwalk request ${init.method ?? "GET"} ${path} failed (${res.status}): ${detail.slice(0, 200)}`,
-      );
+      const text = await res.text().catch(() => "");
+      let code = "upstream_error";
+      let message = text.slice(0, 200) || `HTTP ${res.status}`;
+      try {
+        const parsed = JSON.parse(text) as {
+          error?: { code?: unknown; message?: unknown };
+        };
+        if (typeof parsed.error?.code === "string") code = parsed.error.code;
+        if (typeof parsed.error?.message === "string") {
+          message = parsed.error.message;
+        }
+      } catch {
+        // Non-JSON error body.
+      }
+      throw new HttpError(res.status, code, message);
     }
     return (await res.json()) as T;
   };
@@ -467,6 +703,7 @@ function createRemoteSwarmBoard(
       const params = new URLSearchParams();
       if (query.channel) params.set("channel", query.channel);
       if (query.limit !== undefined) params.set("limit", String(query.limit));
+      if (query.before) params.set("before", query.before);
       const qs = params.toString();
       return requestJson<ThreadsPage>(`/threads${qs ? `?${qs}` : ""}`);
     },
@@ -488,6 +725,7 @@ function createRemoteSwarmBoard(
         if (query.channel) params.set("channel", query.channel);
         if (query.state) params.set("state", query.state);
         if (query.limit !== undefined) params.set("limit", String(query.limit));
+        if (query.after) params.set("after", query.after);
         const qs = params.toString();
         return requestJson<TasksPage>(`/tasks${qs ? `?${qs}` : ""}`);
       },
@@ -515,24 +753,32 @@ function createRemoteSwarmBoard(
     },
     async *events(query = {}, opts = {}) {
       let after = query.after;
-      let first = true;
+      let initial = true;
       while (!opts.signal?.aborted) {
         const params = new URLSearchParams();
         if (query.channel) params.set("channel", query.channel);
-        if (after) params.set("after", after);
-        if (first && query.last !== undefined) {
+        if (after) {
+          params.set("after", after);
+          params.set("wait", String(LONG_POLL_WAIT_SECONDS));
+        } else if (initial && query.last !== undefined) {
           params.set("last", String(query.last));
+        } else {
+          params.set("wait", String(LONG_POLL_WAIT_SECONDS));
         }
-        first = false;
+        initial = false;
         const page = await requestJson<{
           events: BoardEventView[];
           cursor?: string;
-        }>(`/events?${params.toString()}`, { signal: opts.signal });
+        }>(`/events?${params.toString()}`, {
+          signal: opts.signal,
+          timeoutMs: LONG_POLL_TIMEOUT_MS,
+        });
         for (const ev of page.events) {
           yield ev;
         }
-        if (page.cursor) after = page.cursor;
-        if (page.events.length === 0) break;
+        if (page.cursor) {
+          after = page.cursor;
+        }
       }
     },
   };
@@ -549,6 +795,7 @@ export async function dispatchToRunner(
       init?: RequestInit,
     ) => Promise<Response>;
     now: () => number;
+    signal?: AbortSignal;
   },
 ): Promise<RunnerDispatchResult> {
   const { kind, mode } = resolveRunnerConfig(env);
@@ -577,6 +824,8 @@ export async function dispatchToRunner(
           "x-boardwalk-event": event,
         },
         body: JSON.stringify({ event, ...payload }),
+        redirect: "error",
+        signal: combineTimeoutSignal(options.signal),
       },
     );
     await response.body?.cancel().catch(() => {});
@@ -601,13 +850,10 @@ export async function dispatchToRunner(
     };
   }
 
-  // Local push mode: signed HTTPS-only webhook + optional Cloudflare Access Service Token headers.
-  const pushUrl = parseValidatedUrl(env.RUNNER_PUSH_URL, {
-    requireHttps: true,
-  });
+  const pushUrl = parseValidatedPushUrl(env.RUNNER_PUSH_URL);
   if (!pushUrl) {
     throw new Error(
-      "RUNNER_MODE=push requires a valid HTTPS RUNNER_PUSH_URL without embedded credentials",
+      "RUNNER_MODE=push requires a public HTTPS RUNNER_PUSH_URL without IP literals, internal hosts, query strings, fragments, or credentials",
     );
   }
   const secret = env.RUNNER_PUSH_SECRET?.trim() ?? "";
@@ -637,6 +883,7 @@ export async function dispatchToRunner(
     headers,
     body,
     redirect: "error",
+    signal: combineTimeoutSignal(options.signal),
   });
   await response.body?.cancel().catch(() => {});
   return {
@@ -653,35 +900,53 @@ export async function dispatchToRunner(
 async function listSwarmRuns(
   client: SwarmBoard,
   swarmChannel: string,
+  opts: { skipTerminalTasks?: boolean } = {},
 ): Promise<SwarmRunSummary[]> {
-  const runsPage = await client.threads({
-    channel: `${swarmChannel}/runs`,
-    limit: 50,
-  });
   const summaries: SwarmRunSummary[] = [];
-  for (const summary of runsPage.threads) {
-    const config = parseRunConfigFromThread(summary.message);
-    if (!config) continue;
-    const runChannel = `${swarmChannel}/${config.slug}`;
-    const tasksPage = await client.tasks.list({
-      channel: runChannel,
-      state: "all",
-      limit: 200,
+  const seenThreads = new Set<string>();
+  let before: string | undefined;
+
+  for (let pageIndex = 0; pageIndex < MAX_PAGINATION_PAGES; pageIndex += 1) {
+    const runsPage = await client.threads({
+      channel: `${swarmChannel}/runs`,
+      limit: PAGE_LIMIT,
+      ...(before ? { before } : {}),
     });
-    summaries.push({
-      slug: config.slug,
-      threadId: summary.message.id,
-      channel: runChannel,
-      status: summary.message.labels["swarm.status"] ?? "running",
-      repo: config.repo,
-      goal: config.goal,
-      scenario: config.scenario,
-      agents: config.agents,
-      budgetUsd: config.budgetUsd,
-      timeLimitMinutes: config.timeLimitMinutes,
-      createdAt: config.createdAt,
-      tasks: countTasks(tasksPage),
-    });
+    for (const summary of runsPage.threads) {
+      if (seenThreads.has(summary.message.id)) continue;
+      seenThreads.add(summary.message.id);
+      const config = parseRunConfigFromThread(summary.message);
+      if (!config) continue;
+      const runChannel = `${swarmChannel}/${config.slug}`;
+      const status = summary.message.labels["swarm.status"] ?? "running";
+      const counts =
+        opts.skipTerminalTasks && TERMINAL_RUN_STATUSES.has(status)
+          ? emptyTaskCounts()
+          : countTasks(
+              await listAllTasks(client, {
+                channel: runChannel,
+                state: "all",
+              }),
+            );
+      summaries.push({
+        slug: config.slug,
+        threadId: summary.message.id,
+        channel: runChannel,
+        status,
+        repo: config.repo,
+        goal: config.goal,
+        scenario: config.scenario,
+        agents: config.agents,
+        budgetUsd: config.budgetUsd,
+        timeLimitMinutes: config.timeLimitMinutes,
+        createdAt: config.createdAt,
+        tasks: counts,
+      });
+    }
+    if (!runsPage.older || runsPage.older === before) {
+      break;
+    }
+    before = runsPage.older;
   }
   return summaries;
 }
@@ -842,10 +1107,19 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
     localTeam: Board | null;
     publicBoardUrl: string;
   } => {
-    const explicitRemote = parseValidatedUrl(env.UPSTREAM_BOARD_URL);
+    const explicitRemoteRaw = env.UPSTREAM_BOARD_URL?.trim();
+    if (
+      explicitRemoteRaw &&
+      parseValidatedBoardUrl(explicitRemoteRaw) === null
+    ) {
+      throw new Error(
+        "UPSTREAM_BOARD_URL must be an HTTPS URL (or loopback HTTP) with no query string, fragment, or credentials",
+      );
+    }
+    const explicitRemote = parseValidatedBoardUrl(explicitRemoteRaw);
     const remoteUrl =
       explicitRemote ??
-      (env.BOARD === undefined ? parseValidatedUrl(env.BOARD_URL) : null);
+      (env.BOARD === undefined ? parseValidatedBoardUrl(env.BOARD_URL) : null);
 
     if (remoteUrl !== null) {
       const token =
@@ -864,7 +1138,7 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
 
     if (env.BOARD === undefined) {
       throw new Error(
-        "Swarm requires either a BOARD Durable Object binding or a valid BOARD_URL",
+        "Swarm requires either a BOARD Durable Object binding or a valid HTTPS BOARD_URL (or loopback HTTP)",
       );
     }
 
@@ -905,7 +1179,9 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
       publicOrigin,
       authenticate,
     );
-    const runs = await listSwarmRuns(client, swarmChannel);
+    const runs = await listSwarmRuns(client, swarmChannel, {
+      skipTerminalTasks: true,
+    });
     const summary: ReconcileSummary = {
       checkedRuns: 0,
       completedRuns: [],
@@ -918,14 +1194,13 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
       if (run.status !== "running") continue;
       summary.checkedRuns += 1;
 
-      const openCount =
-        run.tasks.ready +
-        run.tasks.waiting +
-        run.tasks.claimed +
-        run.tasks.blocked;
+      const openTasks = await listAllTasks(client, {
+        channel: run.channel,
+        state: "open",
+      });
 
-      // 1. Complete runs whose tasks have all settled.
-      if (run.tasks.total > 0 && openCount === 0) {
+      // 1. Complete runs whose open tasks have all settled.
+      if (run.tasks.total > 0 && openTasks.length === 0) {
         const finalStatus = run.tasks.failed > 0 ? "failed" : "completed";
         await client.label(run.threadId, {
           set: { "swarm.status": finalStatus },
@@ -937,29 +1212,44 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
         continue;
       }
 
-      // 2. Enforce time limits on active runs.
+      // 2. Enforce time limits on active runs and notify push/sandbox runner to tear down.
       if (run.timeLimitMinutes !== null && run.timeLimitMinutes > 0) {
         const startedMs = Date.parse(run.createdAt);
         if (
           Number.isFinite(startedMs) &&
           nowMs - startedMs >= run.timeLimitMinutes * 60_000
         ) {
-          const openTasks = await client.tasks.list({
-            channel: run.channel,
-            state: "open",
-            limit: 200,
-          });
-          for (const task of openTasks.tasks) {
-            await client.tasks
-              .cancel(task.message.id, "run time limit reached")
-              .catch(() => {});
+          let canceledTasks = 0;
+          for (const task of openTasks) {
+            try {
+              await client.tasks.cancel(
+                task.message.id,
+                "run time limit reached",
+              );
+              canceledTasks += 1;
+            } catch (error) {
+              if (!isConflictError(error)) {
+                throw error;
+              }
+            }
           }
           await client.label(run.threadId, {
             set: { "swarm.status": "timed_out" },
           });
           await client.reply(run.threadId, {
-            text: `Run ${run.slug} timed out after ${run.timeLimitMinutes} minutes; canceled remaining open tasks.`,
+            text: `Run ${run.slug} timed out after ${run.timeLimitMinutes} minutes; canceled ${canceledTasks} open tasks.`,
           });
+          await dispatchToRunner(
+            env,
+            "run.stopped",
+            {
+              slug: run.slug,
+              channel: run.channel,
+              reason: "run time limit reached",
+              canceledTasks,
+            },
+            { fetchFn, now },
+          ).catch(() => {});
           summary.timedOutRuns.push(run.slug);
           continue;
         }
@@ -1009,6 +1299,7 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
         headers: request.headers,
       });
       if (authResult instanceof Response) return authResult;
+      const principal: AuthenticatedPrincipal = authResult;
 
       let resolved: ReturnType<typeof resolveBoardClient>;
       try {
@@ -1025,11 +1316,14 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
       const swarmChannel = resolveSwarmChannel(env);
       const runner = resolveRunnerConfig(env);
 
-      // Optional single-Worker convenience: expose local DO Board API under `/board/*`.
+      // Optional single-Worker convenience: expose local DO Board API under `/board/*`
+      // with same-origin CSRF enforcement on cookie-authenticated mutations.
       if (
         localTeam !== null &&
         (url.pathname === "/board" || url.pathname.startsWith("/board/"))
       ) {
+        const csrfDenied = checkCookieCsrf(request, principal);
+        if (csrfDenied) return csrfDenied;
         const stripped = url.pathname.slice("/board".length) || "/";
         const rewritten = new URL(request.url);
         rewritten.pathname = stripped;
@@ -1094,31 +1388,13 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
         }
 
         if (request.method === "POST") {
-          const csrfDenied = checkCookieCsrf(request);
+          const csrfDenied = checkCookieCsrf(request, principal);
           if (csrfDenied) return csrfDenied;
 
-          let rawBody: unknown;
-          try {
-            rawBody = await request.json();
-          } catch {
-            return jsonError(
-              400,
-              "invalid_request",
-              "request body must be valid JSON",
-            );
-          }
-          if (
-            typeof rawBody !== "object" ||
-            rawBody === null ||
-            Array.isArray(rawBody)
-          ) {
-            return jsonError(
-              400,
-              "invalid_request",
-              "request body must be a JSON object",
-            );
-          }
-          const body = rawBody as Record<string, unknown>;
+          const parsedBody = await readBoundedJsonObject(request);
+          if (!parsedBody.ok) return parsedBody.response;
+          const body = parsedBody.value;
+
           const repo = typeof body.repo === "string" ? body.repo.trim() : "";
           const goal = typeof body.goal === "string" ? body.goal.trim() : "";
           const rawScenario =
@@ -1148,6 +1424,12 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
             );
           }
 
+          // Pre-validate runner configuration BEFORE writing any run thread or tasks.
+          const runnerConfigError = validateRunnerConfig(env);
+          if (runnerConfigError !== null) {
+            return jsonError(503, "not_configured", runnerConfigError);
+          }
+
           const scenario: SwarmScenario = rawScenario;
           const agents =
             typeof body.agents === "number" &&
@@ -1175,6 +1457,13 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
                 .filter((s) => s.length > 0)
                 .slice(0, 16)
             : [];
+          if (rawAreas.some((area) => area.length > MAX_AREA_LENGTH)) {
+            return jsonError(
+              400,
+              "invalid_areas",
+              `each review area must be at most ${MAX_AREA_LENGTH} characters`,
+            );
+          }
           const areas =
             scenario === "review"
               ? rawAreas.length > 0
@@ -1277,7 +1566,7 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
                 agents,
                 taskIds: createdTaskIds,
               },
-              { fetchFn, now },
+              { fetchFn, now, signal: request.signal },
             );
           } catch (error) {
             return jsonError(
@@ -1314,40 +1603,59 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
         if (request.method !== "POST") {
           return jsonError(405, "method_not_allowed", "method not allowed");
         }
-        const csrfDenied = checkCookieCsrf(request);
+        const csrfDenied = checkCookieCsrf(request, principal);
         if (csrfDenied) return csrfDenied;
+
+        const parsedBody = await readBoundedJsonObject(request, {
+          allowEmpty: true,
+        });
+        if (!parsedBody.ok) return parsedBody.response;
 
         const slug = stopMatch[1]!;
         let reason = "stopped by operator";
-        if (request.body !== null) {
-          try {
-            const parsed = (await request.json()) as Record<string, unknown>;
-            if (
-              typeof parsed.reason === "string" &&
-              parsed.reason.trim().length > 0
-            ) {
-              reason = parsed.reason.trim().slice(0, 500);
-            }
-          } catch {
-            // Optional JSON body — keep default reason if empty or non-JSON.
-          }
+        if (
+          typeof parsedBody.value.reason === "string" &&
+          parsedBody.value.reason.trim().length > 0
+        ) {
+          reason = parsedBody.value.reason.trim().slice(0, 500);
         }
 
-        const runs = await listSwarmRuns(client, swarmChannel);
+        const runs = await listSwarmRuns(client, swarmChannel, {
+          skipTerminalTasks: true,
+        });
         const target = runs.find((r) => r.slug === slug);
         if (!target) {
           return jsonError(404, "run_not_found", `unknown run "${slug}"`);
         }
 
-        const openTasks = await client.tasks.list({
+        // Guard already-terminal runs as an idempotent no-op.
+        if (TERMINAL_RUN_STATUSES.has(target.status)) {
+          return Response.json(
+            {
+              ok: true,
+              slug,
+              status: target.status,
+              alreadyTerminal: true,
+              canceledTasks: 0,
+            },
+            { status: 200, headers: SECURITY_HEADERS },
+          );
+        }
+
+        const openTasks = await listAllTasks(client, {
           channel: target.channel,
           state: "open",
-          limit: 200,
         });
         let canceledTasks = 0;
-        for (const task of openTasks.tasks) {
-          await client.tasks.cancel(task.message.id, reason);
-          canceledTasks += 1;
+        for (const task of openTasks) {
+          try {
+            await client.tasks.cancel(task.message.id, reason);
+            canceledTasks += 1;
+          } catch (error) {
+            if (!isConflictError(error)) {
+              throw error;
+            }
+          }
         }
         await client.label(target.threadId, {
           set: { "swarm.status": "stopped" },
@@ -1365,7 +1673,7 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
             reason,
             canceledTasks,
           },
-          { fetchFn, now },
+          { fetchFn, now, signal: request.signal },
         ).catch((error: unknown) => ({
           kind: runner.kind,
           mode: runner.mode,
@@ -1386,13 +1694,19 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
         );
       }
 
-      // 6. GET /api/live — SSE stream over board.events(...)
+      // 6. GET /api/live — SSE stream over board.events(...) with Last-Event-ID & abort teardown.
       if (url.pathname === "/api/live") {
         if (request.method !== "GET") {
           return jsonError(405, "method_not_allowed", "method not allowed");
         }
+        if (request.signal.aborted) {
+          return new Response(null, { status: 499, headers: SECURITY_HEADERS });
+        }
         const once = url.searchParams.get("once") === "1";
-        const after = url.searchParams.get("after") ?? undefined;
+        const after =
+          url.searchParams.get("after") ??
+          request.headers.get("last-event-id")?.trim() ??
+          undefined;
         const encoder = new TextEncoder();
         const runs = await listSwarmRuns(client, swarmChannel);
         const streamAbort = new AbortController();
@@ -1401,13 +1715,17 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
         request.signal.addEventListener("abort", onRequestAbort, {
           once: true,
         });
+        if (request.signal.aborted) {
+          streamAbort.abort();
+        }
 
         const body = new ReadableStream<Uint8Array>({
           async start(controller) {
-            const sendEvent = (name: string, data: unknown) => {
+            const sendEvent = (name: string, data: unknown, id?: string) => {
+              const idLine = id ? `id: ${id}\n` : "";
               controller.enqueue(
                 encoder.encode(
-                  `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`,
+                  `${idLine}event: ${name}\ndata: ${JSON.stringify(data)}\n\n`,
                 ),
               );
             };
@@ -1415,7 +1733,9 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
               streamAbort.abort();
             }, streamMaxMs);
 
+            let eventStream: AsyncGenerator<BoardEventView> | undefined;
             try {
+              if (streamAbort.signal.aborted) return;
               sendEvent("snapshot", {
                 swarm: swarmName,
                 channel: swarmChannel,
@@ -1423,7 +1743,7 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
                 runs,
               });
 
-              const eventStream = client.events(
+              eventStream = client.events(
                 {
                   channel: `${swarmChannel}/`,
                   ...(after ? { after } : { last: 25 }),
@@ -1432,11 +1752,10 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
               );
 
               if (once) {
-                // Emit any immediately buffered recent events and close cleanly.
                 const deadline = setTimeout(() => streamAbort.abort(), 150);
                 try {
                   for await (const ev of eventStream) {
-                    sendEvent("board", ev);
+                    sendEvent("board", ev, ev.cursor);
                   }
                 } catch {
                   // Expected when abort fires to end the one-shot stream.
@@ -1447,13 +1766,14 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
               }
 
               for await (const ev of eventStream) {
-                sendEvent("board", ev);
+                sendEvent("board", ev, ev.cursor);
               }
             } catch {
               // Stream ended via abort or timeout.
             } finally {
               clearTimeout(timer);
               request.signal.removeEventListener("abort", onRequestAbort);
+              await eventStream?.return?.(undefined).catch(() => {});
               try {
                 controller.close();
               } catch {
