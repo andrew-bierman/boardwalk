@@ -691,6 +691,7 @@ export function createSyncRoutes(
         }
       }
       const made = sync.pushInbox(
+        identity.principalId,
         body.key,
         body.events.map((event) => ({
           id: event.id,
@@ -707,7 +708,7 @@ export function createSyncRoutes(
       const identity = identityOf(caller);
       needSync(identity, "pull from an inbox", true);
       const anywhere = identity.access.anywhere("sync");
-      const items = sync.nextInbox(body.key, {
+      const items = sync.nextInbox(identity.principalId, body.key, {
         visible: () => anywhere,
         limit: limitOf(body.limit, INBOX_LIMIT_DEFAULT, PAGE_LIMIT_MAX),
         now: Date.now(),
@@ -729,7 +730,7 @@ export function createSyncRoutes(
     async inboxAck(caller, body): Promise<{ ok: true }> {
       const identity = identityOf(caller);
       needSync(identity, "ack an inbox event", true);
-      const result = sync.ackInbox(body.key, body.id, {
+      const result = sync.ackInbox(identity.principalId, body.key, body.id, {
         lease: body.lease,
         ...(body.error !== undefined ? { error: body.error } : {}),
       });
@@ -753,7 +754,7 @@ export function createSyncRoutes(
     async inbox(caller, body): Promise<{ events: InboxEntry[] }> {
       const identity = identityOf(caller);
       needSync(identity, "read an inbox", true);
-      const rows = sync.listInbox(body.key, {
+      const rows = sync.listInbox(identity.principalId, body.key, {
         ...(body.channel !== undefined ? { channel: body.channel } : {}),
         limit: limitOf(body.limit, INBOX_LIST_DEFAULT, PAGE_LIMIT_MAX),
       });

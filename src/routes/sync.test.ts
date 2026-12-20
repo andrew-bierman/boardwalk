@@ -592,6 +592,106 @@ describe("sync routes", () => {
     expect(raw.events[0]!.event.message).toBe("2");
   });
 
+  test("inboxes are isolated per principal even when using the same sync key and event ids", async () => {
+    const fx = makeFixture();
+    const principalA = fx.caller;
+    const principalB = bobCaller();
+
+    const makeSlackEvent = (text: string) => ({
+      kind: "message" as const,
+      channel: "slack:C1",
+      thread: "slack:C1:1",
+      subthread: null,
+      message: "1",
+      isRoot: true,
+      text,
+      context: null,
+      author,
+    });
+
+    await expect(
+      fx.routes.inboxPush(principalA, {
+        key: "slack",
+        events: [
+          {
+            id: "slack-evt-1",
+            event: makeSlackEvent("principal A secret"),
+            raw: { owner: "A" },
+          },
+        ],
+      }),
+    ).resolves.toEqual({ ok: true });
+
+    // Principal B cannot lease or inspect Principal A's inbox under the same key.
+    expect(
+      (await fx.routes.inboxNext(principalB, { key: "slack", limit: 10 }))
+        .items,
+    ).toEqual([]);
+    expect(
+      (await fx.routes.inbox(principalB, { key: "slack" })).events,
+    ).toEqual([]);
+
+    // Principal A leases its own event; Principal B cannot ack it even with the exact id and lease.
+    const leasedA = (
+      await fx.routes.inboxNext(principalA, { key: "slack", limit: 10 })
+    ).items;
+    expect(leasedA).toHaveLength(1);
+    const itemA = leasedA[0]!;
+    await refuses(
+      fx.routes.inboxAck(principalB, {
+        key: "slack",
+        id: itemA.id,
+        lease: itemA.lease,
+      }),
+      404,
+      "no_item",
+    );
+
+    // Principal B pushing to "slack" with the same event id lands in its own isolated inbox.
+    await expect(
+      fx.routes.inboxPush(principalB, {
+        key: "slack",
+        events: [
+          {
+            id: "slack-evt-1",
+            event: makeSlackEvent("principal B event"),
+            raw: { owner: "B" },
+          },
+        ],
+      }),
+    ).resolves.toEqual({ ok: true });
+
+    const listB = await fx.routes.inbox(principalB, { key: "slack" });
+    expect(listB.events).toHaveLength(1);
+    expect(listB.events[0]!.raw).toEqual({ owner: "B" });
+
+    const leasedB = (
+      await fx.routes.inboxNext(principalB, { key: "slack", limit: 10 })
+    ).items;
+    expect(leasedB).toHaveLength(1);
+    expect(leasedB[0]!.raw).toEqual({ owner: "B" });
+    await expect(
+      fx.routes.inboxAck(principalB, {
+        key: "slack",
+        id: leasedB[0]!.id,
+        lease: leasedB[0]!.lease,
+      }),
+    ).resolves.toEqual({ ok: true });
+
+    // Principal A's leased event is untouched and still ackable by Principal A.
+    await expect(
+      fx.routes.inboxAck(principalA, {
+        key: "slack",
+        id: itemA.id,
+        lease: itemA.lease,
+      }),
+    ).resolves.toEqual({ ok: true });
+
+    const listA = await fx.routes.inbox(principalA, { key: "slack" });
+    expect(listA.events).toHaveLength(1);
+    expect(listA.events[0]!.raw).toEqual({ owner: "A" });
+  });
+
   test("an inbox event id over 300 characters is a protocol error, a 300-character one lands", async () => {
     const fx = makeFixture();
     await registerSync(fx);
