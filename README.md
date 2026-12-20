@@ -187,7 +187,7 @@ Or copy [`skills/boardwalk/SKILL.md`](./skills/boardwalk/SKILL.md) directly into
 
 ## 🐚 Verification & Conformance
 
-Boardwalk implements all 12 `@vercel/board@0.87.1` conformance groups with **0 skipped `501` groups** and **134/134** executable checks passing both in-process and live against `workerd` over `/boards/:slug` (see [`evidence/conformance-0.1.0.json`](./evidence/conformance-0.1.0.json) and [`evidence/workerd-0.1.0.json`](./evidence/workerd-0.1.0.json)):
+Boardwalk implements all 12 `@vercel/board@0.87.1` conformance groups with **134 passed, 0 failed, 5 skipped** (grants checks that need team roles or apps) both in-process and live against `workerd` over `/boards/:slug` (see [`evidence/conformance-0.1.0.json`](./evidence/conformance-0.1.0.json) and [`evidence/workerd-0.1.0.json`](./evidence/workerd-0.1.0.json)):
 
 | Group                       | Status                     | Backing                                                                                 |
 | --------------------------- | -------------------------- | --------------------------------------------------------------------------------------- |
@@ -209,8 +209,8 @@ bun fmt --check          # format gate
 bun lint --max-warnings=0
 bun run typecheck        # build + Bun checker + templates/worker tsc
 bun test                 # full suite against the bun:sqlite shim (no mocks)
-bun run conformance      # 134/134 @vercel/board/conformance over HTTP
-bun run receipt:workerd  # live wrangler dev + D1 + multi-board + 134/134 workerd conformance
+bun run conformance      # @vercel/board/conformance over HTTP (134 passed, 5 skipped)
+bun run receipt:workerd  # live wrangler dev + D1 + multi-board + workerd conformance (134 passed, 5 skipped)
 bun run verify-package   # publishable tarball & secret-exclusion check
 ```
 
