@@ -18,11 +18,13 @@ import {
 } from "@vercel/board/access";
 import { BoardStore } from "./store/store.ts";
 import { SchemasStore } from "./store/schemas-store.ts";
+import { InboxStore } from "./store/inbox-store.ts";
 import { SyncStore } from "./store/sync-store.ts";
 import type { Storage } from "./storage/interface.ts";
 import { createThreadsRoutes } from "./routes/threads.ts";
 import { accessOf, createEventsRoutes } from "./routes/events.ts";
 import { assertValidBlocks, createSchemasRoutes } from "./routes/schemas.ts";
+import { createInboxRoutes } from "./routes/inbox.ts";
 import { createTasksRoutes } from "./routes/tasks.ts";
 import { createWatchersRoutes } from "./routes/watchers.ts";
 import { createSyncRoutes } from "./routes/sync.ts";
@@ -44,6 +46,18 @@ const FAMILIES: readonly {
     code: "no_tasks",
     message: "this board keeps no tasks",
     methods: [
+      "inboxItems",
+      "inboxEvents",
+      "addInboxItem",
+      "removeInboxItem",
+      "markInboxItem",
+      "snoozeInboxItem",
+      "follow",
+      "unfollow",
+      "follows",
+      "schedule",
+      "schedules",
+      "cancelSchedule",
       "tasks",
       "createTask",
       "createTasks",
@@ -124,6 +138,15 @@ const IMPLEMENTED: ReadonlySet<Method> = new Set<Method>([
   "react",
   "label",
   "events",
+  "inboxItems",
+  "inboxEvents",
+  "addInboxItem",
+  "removeInboxItem",
+  "markInboxItem",
+  "snoozeInboxItem",
+  "follow",
+  "unfollow",
+  "follows",
   "tasks",
   "createTask",
   "createTasks",
@@ -303,6 +326,17 @@ export function createBackend(options: BackendOptions = {}): Backend {
       },
     },
   });
+  const inboxStore = new InboxStore(storage, {
+    reads: {
+      eventsAfter: (after, limit) => store.eventsAfter(after, limit),
+      journalHead: () => store.journalHead(),
+      latestMessageId: () => store.latestMessageId(),
+      message: (id) => {
+        const read = store.getMessage(String(id));
+        return read.ok ? read.value : null;
+      },
+    },
+  });
 
   const schemasStore = new SchemasStore(storage);
   const validateBlocks = (text: string): void => {
@@ -319,6 +353,7 @@ export function createBackend(options: BackendOptions = {}): Backend {
     validateBlocks,
   });
   const events = createEventsRoutes(store, waiters, {});
+  const inboxRoutes = createInboxRoutes(store, inboxStore);
   const tasks = createTasksRoutes(store, { validateBlocks });
   const watchers = createWatchersRoutes(store, sync, waiters, { binding });
   const syncRoutes = createSyncRoutes(store, sync, { binding });
@@ -364,6 +399,7 @@ export function createBackend(options: BackendOptions = {}): Backend {
     },
     ...threads,
     events: events.events,
+    ...inboxRoutes,
     ...tasks,
     ...watchers,
     ...syncRoutes,

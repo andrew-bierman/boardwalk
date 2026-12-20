@@ -1359,7 +1359,9 @@ export function createTasksRoutes(
       const identity = identityOf(caller);
       const entry = readableTask(identity, input.id);
       ensureTaskOwner(identity, entry.task, entry.message.channel);
-      const unblocked = store.unblockTask(input.id);
+      const unblocked = store.unblockTask(input.id, {
+        actor: identity.actorId,
+      });
       if (!unblocked.ok) throw refusalToError(unblocked.refusal);
       return { task: viewOf(unblocked.value) };
     },

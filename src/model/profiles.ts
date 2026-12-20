@@ -125,8 +125,30 @@ export function matchesActorFilter(
 const FENCED_CODE = /```[\s\S]*?```/g;
 const INLINE_CODE = /`[^`\n]*`/g;
 const EXACT_MENTION = /(?<![\w@.-])@\[([^\]\s]+)\]/g;
+const EMAIL_VALUE = /^[^\s@:]+@[^\s@:]+$/;
 const HANDLE_MENTION =
   /(?<![\w@.-])@([a-z0-9](?:[a-z0-9._-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)*)(?!:\S|[a-z0-9_/-]|\.(?=[a-z0-9]))/gi;
+
+/**
+ * Extracts exact actor IDs mentioned as `@[actor-id]` outside code spans, in
+ * prose order and each once. Emails (`@[ada@vercel.com]`) are excluded.
+ */
+export function extractMentionedActors(text: string): string[] {
+  const prose = text
+    .replace(FENCED_CODE, (m) => " ".repeat(m.length))
+    .replace(INLINE_CODE, (m) => " ".repeat(m.length));
+  const seen = new Set<string>();
+  const actors: string[] = [];
+  for (const match of prose.matchAll(EXACT_MENTION)) {
+    const actor = match[1];
+    if (actor === undefined || EMAIL_VALUE.test(actor) || seen.has(actor)) {
+      continue;
+    }
+    seen.add(actor);
+    actors.push(actor);
+  }
+  return actors;
+}
 
 /** Extracts normalized mention terms (actor IDs as written, handles lowercased) from prose outside code spans. */
 export function extractMentionTerms(text: string): string[] {
