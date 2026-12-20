@@ -348,7 +348,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** One label condition against a label map. */
 function labelHit(labels: BoardLabels, [name, values]: TailLabel): boolean {
-  const carried = labels[name];
+  const carried = Object.hasOwn(labels, name) ? labels[name] : undefined;
   if (values === null) return carried !== undefined;
   return carried !== undefined && values.includes(carried);
 }
@@ -1209,11 +1209,12 @@ export class SyncStore {
   // ── the inbox ───────────────────────────────────────────────────────────
 
   /**
-   * Pushes platform events into one sync key's inbox, deduplicated by their
-   * platform ids: a second push of an id already there lands nothing. The
-   * whole batch lands together or not at all.
+   * Pushes platform events into one principal's sync key inbox, deduplicated
+   * by their platform ids: a second push of an id already there lands nothing.
+   * The whole batch lands together or not at all.
    */
   pushInbox(
+    owner: string,
     key: string,
     items: readonly InboxPushItem[],
   ): { ok: true } | { ok: false; refusal: TooLarge } {
@@ -1232,9 +1233,10 @@ export class SyncStore {
               : "";
           tx.run(
             `INSERT OR IGNORE INTO inbox_events
-               (id, key, dedupe, thread, arrival, event, raw, lease_until, acked, attempt, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?)`,
-            `${key}\u001f${item.id}`,
+               (id, owner, key, dedupe, thread, arrival, event, raw, lease_until, acked, attempt, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?)`,
+            `${owner}\u001f${key}\u001f${item.id}`,
+            owner,
             key,
             item.id,
             thread,
@@ -1251,18 +1253,20 @@ export class SyncStore {
   }
 
   /**
-   * Leases the inbox's next events: one platform thread's oldest at a time,
-   * in order, until each is acked. An event its puller can no longer have is
-   * dropped; a lease whose time has passed reads as free.
+   * Leases the owning principal's next inbox events: one platform thread's
+   * oldest at a time, in order, until each is acked. An event its puller can
+   * no longer have is dropped; a lease whose time has passed reads as free.
    */
   nextInbox(
+    owner: string,
     key: string,
     options: { visible(): boolean; limit: number; now: number },
   ): InboxLease[] {
     return this.storage.transactionSync(() => {
       const rows = this.storage.sql
         .exec(
-          "SELECT id, thread, arrival, event, raw, lease_until, attempt FROM inbox_events WHERE key = ? AND acked = 0 ORDER BY arrival",
+          "SELECT id, thread, arrival, event, raw, lease_until, attempt FROM inbox_events WHERE owner = ? AND key = ? AND acked = 0 ORDER BY arrival",
+          owner,
           key,
         )
         .toArray();
@@ -1281,17 +1285,19 @@ export class SyncStore {
         if (liveUntil(head.lease_until ?? null, options.now)) continue;
         if (!options.visible()) {
           this.storage.sql.exec(
-            "DELETE FROM inbox_events WHERE id = ?",
+            "DELETE FROM inbox_events WHERE id = ? AND owner = ?",
             String(head.id),
+            owner,
           );
           continue;
         }
         const lease = new Date(options.now + LEASE_MS).toISOString();
         this.storage.sql.exec(
-          "UPDATE inbox_events SET lease_until = ?, attempt = ? WHERE id = ?",
+          "UPDATE inbox_events SET lease_until = ?, attempt = ? WHERE id = ? AND owner = ?",
           lease,
           attempt + 1,
           String(head.id),
+          owner,
         );
         leased.push({
           id: String(head.id),
@@ -1308,6 +1314,7 @@ export class SyncStore {
 
   /** Records how a leased inbox event went: done, or an error that retries. */
   ackInbox(
+    owner: string,
     key: string,
     id: string,
     input: { lease: string; error?: string },
@@ -1316,8 +1323,9 @@ export class SyncStore {
       const now = Date.parse(this.now());
       const row = this.storage.sql
         .exec(
-          "SELECT lease_until, attempt, acked FROM inbox_events WHERE id = ? AND key = ?",
+          "SELECT lease_until, attempt, acked FROM inbox_events WHERE id = ? AND owner = ? AND key = ?",
           id,
+          owner,
           key,
         )
         .toArray()[0];
@@ -1325,29 +1333,35 @@ export class SyncStore {
       if (row.lease_until !== input.lease) return "stale" as const;
       if (typeof input.error === "string") {
         this.storage.sql.exec(
-          "UPDATE inbox_events SET lease_until = ?, attempt = ? WHERE id = ?",
+          "UPDATE inbox_events SET lease_until = ?, attempt = ? WHERE id = ? AND owner = ? AND key = ?",
           new Date(now + RETRY_MS).toISOString(),
           Number(row.attempt) + 1,
           id,
+          owner,
+          key,
         );
         return "acked" as const;
       }
       this.storage.sql.exec(
-        "UPDATE inbox_events SET acked = 1 WHERE id = ?",
+        "UPDATE inbox_events SET acked = 1 WHERE id = ? AND owner = ? AND key = ?",
         id,
+        owner,
+        key,
       );
       return "acked" as const;
     });
   }
 
-  /** The inbox's raw events, newest first, for debugging sync. */
+  /** The owning principal's raw inbox events, newest first, for debugging sync. */
   listInbox(
+    owner: string,
     key: string,
     options: { channel?: string; limit: number },
   ): InboxEntryRow[] {
     const rows = this.storage.sql
       .exec(
-        "SELECT id, thread, arrival, event, raw, created_at FROM inbox_events WHERE key = ? ORDER BY arrival DESC",
+        "SELECT id, thread, arrival, event, raw, created_at FROM inbox_events WHERE owner = ? AND key = ? ORDER BY arrival DESC",
+        owner,
         key,
       )
       .toArray();

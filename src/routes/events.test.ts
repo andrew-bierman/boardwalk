@@ -658,4 +658,81 @@ describe("the events long-poll", () => {
       store.close();
     }
   });
+
+  test("redacts deleted message text, labels, and reactions on message.deleted and historical replays", async () => {
+    const fx = makeFixture();
+    try {
+      const posted = fx.store.post({
+        channel: "dev",
+        text: "secret initial text",
+        labels: { triage: "urgent", owner: "ada" },
+        author: AUTHOR,
+      });
+      if (!posted.ok) throw new Error("post failed");
+      const id = posted.value.id;
+
+      fx.store.edit(id, { text: "secret edited text", actor: "ada" });
+      fx.store.setLabels(id, { set: { status: "sensitive" }, actor: "ada" });
+      fx.store.react(id, { emoji: "eyes", actor: "ada" });
+
+      const beforeDelete = fx.head();
+      fx.store.deleteMessage(id, { actor: "ada" });
+
+      // Reading the message.deleted event itself carries a redacted tombstone.
+      const deletePage = await fx.events(
+        CALLER,
+        { after: beforeDelete },
+        new AbortController().signal,
+      );
+      expect(deletePage.events).toHaveLength(1);
+      const deletedEvent = deletePage.events[0]!;
+      expect(deletedEvent.type).toBe("message.deleted");
+      expect(deletedEvent.message?.deleted).toBe(true);
+      expect(deletedEvent.message?.text).toBe("");
+      expect(deletedEvent.message?.labels).toEqual({});
+      expect(deletedEvent.message?.reactions).toEqual({});
+
+      // Re-reading from cursor "0" redacts historical payloads and event.message views too.
+      const replay = await fx.events(
+        CALLER,
+        { after: "0" },
+        new AbortController().signal,
+      );
+      const forMessage = replay.events.filter(
+        (event) => event.message?.id === id,
+      );
+      expect(forMessage.map((event) => event.type)).toEqual([
+        "message.posted",
+        "message.edited",
+        "labels.changed",
+        "reaction.added",
+        "message.deleted",
+      ]);
+      for (const event of forMessage) {
+        expect(event.message?.deleted).toBe(true);
+        expect(event.message?.text).toBe("");
+        expect(event.message?.labels).toEqual({});
+        expect(event.message?.reactions).toEqual({});
+        const payload = event.payload as Record<string, unknown>;
+        if ("text" in payload) expect(payload.text).toBe("");
+        if ("labels" in payload) expect(payload.labels).toEqual({});
+      }
+
+      // Text and label filters do not match the deleted message's former content.
+      const byText = await fx.events(
+        CALLER,
+        { after: "0", text: "secret" },
+        new AbortController().signal,
+      );
+      expect(byText.events).toEqual([]);
+      const byLabel = await fx.events(
+        CALLER,
+        { after: "0", label: [["triage", ["urgent"]]] },
+        new AbortController().signal,
+      );
+      expect(byLabel.events).toEqual([]);
+    } finally {
+      fx.store.close();
+    }
+  });
 });

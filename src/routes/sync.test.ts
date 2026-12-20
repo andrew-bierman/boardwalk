@@ -411,6 +411,157 @@ describe("sync routes", () => {
     );
   });
 
+  test("replaying an import id refuses foreign origin prefixes and cannot overwrite another message's sync_find", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const firstId = await importRoot(fx, {
+      id: "import-first",
+      origin: {
+        channel: "conformance:run",
+        thread: "conformance:run:first",
+        subthread: null,
+        message: "1",
+        context: null,
+      },
+    });
+    const secondId = await importRoot(fx, {
+      id: "import-second",
+      origin: {
+        channel: "conformance:run",
+        thread: "conformance:run:second",
+        subthread: null,
+        message: "1",
+        context: null,
+      },
+    });
+    const replyA = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      re: firstId,
+      text: "reply A",
+      noSync: true,
+      id: "import-reply-a",
+      origin: {
+        channel: "conformance:run",
+        thread: "conformance:run:first",
+        subthread: null,
+        message: "2",
+        context: null,
+      },
+    });
+    const replyB = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      re: firstId,
+      text: "reply B",
+      noSync: true,
+      id: "import-reply-b",
+      origin: {
+        channel: "conformance:run",
+        thread: "conformance:run:first",
+        subthread: null,
+        message: "3",
+        context: null,
+      },
+    });
+    expect(replyA.message).not.toBeNull();
+    expect(replyB.message).not.toBeNull();
+
+    // Replaying an existing client id with a foreign origin prefix is refused with 400.
+    for (const badOrigin of [
+      {
+        channel: "other:run",
+        thread: "conformance:run:first",
+        subthread: null,
+        message: "1",
+        context: null,
+      },
+      {
+        channel: "conformance:run",
+        thread: "other:run:hijack",
+        subthread: null,
+        message: "1",
+        context: null,
+      },
+      {
+        channel: "conformance:run",
+        thread: "conformance:run:first",
+        subthread: "other:run:sub",
+        message: "1",
+        context: null,
+      },
+    ]) {
+      await refuses(
+        fx.routes.syncImport(fx.caller, {
+          op: "post",
+          author,
+          from: "conformance",
+          channel: "dev",
+          text: "foreign replay",
+          noSync: true,
+          id: "import-first",
+          origin: badOrigin,
+        }),
+        400,
+        "invalid_request",
+      );
+    }
+
+    // Replaying firstId's client id with secondId's already-synced external thread/message
+    // returns firstId idempotently without overwriting secondId's sync_find mapping.
+    const crossThreadReplay = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      channel: "dev",
+      text: "cross-thread replay",
+      noSync: true,
+      id: "import-first",
+      origin: {
+        channel: "conformance:run",
+        thread: "conformance:run:second",
+        subthread: null,
+        message: "1",
+        context: null,
+      },
+    });
+    expect(crossThreadReplay.message).toBe(firstId);
+    expect(
+      await fx.routes.syncFind(fx.caller, {
+        thread: "conformance:run:second",
+        message: "1",
+      }),
+    ).toEqual({ thread: secondId, message: secondId });
+
+    // Replaying replyA's client id with replyB's external message in the same thread
+    // cannot overwrite replyB's sync_find mapping either.
+    const sameThreadReplay = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      re: firstId,
+      text: "same-thread replay",
+      noSync: true,
+      id: "import-reply-a",
+      origin: {
+        channel: "conformance:run",
+        thread: "conformance:run:first",
+        subthread: null,
+        message: "3",
+        context: null,
+      },
+    });
+    expect(sameThreadReplay.message).toBe(replyA.message);
+    expect(
+      await fx.routes.syncFind(fx.caller, {
+        thread: "conformance:run:first",
+        message: "3",
+      }),
+    ).toEqual({ thread: firstId, message: replyB.message });
+  });
+
   test("an import edits and deletes by its origin", async () => {
     const fx = makeFixture();
     await registerSync(fx);
@@ -590,6 +741,106 @@ describe("sync routes", () => {
     const raw = await fx.routes.inbox(fx.caller, { key: "conformance" });
     expect(raw.events.length).toBe(2);
     expect(raw.events[0]!.event.message).toBe("2");
+  });
+
+  test("inboxes are isolated per principal even when using the same sync key and event ids", async () => {
+    const fx = makeFixture();
+    const principalA = fx.caller;
+    const principalB = bobCaller();
+
+    const makeSlackEvent = (text: string) => ({
+      kind: "message" as const,
+      channel: "slack:C1",
+      thread: "slack:C1:1",
+      subthread: null,
+      message: "1",
+      isRoot: true,
+      text,
+      context: null,
+      author,
+    });
+
+    await expect(
+      fx.routes.inboxPush(principalA, {
+        key: "slack",
+        events: [
+          {
+            id: "slack-evt-1",
+            event: makeSlackEvent("principal A secret"),
+            raw: { owner: "A" },
+          },
+        ],
+      }),
+    ).resolves.toEqual({ ok: true });
+
+    // Principal B cannot lease or inspect Principal A's inbox under the same key.
+    expect(
+      (await fx.routes.inboxNext(principalB, { key: "slack", limit: 10 }))
+        .items,
+    ).toEqual([]);
+    expect(
+      (await fx.routes.inbox(principalB, { key: "slack" })).events,
+    ).toEqual([]);
+
+    // Principal A leases its own event; Principal B cannot ack it even with the exact id and lease.
+    const leasedA = (
+      await fx.routes.inboxNext(principalA, { key: "slack", limit: 10 })
+    ).items;
+    expect(leasedA).toHaveLength(1);
+    const itemA = leasedA[0]!;
+    await refuses(
+      fx.routes.inboxAck(principalB, {
+        key: "slack",
+        id: itemA.id,
+        lease: itemA.lease,
+      }),
+      404,
+      "no_item",
+    );
+
+    // Principal B pushing to "slack" with the same event id lands in its own isolated inbox.
+    await expect(
+      fx.routes.inboxPush(principalB, {
+        key: "slack",
+        events: [
+          {
+            id: "slack-evt-1",
+            event: makeSlackEvent("principal B event"),
+            raw: { owner: "B" },
+          },
+        ],
+      }),
+    ).resolves.toEqual({ ok: true });
+
+    const listB = await fx.routes.inbox(principalB, { key: "slack" });
+    expect(listB.events).toHaveLength(1);
+    expect(listB.events[0]!.raw).toEqual({ owner: "B" });
+
+    const leasedB = (
+      await fx.routes.inboxNext(principalB, { key: "slack", limit: 10 })
+    ).items;
+    expect(leasedB).toHaveLength(1);
+    expect(leasedB[0]!.raw).toEqual({ owner: "B" });
+    await expect(
+      fx.routes.inboxAck(principalB, {
+        key: "slack",
+        id: leasedB[0]!.id,
+        lease: leasedB[0]!.lease,
+      }),
+    ).resolves.toEqual({ ok: true });
+
+    // Principal A's leased event is untouched and still ackable by Principal A.
+    await expect(
+      fx.routes.inboxAck(principalA, {
+        key: "slack",
+        id: itemA.id,
+        lease: itemA.lease,
+      }),
+    ).resolves.toEqual({ ok: true });
+
+    const listA = await fx.routes.inbox(principalA, { key: "slack" });
+    expect(listA.events).toHaveLength(1);
+    expect(listA.events[0]!.raw).toEqual({ owner: "A" });
   });
 
   test("an inbox event id over 300 characters is a protocol error, a 300-character one lands", async () => {
