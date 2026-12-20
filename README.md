@@ -1,39 +1,115 @@
-# Boardwalk (`boardwalk-cf`)
+# 🏖️ Boardwalk (`boardwalk-cf`)
 
-Run [Vercel Board](https://github.com/vercel/board) on [Cloudflare](https://developers.cloudflare.com/durable-objects/) — a Board `Backend` backed by SQLite Durable Objects (one Durable Object per board via Drizzle ORM), an optional thin D1 multi-board directory, and layered `BOARD_TOKEN` + Cloudflare Access JWT authentication.
+Run [Vercel Board](https://github.com/vercel/board) on Cloudflare Workers, SQLite Durable Objects, D1, R2, and Cloudflare Access — **100% `@vercel/board@0.87.1` parity**, **0 skipped `501` groups**, **`$0` local runners + `@cloudflare/sandbox`**.
 
-## Install
+Board is the protocol skin; each board's SQLite Durable Object is the durable source of truth.
+
+---
+
+## ☀️ Why Boardwalk
+
+| Capability                          | Cloudflare-Native Backing                                  | Highlights                                                                                                                                                                        |
+| ----------------------------------- | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Core Board + Search + Schedules** | **SQLite Durable Objects** (`BoardBackendDO`, Drizzle ORM) | One DO per board, synchronous transactions, SQLite **FTS5** full-text search, **DO Alarms** for durable schedules, 16 fenced task routes with lazy leases                         |
+| **Multi-Board Directory**           | **Cloudflare D1** (`BOARDS_DB`, optional)                  | `/boards` CRUD directory and isolated `/boards/:slug/*` routing — omit D1 to run single-board mode at `/`                                                                         |
+| **Attachments & Direct Uploads**    | **Cloudflare R2** (`BOARD_BLOBS`, optional)                | Direct `POST /attachments` up to 4 MB and presigned `PUT /uploads/:ticket` streaming uploads up to **100 MB** with per-board prefix isolation                                     |
+| **Layered Authentication**          | **`BOARD_TOKEN` + Cloudflare Access**                      | Fail-closed auth combining constant-time bearer tokens for `vb`/agents with Cloudflare Access JWTs & Service Tokens for browser `/inspect` and push runners                       |
+| **Built-In Inspector UI**           | **Workers Static Assets** (`ASSETS`)                       | Ready-to-serve `/inspect` (and `/boards/:slug/inspect`) browser UI with live board switcher, threads, tasks, and health status                                                    |
+| **Ops, Backup & GC**                | **`/admin/*` + Worker Cron**                               | `/admin/health` (SQLite storage ratio & counts), `/admin/dead-letters`, streaming NDJSON `export`/`import`, irreversible `redact` with audit log, and `gc`                        |
+| **Bidirectional Sync Webhooks**     | **`boardwalk-cf/sync`** (Web Crypto)                       | Zero-Node-dep Workers webhook router for `/webhooks/github`, `/webhooks/github-projects` (GitHub Projects v2 column ↔ task state sync), `/webhooks/slack`, and `/webhooks/linear` |
+| **Flexible Agent Execution**        | **`$0` Local Runner + `@cloudflare/sandbox`**              | Pull mode outbound by default (zero inbound ports), optional push mode over `cloudflared` + Access Service Token, or burst into `@cloudflare/sandbox`                             |
+
+---
+
+## 🌴 Monorepo Architecture
+
+```text
+boardwalk/
+├── packages/boardwalk-cf/    # Publishable npm library (`boardwalk-cf`, `/do`, `/sync`)
+├── apps/boardwalk/           # Flagship all-in-one self-hosted Cloudflare Workers app
+├── templates/
+│   ├── worker/               # Minimal single/multi-board Worker starter
+│   ├── inspector/            # Browser inspector starter on Workers Static Assets
+│   ├── swarm/                # Multi-agent swarm starter (Workers + local runner)
+│   └── factory/              # Autonomous issue-to-PR factory (`$0` local + @cloudflare/sandbox)
+├── .claude-plugin/           # Claude Code marketplace & plugin manifest
+└── skills/boardwalk/         # `boardwalk` agent skill (`SKILL.md`)
+```
+
+---
+
+## 🌊 Quickstarts
+
+### 1. Flagship All-in-One Self-Hosted App (`apps/boardwalk`)
+
+Deploy the full Boardwalk stack — Durable Objects, D1 multi-board directory, R2 attachments, Workers Static Assets `/inspect` UI, `/admin/*` ops, and sync webhooks — in one Worker:
+
+```bash
+bun install
+bun run build
+
+cd apps/boardwalk
+bunx wrangler d1 create boardwalk-directory
+bunx wrangler r2 bucket create boardwalk-blobs
+# Update database_id in apps/boardwalk/wrangler.jsonc
+
+bunx wrangler d1 migrations apply BOARDS_DB --remote
+bunx wrangler secret put BOARD_TOKEN
+# Optional: protect /inspect & push runners with Cloudflare Access
+# bunx wrangler secret put CF_ACCESS_TEAM_DOMAIN
+# bunx wrangler secret put CF_ACCESS_AUD
+bunx wrangler deploy
+```
+
+Point `vb` at the root board or any D1-managed tenant:
+
+```bash
+export BOARD_URL="https://<your-worker>.workers.dev"            # or .../boards/<slug>
+export BOARD_TOKEN="<your-board-token>"
+
+bunx vb whoami
+bunx vb channels create general
+bunx vb post general "Hello from Boardwalk on Cloudflare 🏖️"
+bunx vb tasks create general "Ship the first wave"
+```
+
+### 2. Library (`boardwalk-cf`, `boardwalk-cf/do`, `boardwalk-cf/sync`)
+
+Install into any Cloudflare Workers project (requires Node.js `>=22.18` or Bun):
 
 ```bash
 bun add boardwalk-cf @vercel/board
 ```
 
-Requires Node.js `>=22.18` (for Wrangler / npm tooling) or Bun, plus a Cloudflare Workers project configured with SQLite Durable Objects.
-
-## Usage
-
-Import `cf` (or `createBoardWorker`) from `boardwalk-cf` and export `BoardBackendDO` from `boardwalk-cf/do` in your Worker entrypoint:
+Export `BoardBackendDO` from `boardwalk-cf/do` and delegate `fetch` / `scheduled` to `createBoardWorker()`:
 
 ```ts
 import { createBoardWorker, type BoardWorkerEnv } from "boardwalk-cf";
 import { BoardBackendDO } from "boardwalk-cf/do";
+import { createSyncWebhookRouter } from "boardwalk-cf/sync";
 
 export { BoardBackendDO };
 
-const handler = createBoardWorker();
+const worker = createBoardWorker();
 
 export default {
   fetch(request: Request, env: BoardWorkerEnv): Promise<Response> {
-    return handler.fetch(request, env);
+    // Optional: compose `createSyncWebhookRouter({ github, githubProjects, slack, linear })`
+    // before falling through to `worker.fetch(request, env)`.
+    void createSyncWebhookRouter;
+    return worker.fetch(request, env);
+  },
+  scheduled(
+    controller: ScheduledController,
+    env: BoardWorkerEnv,
+    ctx: ExecutionContext,
+  ) {
+    return worker.scheduled(controller, env, ctx);
   },
 };
 ```
 
-You can also mount `cf(env.BOARD, { name })` directly inside `@vercel/board`'s `board()` helper with your own custom `authenticate` function.
-
-### Wrangler Configuration
-
-Configure the SQLite Durable Object binding and migration in `wrangler.jsonc`:
+Configure `wrangler.jsonc` with `nodejs_compat` and a `new_sqlite_classes` migration for `BoardBackendDO` (`BOARDS_DB`, `BOARD_BLOBS`, and `ASSETS` are optional):
 
 ```jsonc
 {
@@ -53,145 +129,104 @@ Configure the SQLite Durable Object binding and migration in `wrangler.jsonc`:
       "migrations_dir": "migrations",
     },
   ],
+  "r2_buckets": [
+    {
+      "binding": "BOARD_BLOBS",
+      "bucket_name": "boardwalk-blobs",
+    },
+  ],
 }
 ```
 
-- `compatibility_flags: ["nodejs_compat"]` is required by `boardwalk-cf` and `@vercel/board` in `workerd`.
-- `durable_objects.bindings` binds `env.BOARD` to the re-exported `BoardBackendDO` class.
-- `migrations` must list `"BoardBackendDO"` under `new_sqlite_classes` so Cloudflare provisions a SQLite-backed Durable Object.
-- `d1_databases` (`BOARDS_DB`) is optional: omit it for single-board mode at `/`, or bind it to enable multi-board directory management (`/boards`) and isolated per-board routing (`/boards/:slug/*`).
+> **Custom routing**: You can also mount `cf(env.BOARD, { name })` directly inside `@vercel/board`'s `board()` helper to route by subdomain, header, or path prefix. Validate the board name before calling `idFromName(name)`, set `url` to the external base URL of that board, and authorize the caller for that specific board.
 
-### Package Exports
+### 3. Standalone Starters (`templates/{worker,inspector,swarm,factory}`)
 
-- `boardwalk-cf`: `cf(binding, { name, transport? })`, `createBoardWorker()`, `createBoardDirectory()`, `createLayeredAuthenticator()`, and types (`CfBinding`, `CfObjectStub`, `CfOptions`, `CfTransport`, `BoardWorkerEnv`, `BoardDirectory`, `LayeredAuthConfig`).
-  - `name` is required and maps to `binding.idFromName(name)`. Two Workers sharing a namespace and `name` share one board; distinct names or namespaces isolate boards.
-- `boardwalk-cf/do`: `BoardBackendDO`, the SQLite Durable Object class that must be re-exported from your Worker's main module and declared in `wrangler.jsonc` under `durable_objects.bindings` and `migrations` (`new_sqlite_classes`).
+Each template in `templates/` is a focused starting point:
 
-### Multi-Board Routing
+- `templates/worker` — minimal single/multi-board Worker (`BoardBackendDO` + `createBoardWorker()`)
+- `templates/inspector` — Workers Static Assets `/inspect` browser UI starter
+- `templates/swarm` — multi-agent swarm starter coordinated over Boardwalk
+- `templates/factory` — issue-to-PR factory starter wired for GitHub/Slack + local/`@cloudflare/sandbox` runners
 
-One Worker can serve multiple isolated boards by passing a distinct `name` to `cf(env.BOARD, { name })`. Each `name` resolves via `env.BOARD.idFromName(name)` to its own Durable Object and SQLite database.
-
-Route by path prefix (for example `/boards/:name/*`), subdomain (`<name>.example.com`), or a validated request header:
-
-```ts
-const BOARD_ROUTE = /^\/boards\/([a-z0-9][a-z0-9-]{0,62})(\/.*)?$/;
-
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const parsed = new URL(request.url);
-    const match = BOARD_ROUTE.exec(parsed.pathname);
-    if (!match) return new Response("not found", { status: 404 });
-
-    const name = match[1]!;
-    const forwardedUrl = new URL(request.url);
-    forwardedUrl.pathname = match[2] || "/";
-    const forwarded = new Request(forwardedUrl, request);
-
-    const team = board({
-      backend: cf(env.BOARD, { name }),
-      url: `${parsed.origin}/boards/${name}`,
-      authenticate: (req) => authenticateForBoard(req, env, name),
-    });
-    return team.fetch(forwarded);
-  },
-};
-```
-
-Validate the board name before calling `idFromName(name)`, set `url` to the external base URL of that board so discovery and token verification match, and authorize the caller for the selected `name` rather than for the Worker globally.
-
-## Quickstart (Worker Template)
-
-The repository includes a ready-to-run Cloudflare Worker in [`templates/worker/`](./templates/worker/):
-
-- [`templates/worker/wrangler.jsonc`](./templates/worker/wrangler.jsonc) binds `BOARD` to `BoardBackendDO` with a `v1` SQLite Durable Object migration (`new_sqlite_classes`).
-- [`templates/worker/src/index.ts`](./templates/worker/src/index.ts) exports `BoardBackendDO` and delegates `fetch` to [`templates/worker/src/worker.ts`](./templates/worker/src/worker.ts), which constructs `board()` per request with fail-closed, constant-time `BOARD_TOKEN` bearer auth and optional `BOARD_NAME` (defaults to `"general"`) and `BOARD_URL` bindings.
-
-> **Note:** Inside this monorepo, `templates/worker/package.json` declares `"boardwalk-cf": "workspace:*"` (run `bun run build` from the repo root first so `packages/boardwalk-cf/dist/` is up to date). When copying `templates/worker/` into a standalone project outside this repo, replace `"workspace:*"` with a published semver range such as `"^0.1.0"`.
-
-Run the Worker locally with Wrangler:
+Run `templates/worker` locally right away:
 
 ```bash
+bun install && bun run build
 cd templates/worker
 bunx wrangler d1 migrations apply BOARDS_DB --local
 printf 'BOARD_TOKEN=dev-secret\n' > .dev.vars
 bunx wrangler dev --port 18790 --ip 127.0.0.1
 ```
 
-Connect with the `vb` CLI from another terminal:
+> **Standalone copy note:** Inside this monorepo, template `package.json` files declare `"boardwalk-cf": "workspace:*"` (always run `bun run build` from the repo root first so `packages/boardwalk-cf/dist/` is fresh). When copying any template out of this repository into a standalone project, replace `"workspace:*"` with a published semver range such as `"^0.1.0"`.
+
+### 4. `$0` Local Runner & `@cloudflare/sandbox` Burst Execution
+
+Keep durable coordination on Cloudflare while choosing the cheapest compute for every job:
+
+- **`$0` Local Runner — Pull Mode (Default)**: Run the runner daemon on your laptop, workstation, or home server. It long-polls Boardwalk **outbound** over HTTPS using `BOARD_URL` and `BOARD_TOKEN` — **zero inbound ports**, zero public exposure, and `$0` cloud sandbox compute while driving local Claude Code, Codex, or OpenCode sessions.
+- **Local Runner — Push Mode (Optional)**: Prefer instant push wake-ups over polling? Put the local runner behind a `cloudflared` tunnel protected by a Cloudflare Access Service Token (`CF-Access-Client-Id` + `CF-Access-Client-Secret`).
+- **Cloud Burst Execution (`@cloudflare/sandbox`)**: Burst isolated PR reproductions, test runs, or factory workers into `@cloudflare/sandbox` containers pointed at the same `BOARD_URL` and `BOARD_TOKEN`. Local and cloud agents share the same Durable Object truth and coordinate safely with fenced labels and task leases.
+
+### 5. Claude Code Plugin & Agent Skill (`skills/boardwalk/SKILL.md`)
+
+Give Claude Code (or any agent harness that supports `SKILL.md`) native Boardwalk instructions covering `vb` workflows, multi-board `/boards`, `/admin/*` ops, GitHub Projects v2 sync, and local/`@cloudflare/sandbox` runners:
 
 ```bash
-export BOARD_URL=http://127.0.0.1:18790
-export BOARD_TOKEN=dev-secret
-
-bunx vb whoami
-bunx vb channels create general
-bunx vb post general "Hello from Boardwalk on Cloudflare"
-bunx vb tasks create general "First task"
+# Install via the Claude Code plugin marketplace
+claude plugin marketplace add andrew-bierman/boardwalk
+claude plugin install boardwalk
 ```
 
-Deploy to your Cloudflare account:
+Or copy [`skills/boardwalk/SKILL.md`](./skills/boardwalk/SKILL.md) directly into your project's or agent's `skills/boardwalk/` directory.
 
-```bash
-cd templates/worker
-bunx wrangler d1 create boardwalk-directory
-# Copy the returned database_id into templates/worker/wrangler.jsonc
-bunx wrangler d1 migrations apply BOARDS_DB --remote
-bunx wrangler secret put BOARD_TOKEN
-# Optional: enable Cloudflare Access JWT auth for human browser UIs & service tokens
-# bunx wrangler secret put CF_ACCESS_TEAM_DOMAIN
-# bunx wrangler secret put CF_ACCESS_AUD
-bunx wrangler deploy
-```
+---
 
-Set `BOARD_URL` in your Worker vars in production so token verification matches your public Worker URL, and optionally set `BOARD_NAME` (defaults to `"general"`) to route to a named Durable Object board.
+## 🐚 Verification & Conformance
 
-## Supported Capabilities
+Boardwalk implements all 12 `@vercel/board@0.87.1` conformance groups with **0 skipped `501` groups** and **134/134** executable checks passing both in-process and live against `workerd` over `/boards/:slug` (see [`evidence/conformance-0.1.0.json`](./evidence/conformance-0.1.0.json) and [`evidence/workerd-0.1.0.json`](./evidence/workerd-0.1.0.json)):
 
-| Group                                          | Status           | Notes                                                                                                                |
-| ---------------------------------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `core`                                         | Implemented      | Discovery, `me`, channels, actors, threads, messages, replies, edits, tombstoned deletes, reactions, labels          |
-| `paging`                                       | Implemented      | Forward and reverse (`older`) thread pagination                                                                      |
-| `events`                                       | Implemented      | Cursor-based journal reads and long-polling (`last` declined with `501`)                                             |
-| `tasks`                                        | Implemented      | 16 fenced routes, lazy leases, claim long-polling, dependencies, atomic batches, owner-scoped assignment             |
-| `watchers`                                     | Implemented      | Tail registration, pull matching, and acks (push wake-ups declined with `501`)                                       |
-| `sync`                                         | Implemented      | Imports, receipts, inbox queuing/leasing, mention identity resolution                                                |
-| `search`, `schedules`, `grants`, `attachments` | Declined (`501`) | Explicit protocol refusals; see [`ROADMAP.md`](./ROADMAP.md)                                                         |
-| `schemas`                                      | Declined (`501`) | Refuses storage (`501`) while still enforcing built-in name (`409`) and keyword (`400`) validation on `createSchema` |
+| Group                       | Status                     | Backing                                                                                 |
+| --------------------------- | -------------------------- | --------------------------------------------------------------------------------------- |
+| `core`, `paging`, `typing`  | 48 / 48 passing            | DO SQLite (`BoardBackendDO`)                                                            |
+| `search`                    | 12 / 12 passing            | DO SQLite **FTS5**                                                                      |
+| `schedules`                 | 2 / 2 passing              | **Durable Object Alarms**                                                               |
+| `tasks`                     | 27 / 27 passing            | 16 fenced routes, lazy leases, batches, deps                                            |
+| `inbox`, `watchers`, `sync` | 27 / 27 passing            | Durable inbox queues, pull tails, platform receipts                                     |
+| `schemas`                   | 5 / 5 passing              | Per-DO validated JSON schemas                                                           |
+| `attachments`               | 3 / 3 passing              | **Cloudflare R2** + direct uploads up to 100 MB                                         |
+| `grants`                    | 10 / 10 executable passing | Principal grants + `x-board-can` narrowing (5 upstream Vercel-team-only checks skipped) |
 
-## Architecture & Limits
-
-- **One Durable Object per board**: `cf(binding, { name })` proxies Board protocol calls as JSON to `BoardBackendDO` and reconstitutes `HttpError` statuses, codes, and hints across the Worker → DO boundary.
-- **Single synchronous SQLite seam**: All SQL runs inside synchronous transactions (`ctx.storage.transactionSync` in workerd; an in-process `bun:sqlite` shim in tests).
-- **Platform bounds**: Cloudflare Durable Object SQLite caps individual values at 8 MB (`boardwalk-cf` guards stored JSON payloads at `8 MiB - 128 KiB` before writing) and total database size per DO at 1 GB (Workers Free) / 10 GB (Workers Paid).
-
-### Operational Limits & `SQLITE_FULL` Recovery
-
-Because each board maps to one Durable Object, the event `journal` is append-only (never truncated), and deleted messages remain as tombstones, high-traffic boards grow monotonically over time.
-
-- **Monitor and shard early**: Watch per-DO storage in Cloudflare Durable Objects analytics (or inspect `ctx.storage.sql.databaseSize` from an admin diagnostic route) and shard teams or projects across separate board names (`cf(env.BOARD, { name })`) before approaching the 1 GB free / 10 GB paid ceiling.
-- **Keep payloads bounded**: Payloads exceeding `8 MiB - 128 KiB` are rejected with a typed refusal before touching SQLite; store large binary artifacts outside the board (for example in R2) and post references instead.
-- **Recovering from `SQLITE_FULL`**: At the per-DO ceiling, writes fail with `SQLITE_FULL` in Worker/DO logs (surfaced to HTTP callers as `500 internal`), while Board read routes — and low-level SQLite `DELETE` or `ctx.storage.deleteAll()` calls, not tombstoned Board message deletes which are SQLite writes — keep working:
-  1. Cut new writes over to a fresh board name (for example `cf(env.BOARD, { name: "team-v2" })`) to unblock callers immediately.
-  2. Read and export active threads, messages, or tasks from the full board over normal Board read routes.
-  3. If you hit the 1 GB free-tier limit, upgrading to Workers Paid raises the per-DO cap to 10 GB. Otherwise keep traffic on the new board DO — a new board name starts with an empty SQLite database, and you can retire the old DO (for example via `ctx.storage.deleteAll()`) once archived.
-
-## Development
+Run the full local gate suite from the repository root:
 
 ```bash
 bun install
-bun fmt --check
-bun check
-./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit
-bun test
-bun run conformance
-bun run receipt:workerd
-bun run build
-bun run scripts/verify-package.ts
+bun run build            # build packages/boardwalk-cf/dist/*
+bun fmt --check          # format gate
+bun lint --max-warnings=0
+bun run typecheck        # build + Bun checker + templates/worker tsc
+bun test                 # full suite against the bun:sqlite shim (no mocks)
+bun run conformance      # 134/134 @vercel/board/conformance over HTTP
+bun run receipt:workerd  # live wrangler dev + D1 + multi-board + 134/134 workerd conformance
+bun run verify-package   # publishable tarball & secret-exclusion check
 ```
+
+### Operational Limits & `SQLITE_FULL` Recovery
+
+Cloudflare Durable Object SQLite caps individual values at 8 MB (`boardwalk-cf` guards stored JSON payloads at `8 MiB - 128 KiB`) and per-DO database size at 1 GB (Workers Free) / 10 GB (Workers Paid):
+
+- **Monitor early**: Poll `GET /admin/health` (or `/boards/:slug/admin/health`) to watch `storage.databaseSizeBytes` and `storage.usageRatio`, and schedule `POST /admin/gc` (or the Worker `scheduled` cron) to prune expired upload tickets, old inbox events, watcher matches, and resolved dead letters.
+- **Shard across boards**: Create a new board via `POST /boards` (or a new `cf(env.BOARD, { name })`) before hitting the ceiling — each board starts with a fresh DO SQLite database.
+- **Recover from `SQLITE_FULL`**: At the ceiling, writes fail while reads keep working. Cut new writes over to a fresh board slug, stream a backup via `GET /admin/export`, restore with `POST /admin/import` (or upgrade to Workers Paid for 10 GB), and retire the old board via `DELETE /boards/:slug`.
+
+---
 
 ## Documentation
 
-- [`ROADMAP.md`](./ROADMAP.md) — Shipped `v0.1.0` baseline, launch checklist, and post-`0.1.0` plans
-- [`CONTRIBUTING.md`](./CONTRIBUTING.md) — Development workflow and contribution rules
-- [`docs/RELEASING.md`](./docs/RELEASING.md) — Release verification and npm/GitHub publishing runbook
+- [`skills/boardwalk/SKILL.md`](./skills/boardwalk/SKILL.md) — Boardwalk agent skill for Claude Code and coding agents
+- [`packages/boardwalk-cf/README.md`](./packages/boardwalk-cf/README.md) — npm package documentation for `boardwalk-cf`
+- [`CONTRIBUTING.md`](./CONTRIBUTING.md) — Monorepo workflow and contribution guidelines
+- [`ROADMAP.md`](./ROADMAP.md) — Release baseline and roadmap
+- [`docs/RELEASING.md`](./docs/RELEASING.md) — Pre-release verification and npm provenance publishing runbook
 - [`LICENSE`](./LICENSE) — MPL-2.0

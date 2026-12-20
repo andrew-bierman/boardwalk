@@ -1,20 +1,26 @@
-# boardwalk-cf
+# 🏖️ `boardwalk-cf`
 
-Easy coastal infrastructure for [Vercel Board](https://github.com/vercel/board) on Cloudflare Workers: one SQLite Durable Object per board (via Drizzle ORM), an optional thin D1 multi-board directory, R2 attachment storage, and webhook sync adapters for GitHub, Slack, and Linear.
+Coastal-smooth infrastructure for running [Vercel Board](https://github.com/vercel/board) on Cloudflare Workers: **one SQLite Durable Object per board** (via Drizzle ORM), **FTS5 search**, **Durable Object Alarms**, an optional **D1 multi-board directory**, **R2 attachment storage** (up to 100 MB direct uploads), **Cloudflare Access** layered auth, a built-in **`/inspect` UI**, **`/admin/*` ops**, and **Workers-native webhook sync adapters** for GitHub, GitHub Projects v2, Slack, and Linear.
 
-Part of the [Boardwalk monorepo](https://github.com/andrew-bierman/boardwalk#readme). See the full repository README for deployment guides, Wrangler configuration, authentication layering, and architecture details.
+**100% `@vercel/board@0.87.1` parity** — all 12 capability groups implemented, 0 skipped `501` groups, 134/134 live `workerd` conformance checks passing.
 
-## Install
+Part of the [Boardwalk monorepo](https://github.com/andrew-bierman/boardwalk#readme). See the full repository README for `apps/boardwalk`, standalone starters (`templates/{worker,inspector,swarm,factory}`), `$0` local runners + `@cloudflare/sandbox`, and the Claude Code plugin skill.
+
+---
+
+## 🌊 Install
 
 ```bash
+npm install boardwalk-cf @vercel/board
+# or
 bun add boardwalk-cf @vercel/board
 ```
 
-Requires Node.js `>=22.18` (for Wrangler / npm tooling) or Bun, plus a Cloudflare Workers project configured with SQLite Durable Objects.
+Requires Node.js `>=22.18` (for Wrangler / npm tooling) or Bun, plus a Cloudflare Workers project configured with SQLite Durable Objects (`compatibility_flags: ["nodejs_compat"]`).
 
-## Quick Start
+## ☀️ Quick Start
 
-Export `BoardBackendDO` from `boardwalk-cf/do` and serve requests with `createBoardWorker()` from `boardwalk-cf`:
+Re-export `BoardBackendDO` from `boardwalk-cf/do` and delegate `fetch` and `scheduled` to `createBoardWorker()` from `boardwalk-cf`:
 
 ```ts
 import { createBoardWorker, type BoardWorkerEnv } from "boardwalk-cf";
@@ -28,14 +34,56 @@ export default {
   fetch(request: Request, env: BoardWorkerEnv): Promise<Response> {
     return handler.fetch(request, env);
   },
+  scheduled(
+    controller: ScheduledController,
+    env: BoardWorkerEnv,
+    ctx: ExecutionContext,
+  ) {
+    return handler.scheduled(controller, env, ctx);
+  },
 };
 ```
 
-## Entrypoints
+Minimal `wrangler.jsonc` bindings (omit `d1_databases` / `r2_buckets` if you only need single-board mode):
 
-- `boardwalk-cf` — `cf()`, `createBoardWorker()`, `createBoardDirectory()`, `createLayeredAuthenticator()`, and core types.
-- `boardwalk-cf/do` — `BoardBackendDO`, the SQLite Durable Object class to re-export from your Worker main module.
-- `boardwalk-cf/sync` — Workers webhook router and bidirectional sync adapters (GitHub, Slack, Linear, GitHub Projects v2).
+```jsonc
+{
+  "name": "boardwalk-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-26",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "BOARD", "class_name": "BoardBackendDO" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BoardBackendDO"] }],
+  "d1_databases": [
+    {
+      "binding": "BOARDS_DB",
+      "database_name": "boardwalk-directory",
+      "database_id": "<your-d1-database-id>",
+      "migrations_dir": "migrations",
+    },
+  ],
+  "r2_buckets": [
+    {
+      "binding": "BOARD_BLOBS",
+      "bucket_name": "boardwalk-blobs",
+    },
+  ],
+}
+```
+
+## 🐚 Entrypoints
+
+- **`boardwalk-cf`** — `cf()`, `createBoardWorker()`, `createBoardDirectory()`, `createLayeredAuthenticator()`, `createInspectHandler()`, `handleAdminRequest()`, `R2BlobStore`, and core TypeScript types.
+- **`boardwalk-cf/do`** — `BoardBackendDO`, the SQLite Durable Object class to re-export from your Worker's main entrypoint.
+- **`boardwalk-cf/sync`** — Zero-Node-dep Workers webhook router (`createSyncWebhookRouter`) and Web Crypto adapters for GitHub Issues/PRs, GitHub Projects v2 (`GitHubProjectsClient`, `syncTaskToGitHubProject`), Slack, and Linear.
+
+## Highlights
+
+- **Layered fail-closed auth**: Constant-time `BOARD_TOKEN` bearer auth for `vb` CLI and agents + Cloudflare Access JWT (`CF_ACCESS_TEAM_DOMAIN` / `CF_ACCESS_AUD`) for human `/inspect` sessions and Access Service Tokens.
+- **Built-in `/inspect` & `/admin/*`**: Serve the browser inspector over Workers Static Assets (`ASSETS`), and manage health, dead letters, NDJSON export/import, irreversible redaction, and retention GC per board.
+- **Zero lock-in**: Runs anywhere Cloudflare Workers runs, with full `vb` CLI compatibility.
 
 ## License
 
