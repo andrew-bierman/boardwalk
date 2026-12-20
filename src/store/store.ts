@@ -1721,7 +1721,7 @@ export class BoardStore {
       after?: string;
       /** One thread's root, for a read held to a single thread. */
       thread?: string;
-      /** Label conditions one of the thread's live messages must meet, all of them; null requires the label unset. */
+      /** Label conditions one of the thread's live messages must meet, all of them; null requires the label to be present with any value. */
       labels?: ReadonlyArray<readonly [string, readonly string[] | null]>;
       limit?: number;
     } = {},
@@ -1844,8 +1844,8 @@ export class BoardStore {
       if (!isRecord(parsed)) continue;
       const visible = labelApi.fromStoredLabels(parsed as BoardLabels);
       const hits = wanted.every(([name, values]) => {
-        const value = visible[name];
-        if (values === null) return value === undefined;
+        const value = Object.hasOwn(visible, name) ? visible[name] : undefined;
+        if (values === null) return value !== undefined;
         return value !== undefined && values.includes(value);
       });
       if (hits) return true;

@@ -1377,6 +1377,42 @@ for (const kind of ["memory", "file"] as const) {
       }
     });
 
+    test("bare-label task queries match tasks carrying the label with any value and exclude unlabeled ones", async () => {
+      const fixture = makeFixture(kind);
+      const { routes, caller } = fixture;
+      try {
+        const bare = await makeTask(fixture, "bare urgent", {
+          labels: { urgent: "" },
+        });
+        const valued = await makeTask(fixture, "valued urgent", {
+          labels: { urgent: "high" },
+        });
+        const absent = await makeTask(fixture, "not urgent", {
+          labels: { kind: "chore" },
+        });
+
+        const found = await routes.tasks(
+          caller,
+          { channel: "dev", label: [["urgent", null]], state: "all" },
+          signal(),
+        );
+        expect(found.tasks.map((one) => one.message.id)).toEqual([
+          bare,
+          valued,
+        ]);
+        expect(found.tasks.map((one) => one.message.id)).not.toContain(absent);
+
+        const protoKey = await routes.tasks(
+          caller,
+          { channel: "dev", label: [["constructor", null]], state: "all" },
+          signal(),
+        );
+        expect(protoKey.tasks).toEqual([]);
+      } finally {
+        fixture.close();
+      }
+    });
+
     test("the tasks' lease bounds and shapes answer typed refusals", async () => {
       const fixture = makeFixture(kind);
       const { routes, caller } = fixture;

@@ -1102,6 +1102,80 @@ for (const kind of ["memory", "file"] as const) {
       }
     });
 
+    test("bare-label thread filters match present bare and valued labels and exclude absent ones", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const bare = store.post({
+          channel: "dev",
+          text: "bare label",
+          labels: { urgent: "" },
+          author: AUTHOR,
+        });
+        const valued = store.post({
+          channel: "dev",
+          text: "valued label",
+          labels: { urgent: "high" },
+          author: AUTHOR,
+        });
+        const onReplyRoot = store.post({
+          channel: "dev",
+          text: "reply carries label",
+          author: AUTHOR,
+        });
+        const absent = store.post({
+          channel: "dev",
+          text: "no label",
+          author: AUTHOR,
+        });
+        const deletedLabeled = store.post({
+          channel: "dev",
+          text: "deleted label",
+          labels: { urgent: "" },
+          author: AUTHOR,
+        });
+        if (
+          !bare.ok ||
+          !valued.ok ||
+          !onReplyRoot.ok ||
+          !absent.ok ||
+          !deletedLabeled.ok
+        ) {
+          throw new Error("fixture post failed");
+        }
+        store.reply({
+          channel: "dev",
+          thread: onReplyRoot.value.id,
+          after: null,
+          text: "tagged reply",
+          labels: { urgent: "" },
+          author: OTHER,
+        });
+        store.deleteMessage(deletedLabeled.value.id, { actor: "ada" });
+
+        const matched = store.threadsPage({
+          channel: "dev",
+          labels: [["urgent", null]],
+        });
+        if (!matched.ok) throw new Error("threads page failed");
+        const ids = matched.value.threads.map((thread) => thread.message.id);
+        expect(ids).toContain(bare.value.id);
+        expect(ids).toContain(valued.value.id);
+        expect(ids).toContain(onReplyRoot.value.id);
+        expect(ids).not.toContain(absent.value.id);
+        expect(ids).not.toContain(deletedLabeled.value.id);
+        expect(ids).toHaveLength(3);
+
+        const protoKey = store.threadsPage({
+          channel: "dev",
+          labels: [["constructor", null]],
+        });
+        if (!protoKey.ok) throw new Error("threads page failed");
+        expect(protoKey.value.threads).toEqual([]);
+      } finally {
+        close();
+      }
+    });
+
     test("journal reads answer the events after a sequence, and the head", () => {
       const { store, close } = makeFixture(kind);
       try {

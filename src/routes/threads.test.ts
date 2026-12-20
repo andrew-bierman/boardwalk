@@ -951,6 +951,45 @@ for (const kind of ["memory", "file"] as const) {
       }
     });
 
+    test("bare-label thread queries match threads carrying the label with any value and exclude unlabeled ones", async () => {
+      const { routes, caller, close } = makeFixture(kind);
+      try {
+        const fixture = { routes, caller, close };
+        const bare = await post(fixture, "bare urgent", {
+          channel: "dev",
+          labels: { urgent: "" },
+        });
+        const valued = await post(fixture, "valued urgent", {
+          channel: "dev",
+          labels: { urgent: "high" },
+        });
+        const absent = await post(fixture, "not urgent", {
+          channel: "dev",
+          labels: { other: "x" },
+        });
+
+        const found = await routes.threads(
+          caller,
+          { channel: "dev", label: [["urgent", null]] },
+          signal(),
+        );
+        const ids = found.threads.map((thread) => thread.message.id);
+        expect(ids).toContain(bare);
+        expect(ids).toContain(valued);
+        expect(ids).not.toContain(absent);
+        expect(ids).toHaveLength(2);
+
+        const protoKey = await routes.threads(
+          caller,
+          { channel: "dev", label: [["constructor", null]] },
+          signal(),
+        );
+        expect(protoKey.threads).toEqual([]);
+      } finally {
+        close();
+      }
+    });
+
     test("the board's bounds answer typed 4xx", async () => {
       const { routes, caller, close } = makeFixture(kind);
       try {

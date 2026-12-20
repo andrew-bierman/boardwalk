@@ -623,6 +623,138 @@ describe("sync routes", () => {
     );
   });
 
+  test("inboxPush refuses platform locations that do not start with the sync key prefix", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+
+    const makeEvent = (overrides: {
+      channel?: string;
+      thread?: string;
+      subthread?: string | null;
+    }) => ({
+      kind: "message" as const,
+      channel: overrides.channel ?? "conformance:run",
+      thread: overrides.thread ?? "conformance:run:1",
+      subthread: overrides.subthread ?? null,
+      message: "1",
+      isRoot: true,
+      text: "conformance: location check",
+      context: null,
+      author,
+    });
+
+    // Valid matching subthread lands.
+    await expect(
+      fx.routes.inboxPush(fx.caller, {
+        key: "conformance",
+        events: [
+          {
+            id: "conformance-valid-subthread",
+            event: makeEvent({ subthread: "conformance:run:1:sub" }),
+            raw: null,
+          },
+        ],
+      }),
+    ).resolves.toEqual({ ok: true });
+
+    // Mismatched channel, thread, or subthread is refused with 400 and writes nothing.
+    for (const bad of [
+      {
+        id: "bad-channel",
+        overrides: { channel: "other:run" },
+        badLocation: "other:run",
+      },
+      {
+        id: "bad-thread",
+        overrides: { thread: "other:run:1" },
+        badLocation: "other:run:1",
+      },
+      {
+        id: "bad-subthread",
+        overrides: { subthread: "other:run:1:sub" },
+        badLocation: "other:run:1:sub",
+      },
+      {
+        id: "missing-colon",
+        overrides: { channel: "conformance-run" },
+        badLocation: "conformance-run",
+      },
+    ]) {
+      await expect(
+        fx.routes.inboxPush(fx.caller, {
+          key: "conformance",
+          events: [
+            {
+              id: `valid-before-${bad.id}`,
+              event: makeEvent({}),
+              raw: null,
+            },
+            {
+              id: bad.id,
+              event: makeEvent(bad.overrides),
+              raw: null,
+            },
+          ],
+        }),
+      ).rejects.toMatchObject({
+        status: 400,
+        code: "invalid_request",
+        message: `an inbox's platform locations belong to its sync key: ${bad.badLocation} isn't conformance's`,
+      });
+    }
+
+    const stored = await fx.routes.inbox(fx.caller, { key: "conformance" });
+    expect(stored.events).toHaveLength(1);
+    expect(stored.events[0]?.id).toContain("conformance-valid-subthread");
+
+    // Lifecycle events carry no subthread field and validate channel and thread prefixes.
+    const makeLifecycle = (overrides: {
+      channel?: string;
+      thread?: string;
+    }) => ({
+      kind: "lifecycle" as const,
+      channel: overrides.channel ?? "conformance:run",
+      thread: overrides.thread ?? "conformance:run:life",
+      type: "opened",
+      title: "Lifecycle",
+      url: null,
+      labels: {},
+      unset: [],
+      reply: null,
+      createRoot: false,
+      author,
+    });
+    await expect(
+      fx.routes.inboxPush(fx.caller, {
+        key: "conformance",
+        events: [
+          {
+            id: "conformance-valid-lifecycle",
+            event: makeLifecycle({}),
+            raw: null,
+          },
+        ],
+      }),
+    ).resolves.toEqual({ ok: true });
+    await expect(
+      fx.routes.inboxPush(fx.caller, {
+        key: "conformance",
+        events: [
+          {
+            id: "conformance-bad-lifecycle-thread",
+            event: makeLifecycle({ thread: "other:run:life" }),
+            raw: null,
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "invalid_request",
+      message:
+        "an inbox's platform locations belong to its sync key: other:run:life isn't conformance's",
+    });
+  });
+
   test("a caller narrowed with x-board-can is refused sync's records", async () => {
     const fx = makeFixture();
     await registerSync(fx);

@@ -32,6 +32,8 @@ import {
   type EventsPage,
   type MessageView,
 } from "@vercel/board";
+import { FULL_ACCESS, InvalidCan, parseCan } from "@vercel/board/access";
+import type { Access } from "@vercel/board/access";
 import { decodeEventCursor } from "../model/cursors.ts";
 import { createLabels } from "../model/labels.ts";
 import { messageRef } from "../model/messages.ts";
@@ -114,6 +116,25 @@ function isRecord(value: unknown): value is { [key: string]: JsonValue } {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** What channels this caller may read, normalized across both caller shapes. */
+function accessOf(caller: Caller): Access {
+  if ("identity" in caller) return caller.identity.principal.access;
+  if (caller.can === undefined) return FULL_ACCESS;
+  try {
+    return FULL_ACCESS.narrow(parseCan(caller.can));
+  } catch (error) {
+    if (error instanceof InvalidCan) {
+      throw new HttpError(400, "invalid_scope", error.message);
+    }
+    throw error;
+  }
+}
+
+/** Whether the caller may read a journal row: its message's channel, or readsAll for non-message rows. */
+function isReadable(access: Access, message: MessageView | null): boolean {
+  return message === null ? access.readsAll : access.readable(message.channel);
+}
+
 function isLabelMap(value: JsonValue): value is BoardLabels {
   if (!isRecord(value)) return false;
   for (const carried of Object.values(value)) {
@@ -191,7 +212,9 @@ function matchesFilters(
       ) {
         continue;
       }
-      const carried = message.labels[name];
+      const carried = Object.hasOwn(message.labels, name)
+        ? message.labels[name]
+        : undefined;
       if (values === null) {
         if (carried === undefined) return false;
       } else if (!values.some((value) => carried === value)) {
@@ -349,6 +372,7 @@ export function createEventsRoutes(
   function readPage(
     from: number,
     input: EventsInput,
+    access: Access,
   ): { events: BoardEventView[]; cursor: number; full: boolean } {
     const rows = store.eventsAfter(from, pageSize);
     const matched: BoardEventView[] = [];
@@ -361,7 +385,7 @@ export function createEventsRoutes(
         row,
         read !== null && read.ok ? read.value : null,
       );
-      if (matchesFilters(row, message, input)) {
+      if (isReadable(access, message) && matchesFilters(row, message, input)) {
         matched.push(toEventView(row, message));
       }
     }
@@ -399,7 +423,8 @@ export function createEventsRoutes(
     }
   }
 
-  const events: EventsMethod = async (_caller, input, signal) => {
+  const events: EventsMethod = async (caller, input, signal) => {
+    const access = accessOf(caller);
     if (input.last !== undefined) {
       throw new HttpError(
         501,
@@ -414,7 +439,7 @@ export function createEventsRoutes(
 
     for (;;) {
       if (signal.aborted) return { events: [], cursor: String(cursor) };
-      const page = readPage(cursor, input);
+      const page = readPage(cursor, input, access);
       cursor = page.cursor;
       if (page.events.length > 0) {
         return { events: page.events, cursor: String(cursor) };
