@@ -30,15 +30,23 @@ interface Fixture {
   rewire(registry: Waiters): void;
 }
 
-function makeFixture(waitersOverrides: { maxWaiters?: number } = {}): Fixture {
+function makeFixture(
+  overrides: { maxWaiters?: number; pageSize?: number } = {},
+): Fixture {
   const store = new BoardStore(new ShimStorage(":memory:"));
   const waiters = createWaiters({
     cadenceMs: CADENCE_MS,
-    ...waitersOverrides,
+    ...(overrides.maxWaiters !== undefined
+      ? { maxWaiters: overrides.maxWaiters }
+      : {}),
   });
   let wakeTarget: Waiters = waiters;
   store.onCommit((seqs) => wakeTarget.wake(seqs));
-  const { events } = createEventsRoutes(store, waiters);
+  const { events } = createEventsRoutes(
+    store,
+    waiters,
+    overrides.pageSize !== undefined ? { pageSize: overrides.pageSize } : {},
+  );
   return {
     store,
     waiters,
@@ -248,12 +256,94 @@ describe("the events long-poll", () => {
     }
   });
 
-  test("last is 501 not_supported", async () => {
-    const fx = makeFixture();
+  test("last returns newest matching readable events in chronological order with cursor at head, carrying current state and redacting tombstones", async () => {
+    const fx = makeFixture({ pageSize: 2 });
     try {
+      const signal = new AbortController().signal;
+      const empty = await fx.events(CALLER, { last: 5 }, signal);
+      expect(empty).toEqual({ events: [], cursor: "0" });
+
+      const first = post(fx.store, "alpha first", "dev");
+      const secret = post(fx.store, "secret note", "secret");
+      const second = post(fx.store, "beta original", "dev");
+      const third = post(fx.store, "gamma deleted", "dev");
+
+      // Edit second and delete third to verify current-state projection and tombstone redaction.
+      fx.store.edit(second, { text: "beta edited", actor: "ada" });
+      fx.store.deleteMessage(third, { actor: "ada" });
+
+      const page = await fx.events(
+        CALLER,
+        { channel: "dev", last: 10 },
+        signal,
+      );
+      expect(page.cursor).toBe(fx.head());
+      // Chronological (oldest-first) order.
+      const seqs = page.events.map((e) => Number(e.cursor));
+      expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
+      // Unreadable or non-matching channel excluded.
+      expect(page.events.some((e) => e.message?.id === secret)).toBe(false);
+
+      // Edited message carries current text on both message and earlier posted payload.
+      const secondPosted = page.events.find(
+        (e) => e.type === "message.posted" && e.message?.id === second,
+      );
+      expect(secondPosted?.message?.text).toBe("beta edited");
+      expect(secondPosted?.payload).toMatchObject({ text: "beta edited" });
+
+      // Deleted message is redacted in message and payload.
+      const thirdPosted = page.events.find(
+        (e) => e.type === "message.posted" && e.message?.id === third,
+      );
+      expect(thirdPosted?.message?.deleted).toBe(true);
+      expect(thirdPosted?.message?.text).toBe("");
+      expect(thirdPosted?.payload).toMatchObject({ text: "" });
+
+      // `last: 1` returns at most one event (the newest matching one).
+      const one = await fx.events(CALLER, { channel: "dev", last: 1 }, signal);
+      expect(one.events).toHaveLength(1);
+      expect(one.events[0]?.type).toBe("message.deleted");
+      expect(one.cursor).toBe(fx.head());
+
+      // Continuing with `after: page.cursor` repeats nothing and sees new writes.
+      const none = await fx.events(
+        CALLER,
+        { channel: "dev", after: page.cursor },
+        signal,
+      );
+      expect(none.events).toEqual([]);
+      const fourth = post(fx.store, "delta after", "dev");
+      const onward = await fx.events(
+        CALLER,
+        { channel: "dev", after: page.cursor },
+        signal,
+      );
+      expect(postedOf(onward, fourth)).toBe(true);
+      expect(postedOf(onward, first)).toBe(false);
+
+      // Narrowed caller never sees unreadable channels.
+      const narrowed = {
+        ...CALLER,
+        can: "dev=read",
+      };
+      const scoped = await fx.events(narrowed, { last: 20 }, signal);
+      expect(scoped.events.some((e) => e.message?.channel === "secret")).toBe(
+        false,
+      );
+
+      // Rejects invalid combinations and bounds with 400 invalid_request.
       await expect(
-        fx.events(CALLER, { last: 5 }, new AbortController().signal),
-      ).rejects.toMatchObject({ status: 501, code: "not_supported" });
+        fx.events(CALLER, { last: 5, after: "0" }, signal),
+      ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+      await expect(
+        fx.events(CALLER, { last: 5, wait: 1 }, signal),
+      ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+      await expect(
+        fx.events(CALLER, { last: 0 }, signal),
+      ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+      await expect(
+        fx.events(CALLER, { last: 101 }, signal),
+      ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
     } finally {
       fx.store.close();
     }

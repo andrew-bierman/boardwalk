@@ -1,4 +1,4 @@
-import { asc, eq, gt, sql } from "drizzle-orm";
+import { asc, desc, eq, gt, lte, sql } from "drizzle-orm";
 import type {
   ChannelView,
   MessageView,
@@ -2350,6 +2350,34 @@ export class BoardStore {
       .from(journalTable)
       .where(gt(journalTable.seq, after))
       .orderBy(asc(journalTable.seq))
+      .limit(clampLimit(limit))
+      .all();
+    return rows.map((row) => {
+      const payload = decodeStoredJson(row.payload);
+      return {
+        seq: row.seq,
+        type: row.type,
+        actor: row.actor,
+        payload: (payload ?? null) as JsonValue,
+        createdAt: row.createdAt,
+      };
+    });
+  }
+
+  /** Journal rows with `seq <= through`, newest first, up to `limit`. */
+  eventsThrough(through: number, limit?: number): JournalEntry[] {
+    if (through <= 0) return [];
+    const rows = this.db
+      .select({
+        seq: journalTable.seq,
+        type: journalTable.type,
+        actor: journalTable.actor,
+        payload: journalTable.payload,
+        createdAt: journalTable.createdAt,
+      })
+      .from(journalTable)
+      .where(lte(journalTable.seq, through))
+      .orderBy(desc(journalTable.seq))
       .limit(clampLimit(limit))
       .all();
     return rows.map((row) => {
