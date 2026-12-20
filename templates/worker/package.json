@@ -4,5 +4,10 @@
   "type": "module",
   "dependencies": {
     "boardwalk-cf": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20260830.1",
+    "typescript": "^5.8.0",
+    "wrangler": "4.151.3"
   }
 }

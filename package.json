@@ -14,10 +14,10 @@
   "scripts": {
     "build": "bun run --cwd packages/boardwalk-cf build",
     "conformance": "bun run scripts/conformance.ts",
-    "receipt:workerd": "bun run scripts/receipt-workerd.ts",
-    "verify-package": "bun run scripts/verify-package.ts",
+    "receipt:workerd": "bun run build && bun run scripts/receipt-workerd.ts",
+    "verify-package": "bun run build && bun run scripts/verify-package.ts",
     "fmt:check": "bun fmt --check",
-    "typecheck": "bun check && ./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit"
+    "typecheck": "bun run build && bun check && ./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20260830.1",

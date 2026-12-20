@@ -40,7 +40,7 @@ jobs:
         run: (cd templates/worker && ../../node_modules/.bin/wrangler deploy --dry-run --outdir "$RUNNER_TEMP/worker-dry-run")
       - name: Verify npm package contents
         run: bun run scripts/verify-package.ts
-      - run: npm publish --provenance
+      - run: npm publish --provenance --ignore-scripts
         working-directory: packages/boardwalk-cf
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

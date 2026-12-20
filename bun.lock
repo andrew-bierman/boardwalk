@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "board-cloudflare",
+      "name": "boardwalk-monorepo",
       "devDependencies": {
         "@cloudflare/workers-types": "5.20260830.1",
         "@types/bun": "1.4.4",
@@ -25,6 +25,11 @@
       "name": "@boardwalk/template-worker",
       "dependencies": {
         "boardwalk-cf": "workspace:*",
+      },
+      "devDependencies": {
+        "@cloudflare/workers-types": "5.20260830.1",
+        "typescript": "^5.8.0",
+        "wrangler": "4.151.3",
       },
     },
   },

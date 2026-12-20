@@ -6,7 +6,14 @@
  *     every required entry and excludes all canaries, proving `package.json` `files` rules
  *     actively protect against leaking local credentials or Wrangler state.
  */
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -118,9 +125,36 @@ const verifyCanaryExclusions = (tempBase: string): string[] => {
   }
 };
 
+const assertNoWorkspaceSpecifiers = (): void => {
+  const pkg = JSON.parse(
+    readFileSync(join(packageDir, "package.json"), "utf8"),
+  ) as Record<string, unknown>;
+  for (const field of [
+    "dependencies",
+    "optionalDependencies",
+    "peerDependencies",
+  ]) {
+    const deps = pkg[field];
+    if (typeof deps !== "object" || deps === null || Array.isArray(deps)) {
+      continue;
+    }
+    for (const [name, spec] of Object.entries(
+      deps as Record<string, unknown>,
+    )) {
+      if (typeof spec === "string" && spec.startsWith("workspace:")) {
+        throw new Error(
+          `publishable packages/boardwalk-cf/package.json must not declare workspace protocol in ${field}.${name}: ${spec}`,
+        );
+      }
+    }
+  }
+};
+
 const main = (): void => {
   const tempBase = resolveTempBase();
   mkdirSync(tempBase, { recursive: true });
+
+  assertNoWorkspaceSpecifiers();
 
   const packagePaths = packDryRunPaths(packageDir, tempBase);
   assertPackagePaths(packagePaths, "package pack");

@@ -106,7 +106,7 @@ The repository includes a ready-to-run Cloudflare Worker in [`templates/worker/`
 - [`templates/worker/wrangler.jsonc`](./templates/worker/wrangler.jsonc) binds `BOARD` to `BoardBackendDO` with a `v1` SQLite Durable Object migration (`new_sqlite_classes`).
 - [`templates/worker/src/index.ts`](./templates/worker/src/index.ts) exports `BoardBackendDO` and delegates `fetch` to [`templates/worker/src/worker.ts`](./templates/worker/src/worker.ts), which constructs `board()` per request with fail-closed, constant-time `BOARD_TOKEN` bearer auth and optional `BOARD_NAME` (defaults to `"general"`) and `BOARD_URL` bindings.
 
-> **Note:** Inside this repository, `templates/worker/src/index.ts` imports `../../../src/do/board-do.ts` and `templates/worker/src/worker.ts` imports `../../../src/index.ts` so local tests and receipts exercise the working tree directly. When copying the template into your own project, switch those imports to `"boardwalk-cf/do"` and `"boardwalk-cf"`.
+> **Note:** Inside this monorepo, `templates/worker/package.json` declares `"boardwalk-cf": "workspace:*"` (run `bun run build` from the repo root first so `packages/boardwalk-cf/dist/` is up to date). When copying `templates/worker/` into a standalone project outside this repo, replace `"workspace:*"` with a published semver range such as `"^0.1.0"`.
 
 Run the Worker locally with Wrangler:
 

@@ -8,7 +8,7 @@ Before cutting a release tag:
 
 - All feature and CI gate PRs for the release are merged to `main`.
 - The `ci` workflow ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) is green on the `main` commit you intend to tag.
-- `package.json` `version` matches the target release version (for example `"0.1.0"` for `v0.1.0`). Versions remain `0.x` until the surface is proven.
+- `packages/boardwalk-cf/package.json` `version` matches the target release version (for example `"0.1.0"` for `v0.1.0`). Versions remain `0.x` until the surface is proven.
 - Your local `main` branch is fast-forwarded to `origin/main` with a clean working tree:
 
 ```bash
@@ -41,25 +41,22 @@ npm --version
 bun install --frozen-lockfile
 ./node_modules/.bin/wrangler --version
 bun fmt --check
-bun check
-./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit
-bun test
+bun lint --max-warnings=0
+bun run build
+bun run typecheck
+bun test --timeout 30000
 bun run conformance "--json out=$release_scratch/conformance.json"
 bun run receipt:workerd "--json out=$release_scratch/workerd.json"
-bun run build
-bun run prepublishOnly
-bun run scripts/verify-package.ts
-npm pack --dry-run --json > "$release_scratch/pack.json"
+bun run verify-package
+(cd packages/boardwalk-cf && npm pack --dry-run --json) > "$release_scratch/pack.json"
 node -e 'const [pack] = require(process.argv[1]); for (const file of pack.files) console.log(file.path)' "$release_scratch/pack.json"
 ```
 
 Confirm each command exits successfully, both receipts report `"ok": true`,
-and the `dist/` entries exist on disk (`index.js`, `index.d.ts`, `do.js`, `do.d.ts`, and any shared chunk). `bun run scripts/verify-package.ts` validates the `npm pack --dry-run --json` manifest against [`package.json`](../package.json) and repeats the check in a disposable scratch copy with canary `.wrangler`, `.dev.vars*`, and `.env*` files to verify exclusions automatically. The printed package paths must include:
+and the `packages/boardwalk-cf/dist/` entries exist on disk (`index.js`, `index.d.ts`, `do.js`, `do.d.ts`, `sync.js`, `sync.d.ts`, and any shared chunk). `bun run verify-package` validates the `npm pack --dry-run --json` manifest against [`packages/boardwalk-cf/package.json`](../packages/boardwalk-cf/package.json) and repeats the check in a disposable scratch copy with canary `.wrangler`, `.dev.vars*`, and `.env*` files to verify exclusions automatically. The printed package paths must include:
 
-- `dist/index.js`, `dist/index.d.ts`, `dist/do.js`, `dist/do.d.ts` (plus any shared `dist/*.js` chunk)
+- `dist/index.js`, `dist/index.d.ts`, `dist/do.js`, `dist/do.d.ts`, `dist/sync.js`, `dist/sync.d.ts` (plus any shared `dist/*.js` chunk)
 - `package.json`, `README.md`, and `LICENSE`
-- `templates/worker/src/index.ts`, `templates/worker/src/worker.ts`,
-  `templates/worker/tsconfig.json`, and `templates/worker/wrangler.jsonc`
 
 Review any additional paths against the manifest and confirm `.wrangler`, `.dev.vars*`, and `.env*` paths are absent.
 
@@ -165,7 +162,7 @@ If headless automation lacks permission to merge PRs, push tags to `origin`, or 
    - Direct local fallback (only if GitHub Actions is unavailable; requires `npm login` or `NPM_TOKEN` in the local environment):
 
      ```bash
-     npm publish --access public
+     (cd packages/boardwalk-cf && npm publish --access public)
      ```
 
 5. **Verify publication**:

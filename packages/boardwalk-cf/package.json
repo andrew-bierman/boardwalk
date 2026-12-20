@@ -53,7 +53,7 @@
   ],
   "scripts": {
     "build": "tsdown",
-    "prepublishOnly": "bun run build"
+    "prepublishOnly": "bun run build && bun run --cwd ../.. typecheck && bun test --timeout 30000"
   },
   "dependencies": {
     "@vercel/board": "0.87.1",
