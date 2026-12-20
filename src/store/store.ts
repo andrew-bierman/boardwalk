@@ -2456,6 +2456,21 @@ export class BoardStore {
     return row ? Number(row.head) : 0;
   }
 
+  /** Journal sequence at which `messageId` was posted or created as a task, or 0 if absent. */
+  messagePostedSeq(messageId: number): number {
+    const row = this.storage.sql
+      .exec(
+        `SELECT seq FROM journal
+         WHERE type IN ('message.posted', 'task.created')
+           AND json_extract(payload, '$.id') = ?
+         ORDER BY seq ASC
+         LIMIT 1`,
+        messageId,
+      )
+      .toArray()[0];
+    return row ? Number(row.seq) : 0;
+  }
+
   // ── internals ───────────────────────────────────────────────────────────
 
   private reader(): ReadSql {

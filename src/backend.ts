@@ -386,30 +386,10 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
           throw refusalOf(method);
         },
       ]),
-  ) as {
-    [
-      M in Exclude<
-        Method,
-        | "discovery"
-        | "me"
-        | "channels"
-        | "createChannel"
-        | "actors"
-        | "channelMessages"
-        | "threads"
-        | "message"
-        | "post"
-        | "posted"
-        | "edit"
-        | "delete"
-        | "react"
-        | "label"
-        | "events"
-      >
-    ]: () => never;
-  };
+  ) as Record<Method, () => never>;
 
   return {
+    ...refused,
     routes: [],
     keeps: true,
     bind(next: BoardBinding) {
@@ -424,7 +404,6 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
     ...syncRoutes,
     ...typingTracker.routes,
     ...schemasRoutes,
-    ...refused,
     fireDueSchedules: (nowMs?: number) =>
       schedulesController.fireDueSchedules(nowMs),
     // Narrowed callers lacking manage across any pattern a grant reaches are

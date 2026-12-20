@@ -2,7 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { HttpError, type VerifiedCaller } from "@vercel/board";
 import { compileAccess } from "@vercel/board/access";
 import { createBackend } from "../backend.ts";
+import { createInboxRoutes } from "./inbox.ts";
 import { ShimStorage } from "../storage/shim.ts";
+import { InboxStore } from "../store/inbox-store.ts";
+import { BoardStore } from "../store/store.ts";
 
 const SIGNAL = new AbortController().signal;
 
@@ -10,6 +13,7 @@ function verifiedCaller(
   principalId: string,
   profile: string | null = null,
   can: Record<string, "all" | readonly string[]> = { "*": "all" },
+  scope?: string,
 ): VerifiedCaller {
   const actorId = profile === null ? principalId : `${principalId}+${profile}`;
   const handle =
@@ -24,6 +28,7 @@ function verifiedCaller(
         handle: principalId.split(":").pop() ?? principalId,
         access: compileAccess(can as Parameters<typeof compileAccess>[0]),
         expiresAt: null,
+        ...(scope !== undefined ? { scope } : {}),
       },
       author: {
         actor: actorId,
@@ -306,9 +311,12 @@ describe("inbox routes over ShimStorage", () => {
       expect(agentInbox.items[0]?.unread).toBe(0);
 
       // Narrowed caller lacking access to `work` cannot see item or follow/add it
-      const narrowed = verifiedCaller("vercel:user:bob", "agent", {
-        other: ["read"],
-      });
+      const narrowed = verifiedCaller(
+        "vercel:user:bob",
+        "agent",
+        { other: ["read"] },
+        "other=read",
+      );
       expect(
         (await backend.inboxItems(narrowed, {}, SIGNAL)).items,
       ).toHaveLength(0);
@@ -318,6 +326,184 @@ describe("inbox routes over ShimStorage", () => {
       await expect(
         backend.follow(narrowed, { thread: child.id }, SIGNAL),
       ).rejects.toMatchObject({ status: 404, code: "message_not_found" });
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("takeIn skips unreadable channels without cursor oracle or retroactive leak, while narrowed callers preserve un-narrowed cursor", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const backend = createBackend({ storage });
+
+      // 1) Un-narrowed caller with restricted access (only `ops`) skips `secret` permanently
+      const bobOpsOnly = verifiedCaller("vercel:user:bob", null, {
+        ops: ["read"],
+      });
+      const before = await backend.inboxItems(bobOpsOnly, {}, SIGNAL);
+      expect(before.cursor).toBe("0");
+
+      await backend.post(
+        alice,
+        { channel: "secret", text: `classified @[${bob.identity.actor.id}]` },
+        SIGNAL,
+      );
+
+      const afterSecret = await backend.inboxItems(bobOpsOnly, {}, SIGNAL);
+      expect(afterSecret.items).toHaveLength(0);
+      expect(afterSecret.cursor).toBe("0"); // No cursor bump / oracle
+      expect((await backend.follows(bobOpsOnly, {}, SIGNAL)).follows).toEqual(
+        [],
+      );
+
+      // Even if Bob later gains full access, the skipped secret mention never retroactively appears
+      const afterGrant = await backend.inboxItems(bob, {}, SIGNAL);
+      expect(afterGrant.items).toHaveLength(0);
+      expect((await backend.follows(bob, {}, SIGNAL)).follows).toEqual([]);
+
+      // 2) Narrowed caller (`scope` set) does NOT drop a secret mention for un-narrowed tokens
+      const { message: secretTwo } = await backend.post(
+        alice,
+        {
+          channel: "secret",
+          text: `for full token @[${bob.identity.actor.id}]`,
+        },
+        SIGNAL,
+      );
+      const bobNarrowed = verifiedCaller(
+        "vercel:user:bob",
+        null,
+        { ops: ["read"] },
+        "ops=read",
+      );
+      const narrowedView = await backend.inboxItems(bobNarrowed, {}, SIGNAL);
+      expect(narrowedView.items).toHaveLength(0);
+      expect(narrowedView.cursor).toBe("0");
+
+      // Un-narrowed Bob still receives secretTwo
+      const fullView = await backend.inboxItems(bob, {}, SIGNAL);
+      expect(fullView.items).toHaveLength(1);
+      expect(fullView.items[0]?.thread).toBe(secretTwo.id);
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("partial read on a reply posted after task.ready clears unreadTask", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const backend = createBackend({ storage });
+
+      const { task: prereq } = await backend.createTask(
+        alice,
+        { channel: "work", text: "prereq" },
+        SIGNAL,
+      );
+      const { task: waiting } = await backend.createTask(
+        alice,
+        { channel: "work", text: "waiting task", needs: [prereq.id] },
+        SIGNAL,
+      );
+      await backend.follow(bob, { thread: waiting.id }, SIGNAL);
+
+      const claimed = await backend.claimTask(
+        alice,
+        { id: prereq.id, lease: 60 },
+        SIGNAL,
+      );
+      await backend.completeTask(
+        alice,
+        {
+          id: prereq.id,
+          epoch: claimed.claim.epoch,
+          token: claimed.claim.token,
+        },
+        SIGNAL,
+      );
+
+      // Two replies arrive AFTER task.ready
+      const { message: r1 } = await backend.post(
+        alice,
+        { re: waiting.id, text: "first after ready" },
+        SIGNAL,
+      );
+      const { message: r2 } = await backend.post(
+        alice,
+        { re: waiting.id, text: "second after ready" },
+        SIGNAL,
+      );
+
+      const beforeMark = await backend.inboxItems(bob, {}, SIGNAL);
+      expect(beforeMark.items[0]?.unreadTask).toBe("ready");
+      expect(beforeMark.items[0]?.unread).toBe(2);
+
+      // Marking r1 read advances unreadFrom to r2 AND clears unreadTask
+      const afterPartial = await backend.markInboxItem(
+        bob,
+        { id: r1.id },
+        SIGNAL,
+      );
+      expect(afterPartial.item.unreadFrom).toBe(r2.id);
+      expect(afterPartial.item.unread).toBe(1);
+      expect(afterPartial.item.unreadTask).toBeNull();
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("enforces inboxEvents waiter saturation, follow channel validation, and positive limits", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const store = new BoardStore(storage);
+      const inboxStore = new InboxStore(storage, {
+        reads: {
+          eventsAfter: (after, limit) => store.eventsAfter(after, limit),
+          journalHead: () => store.journalHead(),
+          latestMessageId: () => store.latestMessageId(),
+          message: (id) => {
+            const read = store.getMessage(String(id));
+            return read.ok ? read.value : null;
+          },
+        },
+      });
+      const routes = createInboxRoutes(store, inboxStore, {
+        maxWaiters: 1,
+        cadenceMs: 50,
+        retryAfterSeconds: 12,
+      });
+
+      // Invalid follow/unfollow channels and non-positive limits return 400
+      for (const bad of ["", "UPPER", "a//b", "../escape"]) {
+        await expect(
+          routes.follow(bob, { channel: bad }, SIGNAL),
+        ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+        await expect(
+          routes.unfollow(bob, { channel: bad }, SIGNAL),
+        ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+      }
+      await expect(
+        routes.inboxItems(bob, { limit: 0 }, SIGNAL),
+      ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+      await expect(
+        routes.follows(bob, { limit: -5 }, SIGNAL),
+      ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+
+      // Waiter saturation: 1 held wait fills cap=1; 2nd fails immediately with 503 events_saturated
+      const ac = new AbortController();
+      const held = routes.inboxEvents(bob, { wait: 5 }, ac.signal);
+      await expect(
+        routes.inboxEvents(alice, { wait: 5 }, SIGNAL),
+      ).rejects.toMatchObject({
+        status: 503,
+        code: "events_saturated",
+        retryAfter: 12,
+      });
+      ac.abort();
+      await held;
+
+      // Once released, a new wait succeeds cleanly
+      const quick = await routes.inboxEvents(alice, { wait: 0 }, SIGNAL);
+      expect(quick.events).toEqual([]);
     } finally {
       storage.close();
     }

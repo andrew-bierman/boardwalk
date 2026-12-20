@@ -13,6 +13,7 @@ import {
 } from "@vercel/board";
 import { FULL_ACCESS, InvalidCan, parseCan } from "@vercel/board/access";
 import type { Access } from "@vercel/board/access";
+import { WAITER_DEFAULTS } from "../events/waiters.ts";
 import {
   messageRef,
   parseMessageRef,
@@ -31,11 +32,24 @@ const INBOX_LIMIT_DEFAULT = 50;
 const INBOX_LIMIT_MAX = 100;
 const INBOX_LOOK_MAX = 500;
 const EVENTS_PAGE = 200;
+const REPLIES_PAGE = 500;
+
+const CHANNEL_PATH_MAX = 2048;
+const CHANNEL_PATH = /^[a-z0-9][a-z0-9_-]*(\/[a-z0-9][a-z0-9_-]*)*$/;
 
 const CLIENT_ACTOR = "board:client";
 const MIDDLEWARE_ACTOR = "board:middleware";
 const SYNC_ACTOR = "board:sync";
 const PROFILE_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+export interface InboxRoutesOptions {
+  /** Maximum concurrent held `inboxEvents` long-polls before returning 503. */
+  maxWaiters?: number;
+  /** Maximum per-leg wait duration before re-checking snoozes/aborts (ms). */
+  cadenceMs?: number;
+  /** Retry-After header seconds on waiter saturation. */
+  retryAfterSeconds?: number;
+}
 
 export type InboxRoutes = Pick<
   ProtocolMethods,
@@ -53,6 +67,7 @@ export type InboxRoutes = Pick<
 interface InboxIdentity {
   actorId: string;
   access: Access;
+  narrowed: boolean;
 }
 
 function badRequest(message: string, code = "invalid_request"): HttpError {
@@ -101,7 +116,7 @@ function selfIdentity(caller: SelfCaller): InboxIdentity {
       throw error;
     }
   }
-  return { actorId, access };
+  return { actorId, access, narrowed: caller.can !== undefined };
 }
 
 function identityOf(caller: Caller): InboxIdentity {
@@ -109,6 +124,7 @@ function identityOf(caller: Caller): InboxIdentity {
     return {
       actorId: caller.identity.actor.id,
       access: caller.identity.principal.access,
+      narrowed: caller.identity.principal.scope !== undefined,
     };
   }
   return selfIdentity(caller);
@@ -118,6 +134,20 @@ function namedChannel(followed: string): string {
   return followed.endsWith("/") ? followed.slice(0, -1) : followed;
 }
 
+function ensureFollowChannel(raw: string): string {
+  const channelPath = namedChannel(raw);
+  if (
+    channelPath.length === 0 ||
+    channelPath.length > CHANNEL_PATH_MAX ||
+    !CHANNEL_PATH.test(channelPath)
+  ) {
+    throw badRequest(
+      `channel: ${JSON.stringify(raw)} isn't a valid channel path`,
+    );
+  }
+  return channelPath;
+}
+
 function parseNonNegCursor(raw: string, label: string): number {
   if (!/^\d{1,15}$/.test(raw)) {
     throw badRequest(`${raw} isn't a ${label}`, "invalid_cursor");
@@ -125,14 +155,14 @@ function parseNonNegCursor(raw: string, label: string): number {
   return Number(raw);
 }
 
-function clampLimit(requested: number | undefined): number {
-  if (requested === undefined || !Number.isFinite(requested)) {
-    return INBOX_LIMIT_DEFAULT;
+function parseLimit(requested: number | undefined): number {
+  if (requested === undefined) return INBOX_LIMIT_DEFAULT;
+  if (!Number.isSafeInteger(requested) || requested < 1) {
+    throw badRequest(
+      `limit must be a whole number of at least 1, got ${String(requested)}`,
+    );
   }
-  const n = Math.floor(requested);
-  if (n < 1) return 1;
-  if (n > INBOX_LIMIT_MAX) return INBOX_LIMIT_MAX;
-  return n;
+  return Math.min(requested, INBOX_LIMIT_MAX);
 }
 
 function waitMilliseconds(requested: number | undefined): number {
@@ -147,7 +177,14 @@ function waitMilliseconds(requested: number | undefined): number {
 export function createInboxRoutes(
   store: BoardStore,
   inbox: InboxStore,
+  options: InboxRoutesOptions = {},
 ): InboxRoutes {
+  const maxWaiters = options.maxWaiters ?? WAITER_DEFAULTS.maxWaiters;
+  const cadenceMs = options.cadenceMs ?? WAITER_DEFAULTS.cadenceMs;
+  const retryAfterSeconds =
+    options.retryAfterSeconds ?? WAITER_DEFAULTS.retryAfterSeconds;
+  let activeWaiters = 0;
+
   function readableMessage(identity: InboxIdentity, id: string): MessageView {
     const numeric = parseMessageRef(id);
     if (numeric === null || numeric === 0) throw messageNotFound(id);
@@ -159,7 +196,7 @@ export function createInboxRoutes(
   }
 
   function latestThreadMessage(root: MessageView): MessageView {
-    const replies = store.getReplies(root.id, { limit: 500 });
+    const replies = store.getReplies(root.id, { limit: REPLIES_PAGE });
     for (let i = replies.length - 1; i >= 0; i--) {
       const reply = replies[i];
       if (reply !== undefined && !reply.deleted) {
@@ -167,6 +204,32 @@ export function createInboxRoutes(
       }
     }
     return redactTombstone(root);
+  }
+
+  function collectMessagesFrom(
+    threadId: number,
+    found: MessageView,
+  ): MessageView[] {
+    const rootRef = messageRef(threadId);
+    const collected: MessageView[] = [];
+    if (Number(found.id) === threadId) {
+      const rootRead = store.getMessage(rootRef);
+      if (rootRead.ok) collected.push(rootRead.value);
+    } else {
+      collected.push(found);
+    }
+
+    let after = found.id;
+    for (;;) {
+      const page = store.getReplies(rootRef, { after, limit: REPLIES_PAGE });
+      if (page.length === 0) break;
+      collected.push(...page);
+      if (page.length < REPLIES_PAGE) break;
+      const last = page[page.length - 1];
+      if (last === undefined || last.id === after) break;
+      after = last.id;
+    }
+    return collected;
   }
 
   function buildItemView(
@@ -311,14 +374,14 @@ export function createInboxRoutes(
       if (query.unread === true && query.read === true) {
         throw badRequest("unread and read cannot both be true");
       }
-      inbox.takeIn(identity.actorId);
+      inbox.takeIn(identity.actorId, identity.access, identity.narrowed);
       inbox.wake(identity.actorId);
 
       const before =
         query.before === undefined
           ? undefined
           : parseNonNegCursor(query.before, "page of this inbox");
-      const limit = clampLimit(query.limit);
+      const limit = parseLimit(query.limit);
       const labels = query.label ?? [];
 
       const { items: allItems, eventSeq } = inbox.snapshot(identity.actorId);
@@ -371,8 +434,9 @@ export function createInboxRoutes(
 
     async inboxEvents(caller, query, signal): Promise<InboxEventsPage> {
       const identity = identityOf(caller);
-      inbox.takeIn(identity.actorId);
-      inbox.wake(identity.actorId);
+      const startNow = Date.now();
+      inbox.takeIn(identity.actorId, identity.access, identity.narrowed);
+      inbox.wake(identity.actorId, startNow);
 
       const end = inbox.eventHead(identity.actorId);
       const asked =
@@ -381,7 +445,7 @@ export function createInboxRoutes(
           : parseNonNegCursor(query.after, "cursor of this inbox");
       let cursor = asked === undefined || asked > end ? end : asked;
 
-      const deadline = Date.now() + waitMilliseconds(query.wait);
+      const deadline = startNow + waitMilliseconds(query.wait);
 
       const first = readChanges(identity, cursor);
       cursor = first.cursor;
@@ -397,39 +461,61 @@ export function createInboxRoutes(
         };
       }
 
-      for (;;) {
-        const { items } = inbox.snapshot(identity.actorId);
-        let earliestSnooze = Number.POSITIVE_INFINITY;
-        for (const item of items) {
+      if (activeWaiters >= maxWaiters) {
+        throw new HttpError(
+          503,
+          "events_saturated",
+          "this board is holding as many held inbox waits as it will",
+          {
+            hint: "retry after the pause the answer names; the feed reads on from the same cursor",
+            retryAfter: retryAfterSeconds,
+          },
+        );
+      }
+
+      activeWaiters++;
+      try {
+        for (;;) {
+          const { items } = inbox.snapshot(identity.actorId);
+          let earliestSnooze = Number.POSITIVE_INFINITY;
+          for (const item of items) {
+            if (
+              item.snoozedUntil !== null &&
+              identity.access.readable(item.channel) &&
+              item.snoozedUntil < earliestSnooze
+            ) {
+              earliestSnooze = item.snoozedUntil;
+            }
+          }
+          const nowMs = Date.now();
+          const remaining = Math.min(deadline, earliestSnooze) - nowMs;
+          const legMs = Math.min(Math.max(0, remaining), cadenceMs);
+          if (legMs > 0) {
+            await waitForSignalOrChange(identity.actorId, legMs, signal);
+          }
+
+          const afterWaitMs = Date.now();
+          if (!signal.aborted) {
+            inbox.takeIn(identity.actorId, identity.access, identity.narrowed);
+            inbox.wake(identity.actorId, afterWaitMs);
+          }
+
+          const read = readChanges(identity, cursor);
+          cursor = read.cursor;
           if (
-            item.snoozedUntil !== null &&
-            identity.access.readable(item.channel) &&
-            item.snoozedUntil < earliestSnooze
+            read.events.length > 0 ||
+            read.full ||
+            signal.aborted ||
+            afterWaitMs >= deadline
           ) {
-            earliestSnooze = item.snoozedUntil;
+            return {
+              events: read.events,
+              cursor: messageRef(cursor),
+            };
           }
         }
-        const remaining = Math.min(deadline, earliestSnooze) - Date.now();
-        await waitForSignalOrChange(identity.actorId, remaining, signal);
-
-        if (!signal.aborted) {
-          inbox.takeIn(identity.actorId);
-          inbox.wake(identity.actorId);
-        }
-
-        const read = readChanges(identity, cursor);
-        cursor = read.cursor;
-        if (
-          read.events.length > 0 ||
-          read.full ||
-          signal.aborted ||
-          Date.now() >= deadline
-        ) {
-          return {
-            events: read.events,
-            cursor: messageRef(cursor),
-          };
-        }
+      } finally {
+        activeWaiters--;
       }
     },
 
@@ -438,7 +524,7 @@ export function createInboxRoutes(
       body,
     ): Promise<Protocol["addInboxItem"]["output"]> {
       const identity = identityOf(caller);
-      inbox.takeIn(identity.actorId);
+      inbox.takeIn(identity.actorId, identity.access, identity.narrowed);
 
       const found = readableMessage(identity, body.id);
       const foundId = Number(found.id);
@@ -472,7 +558,7 @@ export function createInboxRoutes(
       body,
     ): Promise<Protocol["removeInboxItem"]["output"]> {
       const identity = identityOf(caller);
-      inbox.takeIn(identity.actorId);
+      inbox.takeIn(identity.actorId, identity.access, identity.narrowed);
 
       const found = readableMessage(identity, body.id);
       const foundId = Number(found.id);
@@ -491,7 +577,7 @@ export function createInboxRoutes(
       const identity = identityOf(caller);
       const head = store.journalHead();
       const latestMsg = store.latestMessageId();
-      inbox.takeIn(identity.actorId);
+      inbox.takeIn(identity.actorId, identity.access, identity.narrowed);
       inbox.wake(identity.actorId);
 
       const found = readableMessage(identity, body.id);
@@ -509,7 +595,7 @@ export function createInboxRoutes(
           : foundId;
         const throughSeq = markingWholeThread
           ? Math.max(head, store.journalHead())
-          : 0;
+          : store.messagePostedSeq(foundId);
         updated = inbox.markRead(
           identity.actorId,
           item.itemKey,
@@ -522,12 +608,8 @@ export function createInboxRoutes(
         if (item.messageId !== null) {
           unreadIds = [foundId];
         } else {
-          const rootRead = store.getMessage(messageRef(item.threadId));
-          const allInThread: MessageView[] = [
-            ...(rootRead.ok ? [rootRead.value] : []),
-            ...store.getReplies(messageRef(item.threadId), { limit: 500 }),
-          ];
-          const since = allInThread
+          const allFromFound = collectMessagesFrom(item.threadId, found);
+          const since = allFromFound
             .filter(
               (msg) =>
                 Number(msg.id) >= foundId &&
@@ -557,7 +639,7 @@ export function createInboxRoutes(
       body,
     ): Promise<Protocol["snoozeInboxItem"]["output"]> {
       const identity = identityOf(caller);
-      inbox.takeIn(identity.actorId);
+      inbox.takeIn(identity.actorId, identity.access, identity.narrowed);
       inbox.wake(identity.actorId);
 
       const found = readableMessage(identity, body.id);
@@ -585,11 +667,11 @@ export function createInboxRoutes(
     async follow(caller, body): Promise<Protocol["follow"]["output"]> {
       const identity = identityOf(caller);
       if ("channel" in body) {
-        const channelPath = namedChannel(body.channel);
+        const channelPath = ensureFollowChannel(body.channel);
         if (!identity.access.can("read", channelPath)) {
           throw forbidden(`this caller can't read in ${channelPath}`);
         }
-        inbox.takeIn(identity.actorId);
+        inbox.takeIn(identity.actorId, identity.access, identity.narrowed);
         const followed = inbox.followChannel(identity.actorId, body.channel);
         return {
           follow: {
@@ -602,7 +684,7 @@ export function createInboxRoutes(
 
       const found = readableMessage(identity, body.thread);
       const rootId = found.re === null ? Number(found.id) : Number(found.re);
-      inbox.takeIn(identity.actorId);
+      inbox.takeIn(identity.actorId, identity.access, identity.narrowed);
       const followed = inbox.followThread(identity.actorId, rootId);
       return {
         follow: {
@@ -616,11 +698,11 @@ export function createInboxRoutes(
     async unfollow(caller, body): Promise<Protocol["unfollow"]["output"]> {
       const identity = identityOf(caller);
       if ("channel" in body) {
-        const channelPath = namedChannel(body.channel);
+        const channelPath = ensureFollowChannel(body.channel);
         if (!identity.access.can("read", channelPath)) {
           throw forbidden(`this caller can't read in ${channelPath}`);
         }
-        inbox.takeIn(identity.actorId);
+        inbox.takeIn(identity.actorId, identity.access, identity.narrowed);
         return {
           unfollowed: inbox.unfollowChannel(identity.actorId, body.channel),
         };
@@ -628,7 +710,7 @@ export function createInboxRoutes(
 
       const found = readableMessage(identity, body.thread);
       const rootId = found.re === null ? Number(found.id) : Number(found.re);
-      inbox.takeIn(identity.actorId);
+      inbox.takeIn(identity.actorId, identity.access, identity.narrowed);
       return {
         unfollowed: inbox.unfollowThread(identity.actorId, rootId),
       };
@@ -636,13 +718,13 @@ export function createInboxRoutes(
 
     async follows(caller, query): Promise<Protocol["follows"]["output"]> {
       const identity = identityOf(caller);
-      inbox.takeIn(identity.actorId);
+      inbox.takeIn(identity.actorId, identity.access, identity.narrowed);
 
       const before =
         query.before === undefined
           ? undefined
           : parseNonNegCursor(query.before, "page of follows on this board");
-      const limit = clampLimit(query.limit);
+      const limit = parseLimit(query.limit);
       const { channels, threads } = inbox.listFollows(identity.actorId);
 
       const listed: FollowView[] = [];

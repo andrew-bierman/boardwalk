@@ -6,8 +6,11 @@ import { HttpError, type VerifiedCaller } from "@vercel/board";
 import { compileAccess } from "@vercel/board/access";
 import { createBackend } from "../backend.ts";
 import { handleAlarm } from "../do/core.ts";
+import { createSchedulesRoutes } from "./schedules.ts";
 import type { AlarmScheduler } from "../storage/interface.ts";
 import { ShimStorage } from "../storage/shim.ts";
+import { ScheduleStore } from "../store/schedule-store.ts";
+import { BoardStore } from "../store/store.ts";
 
 const SIGNAL = new AbortController().signal;
 
@@ -323,6 +326,192 @@ describe("schedule routes and alarm execution over ShimStorage", () => {
       await expect(
         backend.cancelSchedule(bob, { id: "s9999" }, SIGNAL),
       ).rejects.toBeInstanceOf(HttpError);
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("rejects oversized/empty text and conflicting timing parameters, and isolates schedules with per-schedule nonces", async () => {
+    const storage = new ShimStorage(":memory:");
+    const recorded = createRecordingAlarm();
+    try {
+      const backend = createBackend({ storage, alarm: recorded.alarm });
+
+      // Text > 10,000 chars -> 400 text_too_long
+      await expect(
+        backend.schedule(
+          alice,
+          { channel: "ops", text: "x".repeat(10_001), in: "5m" },
+          SIGNAL,
+        ),
+      ).rejects.toMatchObject({ status: 400, code: "text_too_long" });
+
+      // Whitespace-only text -> 400 invalid_request
+      await expect(
+        backend.schedule(
+          alice,
+          { channel: "ops", text: "   \n\t  ", in: "5m" },
+          SIGNAL,
+        ),
+      ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+
+      // Conflicting timing parameters -> 400 invalid_request
+      const futureIso = new Date(Date.now() + 60_000).toISOString();
+      await expect(
+        backend.schedule(
+          alice,
+          { channel: "ops", text: "both", in: "5m", at: futureIso },
+          SIGNAL,
+        ),
+      ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+      await expect(
+        backend.schedule(
+          alice,
+          {
+            channel: "ops",
+            text: "both stop",
+            every: "1m",
+            until: futureIso,
+            for: "10m",
+          },
+          SIGNAL,
+        ),
+      ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+      await expect(
+        backend.schedule(
+          alice,
+          { channel: "ops", text: "times without every", in: "5m", times: 3 },
+          SIGNAL,
+        ),
+      ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+
+      // ClientId hijack protection: Bob pre-posts predictable IDs, Alice's schedule still lands
+      await backend.post(
+        bob,
+        { channel: "ops", text: "spoof 1", id: "bc-schedule-1-0" },
+        SIGNAL,
+      );
+      await backend.post(
+        bob,
+        { channel: "ops", text: "spoof 2", id: "bc-schedule-s1-0" },
+        SIGNAL,
+      );
+
+      const dueAt = Date.now() + 30_000;
+      await backend.schedule(
+        alice,
+        {
+          channel: "ops",
+          text: "alice genuine post",
+          at: new Date(dueAt).toISOString(),
+        },
+        SIGNAL,
+      );
+
+      // Concurrent fireDueSchedules calls serialize cleanly and post exactly once
+      const counts = await Promise.all([
+        backend.fireDueSchedules(dueAt + 1),
+        backend.fireDueSchedules(dueAt + 1),
+        backend.fireDueSchedules(dueAt + 1),
+      ]);
+      expect(counts.reduce((sum, n) => sum + n, 0)).toBe(1);
+
+      const msgs = await backend.channelMessages(
+        alice,
+        { channel: "ops" },
+        SIGNAL,
+      );
+      const alicePosts = msgs.messages.filter(
+        (m) => m.text === "alice genuine post",
+      );
+      expect(alicePosts).toHaveLength(1);
+      expect(alicePosts[0]?.by.actor).toBe(alice.identity.actor.id);
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("enforces pending schedule cap, due batch limit, and cancels dropped posts without looping", async () => {
+    const storage = new ShimStorage(":memory:");
+    const recorded = createRecordingAlarm();
+    try {
+      const store = new BoardStore(storage);
+      const scheduleStore = new ScheduleStore(storage);
+      const controller = createSchedulesRoutes(store, scheduleStore, {
+        alarm: recorded.alarm,
+        maxPending: 2,
+        batchLimit: 1,
+      });
+
+      const due1 = Date.now() + 10_000;
+      const due2 = due1 + 1_000;
+
+      await controller.routes.schedule(
+        alice,
+        {
+          channel: "ops",
+          text: "batch 1",
+          at: new Date(due1).toISOString(),
+        },
+        SIGNAL,
+      );
+      await controller.routes.schedule(
+        alice,
+        {
+          channel: "ops",
+          text: "batch 2",
+          at: new Date(due2).toISOString(),
+        },
+        SIGNAL,
+      );
+
+      // 3rd pending schedule hits maxPending=2 cap
+      await expect(
+        controller.routes.schedule(
+          alice,
+          {
+            channel: "ops",
+            text: "batch 3",
+            at: new Date(due2 + 1_000).toISOString(),
+          },
+          SIGNAL,
+        ),
+      ).rejects.toMatchObject({ status: 400, code: "too_many_schedules" });
+
+      // Both are due at due2 + 10, but batchLimit=1 fires 1 and re-arms alarm for the 2nd
+      expect(await controller.fireDueSchedules(due2 + 10)).toBe(1);
+      expect(recorded.calls[recorded.calls.length - 1]?.op).toBe("set");
+
+      // Second pass fires the remaining schedule and deletes the alarm
+      expect(await controller.fireDueSchedules(due2 + 10)).toBe(1);
+      expect(recorded.calls[recorded.calls.length - 1]).toEqual({
+        op: "delete",
+      });
+
+      // Permanent store refusal on fire (e.g. reserved label inserted into DB) cancels as dropped
+      const badDue = Date.now() + 10_000;
+      const bad = scheduleStore.create({
+        channel: "ops",
+        re: null,
+        text: "bad labels",
+        labels: { "board.task": "ready" },
+        noSync: false,
+        firstMs: badDue,
+        everyMs: null,
+        untilMs: null,
+        times: null,
+        as: {
+          by: alice.identity.author,
+          author: alice.identity.actor,
+          blind: false,
+        },
+      });
+      expect(await controller.fireDueSchedules(badDue + 1)).toBe(0);
+      expect(scheduleStore.get(bad.id)?.canceled?.reason).toBe("dropped");
+      expect(scheduleStore.get(bad.id)?.nextMs).toBeNull();
+      expect(recorded.calls[recorded.calls.length - 1]).toEqual({
+        op: "delete",
+      });
     } finally {
       storage.close();
     }

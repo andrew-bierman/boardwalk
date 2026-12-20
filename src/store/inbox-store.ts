@@ -4,6 +4,7 @@ import type {
   InboxTaskNews,
   MessageView,
 } from "@vercel/board";
+import type { Access } from "@vercel/board/access";
 import { extractMentionedActors } from "../model/profiles.ts";
 import type { JournalEntry, JsonValue } from "../model/types.ts";
 import type { SqlRow, Storage } from "../storage/interface.ts";
@@ -601,11 +602,20 @@ export class InboxStore {
 
   /**
    * Advances `reader`'s inbox through the board journal up to its current head.
-   * Safe to call repeatedly: processes only new journal entries after `taken_seq`.
+   *
+   * When `narrowed` is false, events in channels `!access.readable(channel)` are
+   * permanently skipped without persisting items, follows, or cursor bumps.
+   * When `narrowed` is true (e.g. `x-board-can`), processing stops before any
+   * unreadable candidate event so the actor's un-narrowed cursor is not corrupted.
    */
-  takeIn(reader: string): void {
+  takeIn(reader: string, access: Access, narrowed: boolean): void {
     const head = this.reads.journalHead();
     let prevEntry: JournalEntry | null = null;
+
+    const checkReadable = (channel: string): "allow" | "skip" | "defer" => {
+      if (access.readable(channel)) return "allow";
+      return narrowed ? "defer" : "skip";
+    };
 
     for (;;) {
       const state = this.storage.transactionSync(() =>
@@ -625,9 +635,10 @@ export class InboxStore {
         }
       }
 
-      this.storage.transactionSync(() => {
+      const deferred = this.storage.transactionSync(() => {
         const fresh = this.ensureState(reader);
         let cursor = fresh.takenSeq;
+        let stoppedByNarrowing = false;
 
         for (const entry of entries) {
           if (entry.seq <= cursor) {
@@ -642,6 +653,13 @@ export class InboxStore {
             const from = typeof payload.from === "string" ? payload.from : null;
             const to = typeof payload.to === "string" ? payload.to : null;
             if (from !== null && to !== null) {
+              if (
+                narrowed &&
+                (!access.readable(from) || !access.readable(to))
+              ) {
+                stoppedByNarrowing = true;
+                break;
+              }
               this.storage.sql.exec(
                 "UPDATE inbox_items SET channel = ? WHERE reader = ? AND channel = ?",
                 to,
@@ -667,61 +685,85 @@ export class InboxStore {
               const channel = msg?.channel ?? createdChannel;
 
               if (byActor === reader) {
-                this.upsertThreadFollowRaw(reader, id, "posted", id, whenMs);
-                this.readThroughRaw(reader, id, id, entry.seq);
+                if (createdChannel !== null) {
+                  if (
+                    narrowed &&
+                    channel !== null &&
+                    !access.readable(channel)
+                  ) {
+                    stoppedByNarrowing = true;
+                    break;
+                  }
+                  this.upsertThreadFollowRaw(reader, id, "posted", id, whenMs);
+                  this.readThroughRaw(reader, id, id, entry.seq);
+                }
               } else {
-                // When a task was created directly (not adopted), check mentions/channel on its root text.
-                if (createdChannel !== null && msg !== null) {
-                  const msgReasons = mergeReasons(
-                    [],
-                    [
-                      ...(extractMentionedActors(msg.text).includes(reader)
-                        ? (["mention"] as const)
-                        : []),
-                      ...(this.followsThreadRaw(reader, id)
-                        ? (["thread"] as const)
-                        : []),
-                      ...(this.channelBringsRaw(reader, id, createdChannel)
-                        ? (["channel"] as const)
-                        : []),
-                    ],
-                  );
-                  if (msgReasons.length > 0) {
-                    this.arriveRaw({
-                      reader,
-                      threadId: id,
-                      msgId: id,
-                      seq: entry.seq,
-                      channel: msg.channel,
-                      reasons: msgReasons,
-                      atMs: whenMs,
-                      task: null,
-                    });
-                    if (
-                      msgReasons.includes("mention") &&
-                      !this.followsThreadRaw(reader, id)
-                    ) {
-                      this.upsertThreadFollowRaw(
+                // When a task was created directly (not adopted) and not deleted, check mentions/channel on its root text.
+                const msgReasons =
+                  createdChannel !== null && msg !== null && !msg.deleted
+                    ? mergeReasons(
+                        [],
+                        [
+                          ...(extractMentionedActors(msg.text).includes(reader)
+                            ? (["mention"] as const)
+                            : []),
+                          ...(this.followsThreadRaw(reader, id)
+                            ? (["thread"] as const)
+                            : []),
+                          ...(this.channelBringsRaw(reader, id, createdChannel)
+                            ? (["channel"] as const)
+                            : []),
+                        ],
+                      )
+                    : [];
+                const hasTaskAssign = assignee === reader && channel !== null;
+                if (
+                  (msgReasons.length > 0 || hasTaskAssign) &&
+                  channel !== null
+                ) {
+                  const verdict = checkReadable(channel);
+                  if (verdict === "defer") {
+                    stoppedByNarrowing = true;
+                    break;
+                  }
+                  if (verdict === "allow") {
+                    if (msgReasons.length > 0 && msg !== null) {
+                      this.arriveRaw({
                         reader,
-                        id,
-                        "mentioned",
-                        null,
-                        whenMs,
-                      );
+                        threadId: id,
+                        msgId: id,
+                        seq: entry.seq,
+                        channel: msg.channel,
+                        reasons: msgReasons,
+                        atMs: whenMs,
+                        task: null,
+                      });
+                      if (
+                        msgReasons.includes("mention") &&
+                        !this.followsThreadRaw(reader, id)
+                      ) {
+                        this.upsertThreadFollowRaw(
+                          reader,
+                          id,
+                          "mentioned",
+                          null,
+                          whenMs,
+                        );
+                      }
+                    }
+                    if (hasTaskAssign) {
+                      this.arriveRaw({
+                        reader,
+                        threadId: id,
+                        msgId: null,
+                        seq: entry.seq,
+                        channel,
+                        reasons: ["task"],
+                        atMs: whenMs,
+                        task: "assigned",
+                      });
                     }
                   }
-                }
-                if (assignee === reader && channel !== null) {
-                  this.arriveRaw({
-                    reader,
-                    threadId: id,
-                    msgId: null,
-                    seq: entry.seq,
-                    channel,
-                    reasons: ["task"],
-                    atMs: whenMs,
-                    task: "assigned",
-                  });
                 }
               }
             }
@@ -732,16 +774,23 @@ export class InboxStore {
             if (id !== null && assignee === reader && entry.actor !== reader) {
               const msg = this.reads.message(id);
               if (msg !== null) {
-                this.arriveRaw({
-                  reader,
-                  threadId: id,
-                  msgId: null,
-                  seq: entry.seq,
-                  channel: msg.channel,
-                  reasons: ["task"],
-                  atMs: whenMs,
-                  task: "assigned",
-                });
+                const verdict = checkReadable(msg.channel);
+                if (verdict === "defer") {
+                  stoppedByNarrowing = true;
+                  break;
+                }
+                if (verdict === "allow") {
+                  this.arriveRaw({
+                    reader,
+                    threadId: id,
+                    msgId: null,
+                    seq: entry.seq,
+                    channel: msg.channel,
+                    reasons: ["task"],
+                    atMs: whenMs,
+                    task: "assigned",
+                  });
+                }
               }
             }
           } else if (entry.type === "task.ready" && payload !== null) {
@@ -773,16 +822,23 @@ export class InboxStore {
                   ],
                 );
                 if (reasons.length > 0) {
-                  this.arriveRaw({
-                    reader,
-                    threadId: id,
-                    msgId: null,
-                    seq: entry.seq,
-                    channel: msg.channel,
-                    reasons,
-                    atMs: whenMs,
-                    task: "ready",
-                  });
+                  const verdict = checkReadable(msg.channel);
+                  if (verdict === "defer") {
+                    stoppedByNarrowing = true;
+                    break;
+                  }
+                  if (verdict === "allow") {
+                    this.arriveRaw({
+                      reader,
+                      threadId: id,
+                      msgId: null,
+                      seq: entry.seq,
+                      channel: msg.channel,
+                      reasons,
+                      atMs: whenMs,
+                      task: "ready",
+                    });
+                  }
                 }
               }
             }
@@ -795,10 +851,12 @@ export class InboxStore {
                   : typeof payload.re === "number"
                     ? payload.re
                     : msgId;
+              const liveMsg = this.reads.message(msgId);
               const postedChannel =
                 typeof payload.channel === "string"
                   ? payload.channel
-                  : (this.reads.message(msgId)?.channel ?? "");
+                  : (liveMsg?.channel ?? "");
+              const liveChannel = liveMsg?.channel ?? postedChannel;
               const byRecord = isRecord(payload.by) ? payload.by : null;
               const byActor =
                 entry.actor ??
@@ -808,6 +866,10 @@ export class InboxStore {
               const text = typeof payload.text === "string" ? payload.text : "";
 
               if (byActor === reader) {
+                if (narrowed && !access.readable(liveChannel)) {
+                  stoppedByNarrowing = true;
+                  break;
+                }
                 this.upsertThreadFollowRaw(
                   reader,
                   root,
@@ -832,27 +894,34 @@ export class InboxStore {
                   ],
                 );
                 if (reasons.length > 0) {
-                  this.arriveRaw({
-                    reader,
-                    threadId: root,
-                    msgId,
-                    seq: entry.seq,
-                    channel: postedChannel,
-                    reasons,
-                    atMs: whenMs,
-                    task: null,
-                  });
-                  if (
-                    reasons.includes("mention") &&
-                    !this.followsThreadRaw(reader, root)
-                  ) {
-                    this.upsertThreadFollowRaw(
+                  const verdict = checkReadable(liveChannel);
+                  if (verdict === "defer") {
+                    stoppedByNarrowing = true;
+                    break;
+                  }
+                  if (verdict === "allow") {
+                    this.arriveRaw({
                       reader,
-                      root,
-                      "mentioned",
-                      null,
-                      whenMs,
-                    );
+                      threadId: root,
+                      msgId,
+                      seq: entry.seq,
+                      channel: postedChannel,
+                      reasons,
+                      atMs: whenMs,
+                      task: null,
+                    });
+                    if (
+                      reasons.includes("mention") &&
+                      !this.followsThreadRaw(reader, root)
+                    ) {
+                      this.upsertThreadFollowRaw(
+                        reader,
+                        root,
+                        "mentioned",
+                        null,
+                        whenMs,
+                      );
+                    }
                   }
                 }
               }
@@ -870,9 +939,10 @@ export class InboxStore {
             reader,
           );
         }
+        return stoppedByNarrowing;
       });
 
-      if (entries.length < JOURNAL_PAGE) return;
+      if (deferred || entries.length < JOURNAL_PAGE) return;
     }
   }
 

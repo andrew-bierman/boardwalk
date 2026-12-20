@@ -9,6 +9,7 @@ const SCHEDULE_TABLES: readonly string[] = [
   )`,
   `CREATE TABLE IF NOT EXISTS schedules (
     id INTEGER PRIMARY KEY,
+    nonce TEXT NOT NULL DEFAULT '',
     channel TEXT NOT NULL,
     re INTEGER,
     text TEXT NOT NULL,
@@ -40,6 +41,7 @@ export interface ScheduleCreator {
 
 export interface StoredSchedule {
   id: number;
+  nonce: string;
   channel: string;
   re: number | null;
   text: string;
@@ -97,8 +99,11 @@ function parseJson<T>(raw: unknown, fallback: T): T {
 }
 
 function rowToSchedule(row: SqlRow): StoredSchedule {
+  const id = Number(row.id);
+  const rawNonce = typeof row.nonce === "string" ? row.nonce : "";
   return {
-    id: Number(row.id),
+    id,
+    nonce: rawNonce.length > 0 ? rawNonce : `legacy-${id}`,
     channel: String(row.channel),
     re: row.re === null || row.re === undefined ? null : Number(row.re),
     text: String(row.text),
@@ -160,6 +165,14 @@ export class ScheduleStore {
       for (const ddl of SCHEDULE_TABLES) {
         this.storage.sql.exec(ddl);
       }
+      const columns = this.storage.sql
+        .exec("PRAGMA table_info(schedules)")
+        .toArray();
+      if (columns.length > 0 && !columns.some((col) => col.name === "nonce")) {
+        this.storage.sql.exec(
+          "ALTER TABLE schedules ADD COLUMN nonce TEXT NOT NULL DEFAULT ''",
+        );
+      }
     });
   }
 
@@ -178,14 +191,16 @@ export class ScheduleStore {
 
   create(input: CreateScheduleInput): StoredSchedule {
     const createdAt = this.now();
+    const nonce = crypto.randomUUID();
     return this.storage.transactionSync(() => {
       const id = this.nextId();
       this.storage.sql.exec(
         `INSERT INTO schedules
-          (id, channel, re, text, labels, no_sync, attachments, first_ms, every_ms,
+          (id, nonce, channel, re, text, labels, no_sync, attachments, first_ms, every_ms,
            until_ms, times, sent, next_ms, last_msg_id, canceled_json, as_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?)`,
         id,
+        nonce,
         input.channel,
         input.re,
         input.text,
@@ -214,6 +229,13 @@ export class ScheduleStore {
     return row ? rowToSchedule(row) : null;
   }
 
+  pendingCount(): number {
+    const row = this.storage.sql
+      .exec("SELECT COUNT(*) AS count FROM schedules WHERE next_ms IS NOT NULL")
+      .toArray()[0];
+    return row ? Number(row.count) : 0;
+  }
+
   list(options: { all?: boolean; re?: number } = {}): StoredSchedule[] {
     const where: string[] = [];
     const args: (number | string)[] = [];
@@ -231,7 +253,20 @@ export class ScheduleStore {
       .map(rowToSchedule);
   }
 
-  due(nowMs: number): StoredSchedule[] {
+  due(nowMs: number, limit?: number): StoredSchedule[] {
+    if (limit !== undefined) {
+      return this.storage.sql
+        .exec(
+          `SELECT * FROM schedules
+           WHERE next_ms IS NOT NULL AND next_ms <= ?
+           ORDER BY next_ms ASC, id ASC
+           LIMIT ?`,
+          nowMs,
+          limit,
+        )
+        .toArray()
+        .map(rowToSchedule);
+    }
     return this.storage.sql
       .exec(
         `SELECT * FROM schedules
@@ -271,6 +306,33 @@ export class ScheduleStore {
       );
       const updated = this.get(id)!;
       return { schedule: updated, canceled: true };
+    });
+  }
+
+  /** Defers a schedule's next execution timestamp after a transient failure to avoid tight alarm loops. */
+  deferNext(
+    id: number,
+    expectedSent: number,
+    nextMs: number,
+  ): StoredSchedule | null {
+    return this.storage.transactionSync(() => {
+      const existing = this.get(id);
+      if (
+        existing === null ||
+        existing.nextMs === null ||
+        existing.sent !== expectedSent
+      ) {
+        return null;
+      }
+      this.storage.sql.exec(
+        `UPDATE schedules
+         SET next_ms = ?
+         WHERE id = ? AND sent = ? AND next_ms IS NOT NULL`,
+        nextMs,
+        id,
+        expectedSent,
+      );
+      return this.get(id);
     });
   }
 

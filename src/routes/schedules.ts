@@ -10,7 +10,11 @@ import {
 import { FULL_ACCESS, InvalidCan, parseCan } from "@vercel/board/access";
 import type { Access, Permission } from "@vercel/board/access";
 import { createLabels } from "../model/labels.ts";
-import { messageRef, parseMessageRef } from "../model/messages.ts";
+import {
+  guardJsonBytes,
+  messageRef,
+  parseMessageRef,
+} from "../model/messages.ts";
 import { matchesActorFilter, wroteAsActor } from "../model/profiles.ts";
 import type { AuthorBlob, BoardAuthor, LabelRefusal } from "../model/types.ts";
 import type { AlarmScheduler } from "../storage/interface.ts";
@@ -28,6 +32,9 @@ const MIN_EVERY_MS = 60_000;
 const MAX_SPAN_MS = 316_224_000_000;
 const PAST_GRACE_MS = 60_000;
 const TIMER_MAX_MS = 2 ** 31 - 1;
+const PENDING_SCHEDULES_MAX = 500;
+const DUE_BATCH_LIMIT = 50;
+const TRANSIENT_RETRY_MS = 5_000;
 
 const CHANNEL_PATH_MAX = 2048;
 const CHANNEL_PATH = /^[a-z0-9][a-z0-9_-]*(\/[a-z0-9][a-z0-9_-]*)*$/;
@@ -69,6 +76,10 @@ export interface SchedulesRoutesOptions {
   now?: () => number;
   /** Called after a scheduled post/reply lands. */
   onPost?: (thread: string, actorId: string) => void;
+  /** Maximum pending schedules per board. Defaults to 500. */
+  maxPending?: number;
+  /** Maximum due schedules fired per pass. Defaults to 50. */
+  batchLimit?: number;
 }
 
 export interface SchedulesController {
@@ -89,6 +100,14 @@ interface ScheduleIdentity {
   by: BoardAuthor;
   author: ActorView;
 }
+
+type PostScheduleOutcome =
+  | { ok: true; id: number; thread: string }
+  | {
+      ok: false;
+      kind: "thread_deleted" | "dropped" | "transient";
+      reason: string;
+    };
 
 function badRequest(message: string, code = "invalid_request"): HttpError {
   return new HttpError(400, code, message);
@@ -330,6 +349,20 @@ function nextSendMs(
   return schedule.untilMs !== null && next > schedule.untilMs ? null : next;
 }
 
+function classifyStoreRefusal(
+  code: string,
+): "thread_deleted" | "dropped" | "transient" {
+  if (code === "not_found") return "thread_deleted";
+  if (
+    code === "too_large" ||
+    code === "invalid_label" ||
+    code === "reserved_label"
+  ) {
+    return "dropped";
+  }
+  return "transient";
+}
+
 /**
  * Delayed and repeating schedule routes + alarm driver over `ScheduleStore` and `BoardStore`.
  */
@@ -339,6 +372,8 @@ export function createSchedulesRoutes(
   options: SchedulesRoutesOptions = {},
 ): SchedulesController {
   const now = options.now ?? Date.now;
+  const maxPending = options.maxPending ?? PENDING_SCHEDULES_MAX;
+  const batchLimit = options.batchLimit ?? DUE_BATCH_LIMIT;
   let inProcessTimer: ReturnType<typeof setTimeout> | null = null;
   let inFlight: Promise<number> | null = null;
 
@@ -353,7 +388,7 @@ export function createSchedulesRoutes(
     const nextMs = scheduleStore.nextAlarmMs();
     if (options.alarm !== undefined) {
       if (nextMs !== null) {
-        await options.alarm.setAlarm(nextMs);
+        await options.alarm.setAlarm(Math.max(nextMs, now()));
       } else {
         await options.alarm.deleteAlarm();
       }
@@ -379,14 +414,30 @@ export function createSchedulesRoutes(
     return root.ok ? root.value.channel : schedule.channel;
   }
 
+  function findOwnedClientPost(
+    clientId: string,
+    actorId: string,
+    channel: string,
+  ): { id: number; thread: string } | null {
+    const existing = store.findByClient(clientId);
+    if (
+      existing.ok &&
+      existing.value.by.actor === actorId &&
+      existing.value.channel === channel
+    ) {
+      return { id: Number(existing.value.id), thread: existing.value.thread };
+    }
+    return null;
+  }
+
   function postScheduledMessage(
     schedule: StoredSchedule,
     channel: string,
     clientId: string,
-  ): { id: number; thread: string } | null {
-    const existing = store.findByClient(clientId);
-    if (existing.ok) {
-      return { id: Number(existing.value.id), thread: existing.value.thread };
+  ): PostScheduleOutcome {
+    const replay = findOwnedClientPost(clientId, schedule.as.by.actor, channel);
+    if (replay !== null) {
+      return { ok: true, id: replay.id, thread: replay.thread };
     }
     const author: AuthorBlob = {
       by: { ...schedule.as.by },
@@ -402,12 +453,33 @@ export function createSchedulesRoutes(
         clientId,
         noSync: schedule.noSync,
       });
-      if (!posted.ok) return null;
-      return { id: Number(posted.value.id), thread: posted.value.thread };
+      if (posted.ok) {
+        return {
+          ok: true,
+          id: Number(posted.value.id),
+          thread: posted.value.thread,
+        };
+      }
+      if (posted.refusal.code === "duplicate_id") {
+        const landed = findOwnedClientPost(
+          clientId,
+          schedule.as.by.actor,
+          channel,
+        );
+        if (landed !== null) {
+          return { ok: true, id: landed.id, thread: landed.thread };
+        }
+        return { ok: false, kind: "dropped", reason: "duplicate_id" };
+      }
+      return {
+        ok: false,
+        kind: classifyStoreRefusal(posted.refusal.code),
+        reason: posted.refusal.code,
+      };
     }
 
     const rootId = messageRef(schedule.re);
-    let newest = store.getReplies(rootId, { limit: 1 })[0];
+    const newest = store.getReplies(rootId, { limit: 1 })[0];
     let after = newest === undefined ? rootId : newest.id;
 
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -422,26 +494,38 @@ export function createSchedulesRoutes(
         noSync: schedule.noSync,
       });
       if (replied.ok) {
-        return { id: Number(replied.value.id), thread: replied.value.thread };
+        return {
+          ok: true,
+          id: Number(replied.value.id),
+          thread: replied.value.thread,
+        };
       }
       if (replied.refusal.code === "newer_message") {
         after = replied.refusal.newer;
         continue;
       }
       if (replied.refusal.code === "duplicate_id") {
-        const landed = store.findByClient(clientId);
-        if (landed.ok) {
-          return { id: Number(landed.value.id), thread: landed.value.thread };
+        const landed = findOwnedClientPost(
+          clientId,
+          schedule.as.by.actor,
+          channel,
+        );
+        if (landed !== null) {
+          return { ok: true, id: landed.id, thread: landed.thread };
         }
+        return { ok: false, kind: "dropped", reason: "duplicate_id" };
       }
-      return null;
+      return {
+        ok: false,
+        kind: classifyStoreRefusal(replied.refusal.code),
+        reason: replied.refusal.code,
+      };
     }
-    newest = store.getReplies(rootId, { limit: 1 })[0];
-    return newest ? null : null;
+    return { ok: false, kind: "transient", reason: "newer_message" };
   }
 
   async function runDuePass(targetNow: number): Promise<number> {
-    const dueList = scheduleStore.due(targetNow);
+    const dueList = scheduleStore.due(targetNow, batchLimit);
     let fired = 0;
 
     for (const candidate of dueList) {
@@ -464,13 +548,23 @@ export function createSchedulesRoutes(
         channel = root.value.channel;
       }
 
-      const clientId = `bc-schedule-${current.id}-${current.sent}`;
+      const clientId = `bc-schedule-${current.nonce}-${current.sent}`;
       const posted = postScheduledMessage(current, channel, clientId);
-      if (posted === null) continue;
+      if (!posted.ok) {
+        if (posted.kind === "thread_deleted") {
+          scheduleStore.cancel(current.id, SYSTEM_AUTHOR, "thread_deleted");
+        } else if (posted.kind === "dropped") {
+          scheduleStore.cancel(current.id, SYSTEM_AUTHOR, "dropped");
+        } else {
+          const retryAt = Math.max(targetNow, now()) + TRANSIENT_RETRY_MS;
+          scheduleStore.deferNext(current.id, current.sent, retryAt);
+        }
+        continue;
+      }
 
-      options.onPost?.(posted.thread, current.as.by.actor);
       const next = nextSendMs(current, current.sent, current.nextMs, targetNow);
       scheduleStore.recordFired(current.id, current.sent, posted.id, next);
+      options.onPost?.(posted.thread, current.as.by.actor);
       fired++;
     }
 
@@ -479,8 +573,8 @@ export function createSchedulesRoutes(
   }
 
   async function fireDueSchedules(nowMs: number = now()): Promise<number> {
-    if (inFlight !== null) {
-      await inFlight;
+    while (inFlight !== null) {
+      await inFlight.catch(() => {});
     }
     const run = runDuePass(nowMs);
     inFlight = run;
@@ -502,8 +596,12 @@ export function createSchedulesRoutes(
       const text = input.text ?? "";
       if (text.length > MESSAGE_TEXT_MAX) {
         throw badRequest(
-          `text: a message is at most ${MESSAGE_TEXT_MAX} characters`,
+          `A message's text is at most ${MESSAGE_TEXT_MAX.toLocaleString("en-US")} characters.`,
+          "text_too_long",
         );
+      }
+      if (text.trim().length === 0) {
+        throw badRequest("a scheduled message needs text");
       }
       if ((input.attachments?.length ?? 0) > ATTACHMENTS_MAX) {
         throw badRequest(
@@ -521,6 +619,14 @@ export function createSchedulesRoutes(
       const labels = input.labels ?? {};
       const guarded = labelApi.guardCallerLabels(labels);
       if (!guarded.ok) throw labelRefusal(guarded.error);
+
+      const oversized = guardJsonBytes({ text, labels });
+      if (oversized !== null) {
+        throw badRequest(
+          `that payload is too large to store (${oversized.bytes} > ${oversized.limit} bytes)`,
+          "too_large",
+        );
+      }
 
       if (input.channel !== undefined && input.re !== undefined) {
         throw badRequest("a schedule takes channel or re, never both");
@@ -555,6 +661,21 @@ export function createSchedulesRoutes(
 
       if (Object.keys(labels).length > 0) {
         ensurePermission(identity, "label", channel);
+      }
+
+      if (input.at !== undefined && input.in !== undefined) {
+        throw badRequest("specify at or in, not both");
+      }
+      if (input.until !== undefined && input.for !== undefined) {
+        throw badRequest("specify until or for, not both");
+      }
+      if (
+        (input.until !== undefined ||
+          input.for !== undefined ||
+          input.times !== undefined) &&
+        input.every === undefined
+      ) {
+        throw badRequest("until, for, and times require every");
       }
 
       const nowMs = now();
@@ -610,6 +731,13 @@ export function createSchedulesRoutes(
       const times = input.times ?? null;
       if (times !== null && (!Number.isInteger(times) || times < 1)) {
         throw badRequest("`times` must be a positive integer");
+      }
+
+      if (scheduleStore.pendingCount() >= maxPending) {
+        throw badRequest(
+          `this board keeps at most ${maxPending} pending schedules`,
+          "too_many_schedules",
+        );
       }
 
       const created = scheduleStore.create({
