@@ -5,6 +5,7 @@ import { applyDirectoryMigrations } from "../directory/directory.ts";
 import {
   handleBackendRequest,
   serializeCaller,
+  storageFromContext,
   type BackendAnswer,
   type BackendRequest,
 } from "../do/core.ts";
@@ -14,9 +15,11 @@ import { ShimD1Database } from "../storage/d1-shim.ts";
 import { ShimStorage } from "../storage/shim.ts";
 import { AttachmentsStore } from "../store/attachments-store.ts";
 import {
+  ADMIN_CONTROL_BYTES_MAX,
   ADMIN_IMPORT_BYTES_MAX,
   DO_STORAGE_LIMIT_BYTES,
   handleAdminRequest,
+  MAX_RETENTION_MS,
   recordDeadLetter,
   runRetentionGc,
   type AdminHealthResponse,
@@ -693,9 +696,11 @@ describe("admin ops surface (/admin/* and /boards/:slug/admin/*)", () => {
       expect(importBody.imported.messages).toBe(3);
       expect(importBody.imported.tasks).toBe(1);
       expect(importBody.imported.schemas).toBe(1);
-      // Target board already initialized default grants g1..g3 during /me check, so only custom g4 is newly imported
-      expect(importBody.imported.grants).toBe(1);
-      expect(importBody.skipped).toBe(3);
+      // Target board had only untouched seeded default grants g1..g3 while backup carries custom g4,
+      // so the seeded defaults are replaced with the backup's full grant set cleanly.
+      expect(importBody.imported.grants).toBe(4);
+      expect(importBody.imported.attachments).toBe(0);
+      expect(importBody.skipped).toBe(0);
 
       // Re-importing the exact same NDJSON is completely idempotent
       const reimportRes = await targetWorker.fetch(
@@ -717,6 +722,7 @@ describe("admin ops surface (/admin/* and /boards/:slug/admin/*)", () => {
         tasks: 0,
         schemas: 0,
         grants: 0,
+        attachments: 0,
       });
       expect(reimportBody.skipped).toBe(lines.length);
 
@@ -863,11 +869,11 @@ describe("admin ops surface (/admin/* and /boards/:slug/admin/*)", () => {
         redacted: true,
       });
 
-      // Verify SQLite row is irreversibly scrubbed
+      // Verify SQLite row is irreversibly scrubbed (including origin = NULL)
       const storage = cluster.getBoard("general").storage;
       const row = storage.sql
         .exec(
-          "SELECT text, labels, reactions, deleted, version, revision FROM messages WHERE id = ?",
+          "SELECT text, labels, reactions, origin, deleted, version, revision FROM messages WHERE id = ?",
           Number(posted.id),
         )
         .toArray()[0];
@@ -875,12 +881,13 @@ describe("admin ops surface (/admin/* and /boards/:slug/admin/*)", () => {
         text: "",
         labels: "{}",
         reactions: "{}",
+        origin: null,
         deleted: 1,
         version: 2,
         revision: 2,
       });
 
-      // Verify FTS and attachment links are removed
+      // Verify FTS, message_attachments, and orphaned attachments metadata row are removed
       expect(
         storage.sql
           .exec(
@@ -897,20 +904,41 @@ describe("admin ops surface (/admin/* and /boards/:slug/admin/*)", () => {
           )
           .toArray()[0]?.n,
       ).toBe(0);
+      expect(
+        storage.sql
+          .exec(
+            "SELECT COUNT(*) AS n FROM attachments WHERE id = ?",
+            uploaded.attachment.id,
+          )
+          .toArray()[0]?.n,
+      ).toBe(0);
+
+      // Verify existing journal rows targeting this message had plaintext scrubbed
+      const journalRows = storage.sql
+        .exec("SELECT type, payload FROM journal")
+        .toArray();
+      expect(journalRows.some((r) => r.type === "message.redacted")).toBe(
+        false,
+      );
+      for (const j of journalRows) {
+        expect(String(j.payload)).not.toContain("sk_live_secret_token");
+        expect(String(j.payload)).not.toContain("T-123");
+      }
 
       // Verify R2 blob was deleted best-effort
       expect(await blobs.head(dataKey(uploaded.attachment.id))).toBeNull();
 
-      // Verify audit journal entry was appended
+      // Verify audit entry was recorded in dedicated admin_audit table
       const auditRow = storage.sql
         .exec(
-          "SELECT type, actor, payload FROM journal WHERE type = 'message.redacted' ORDER BY seq DESC LIMIT 1",
+          "SELECT action, actor, target, detail FROM admin_audit WHERE action = 'message.redacted' ORDER BY id DESC LIMIT 1",
         )
         .toArray()[0];
       expect(auditRow).toBeDefined();
-      expect(auditRow?.type).toBe("message.redacted");
+      expect(auditRow?.action).toBe("message.redacted");
       expect(auditRow?.actor).toBe("vercel:user:operator");
-      expect(JSON.parse(String(auditRow?.payload))).toEqual({
+      expect(auditRow?.target).toBe(posted.id);
+      expect(JSON.parse(String(auditRow?.detail))).toEqual({
         id: Number(posted.id),
         thread: Number(posted.thread),
         reason: "gdpr erasure request",
@@ -1052,9 +1080,12 @@ describe("admin ops surface (/admin/* and /boards/:slug/admin/*)", () => {
       });
 
       // Re-seed both default and D1-registered beta board and trigger scheduled() cron
-      const directResult = runRetentionGc(cluster.getBoard("general").storage, {
-        nowMs: baseMs,
-      });
+      const directResult = await runRetentionGc(
+        cluster.getBoard("general").storage,
+        {
+          nowMs: baseMs,
+        },
+      );
       expect(directResult.pruned).toEqual({
         uploadTickets: 0,
         inboxEvents: 0,
@@ -1093,6 +1124,796 @@ describe("admin ops surface (/admin/* and /boards/:slug/admin/*)", () => {
     } finally {
       d1.close();
       cluster.closeAll();
+    }
+  });
+
+  test("blocks cross-origin cookie-authenticated admin mutations (CSRF), legacy x-board-scope, non-JSON control POSTs, and oversized control bodies", async () => {
+    const encoder = new TextEncoder();
+    const b64u = (bytes: Uint8Array): string => {
+      let binary = "";
+      for (const byte of bytes) binary += String.fromCharCode(byte);
+      return btoa(binary)
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_")
+        .replace(/=+$/, "");
+    };
+    const pair = (await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"],
+    )) as CryptoKeyPair;
+    const jwk = (await crypto.subtle.exportKey(
+      "jwk",
+      pair.publicKey,
+    )) as JsonWebKey;
+    const sign = async (payload: Record<string, unknown>): Promise<string> => {
+      const h = b64u(
+        encoder.encode(JSON.stringify({ alg: "RS256", kid: "k-csrf" })),
+      );
+      const p = b64u(encoder.encode(JSON.stringify(payload)));
+      const sig = new Uint8Array(
+        await crypto.subtle.sign(
+          "RSASSA-PKCS1-v1_5",
+          pair.privateKey,
+          encoder.encode(`${h}.${p}`),
+        ),
+      );
+      return `${h}.${p}.${b64u(sig)}`;
+    };
+
+    const nowMs = Date.now();
+    const cookieJwt = await sign({
+      iss: "https://acme.cloudflareaccess.com",
+      aud: ["aud-admin-csrf"],
+      sub: "u-admin",
+      email: "admin@acme.test",
+      exp: Math.floor(nowMs / 1000) + 600,
+    });
+
+    const cluster = createInProcessCluster({ now: () => nowMs });
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      await applyDirectoryMigrations(d1);
+      const worker = createBoardWorker({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+        jwksFetch: (async () =>
+          Response.json({
+            keys: [{ ...jwk, kid: "k-csrf", use: "sig", alg: "RS256" }],
+          })) as unknown as typeof globalThis.fetch,
+        now: () => nowMs,
+      });
+      const env: BoardWorkerEnv = {
+        BOARD: cluster.binding,
+        BOARDS_DB: d1,
+        BOARD_TOKEN: "csrf-bearer-token",
+        BOARD_URL: "https://boards.example",
+        CF_ACCESS_TEAM_DOMAIN: "acme.cloudflareaccess.com",
+        CF_ACCESS_AUD: "aud-admin-csrf",
+      };
+
+      expect(
+        (
+          await worker.fetch(
+            new Request("https://boards.example/boards", {
+              method: "POST",
+              headers: {
+                authorization: "Bearer csrf-bearer-token",
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({ slug: "sec", title: "Sec" }),
+            }),
+            env,
+          )
+        ).status,
+      ).toBe(201);
+
+      // Cross-origin cookie-authenticated POST to /admin/import (text/plain) -> 403 forbidden
+      const crossImport = await worker.fetch(
+        new Request("https://boards.example/admin/import", {
+          method: "POST",
+          headers: {
+            cookie: `CF_Authorization=${cookieJwt}`,
+            origin: "https://evil.example",
+            "sec-fetch-site": "cross-site",
+            "content-type": "text/plain",
+          },
+          body: "",
+        }),
+        env,
+      );
+      expect(crossImport.status).toBe(403);
+      expect(
+        ((await crossImport.json()) as { error: { code: string } }).error.code,
+      ).toBe("forbidden");
+
+      // Missing Origin on cookie-authenticated POST to /admin/messages/1/redact -> 403 forbidden
+      const noOriginRedact = await worker.fetch(
+        new Request("https://boards.example/admin/messages/1/redact", {
+          method: "POST",
+          headers: {
+            cookie: `CF_Authorization=${cookieJwt}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ reason: "csrf" }),
+        }),
+        env,
+      );
+      expect(noOriginRedact.status).toBe(403);
+
+      // Cross-origin cookie-authenticated POST on multi-board /boards/sec/admin/gc -> 403 forbidden
+      const crossMultiGc = await worker.fetch(
+        new Request("https://boards.example/boards/sec/admin/gc", {
+          method: "POST",
+          headers: {
+            cookie: `CF_Authorization=${cookieJwt}`,
+            origin: "https://evil.example",
+            "content-type": "application/json",
+          },
+          body: "{}",
+        }),
+        env,
+      );
+      expect(crossMultiGc.status).toBe(403);
+
+      // Same-origin cookie-authenticated POST succeeds
+      const sameOriginGc = await worker.fetch(
+        new Request("https://boards.example/admin/gc", {
+          method: "POST",
+          headers: {
+            cookie: `CF_Authorization=${cookieJwt}`,
+            origin: "https://boards.example",
+            "sec-fetch-site": "same-origin",
+            "content-type": "application/json",
+          },
+          body: "{}",
+        }),
+        env,
+      );
+      expect(sameOriginGc.status).toBe(200);
+
+      // Legacy x-board-scope header is refused on both root and multi-board /admin/*
+      for (const path of ["/admin/health", "/boards/sec/admin/health"]) {
+        const scoped = await worker.fetch(
+          new Request(`https://boards.example${path}`, {
+            headers: {
+              authorization: "Bearer csrf-bearer-token",
+              "x-board-scope": "general=read",
+            },
+          }),
+          env,
+        );
+        expect(scoped.status).toBe(403);
+      }
+
+      // Non-JSON content-type on JSON control POST returns 415 unsupported_media_type
+      const nonJsonControl = await worker.fetch(
+        new Request("https://boards.example/admin/dead-letters", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer csrf-bearer-token",
+            "content-type": "text/plain",
+          },
+          body: '{"source":"s","target":"t","error":"e"}',
+        }),
+        env,
+      );
+      expect(nonJsonControl.status).toBe(415);
+
+      // Control POST exceeding 256 KB returns 413 too_large
+      const oversizedControl = await worker.fetch(
+        new Request("https://boards.example/admin/dead-letters", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer csrf-bearer-token",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            source: "s",
+            target: "t",
+            error: "e",
+            payload: "x".repeat(ADMIN_CONTROL_BYTES_MAX + 1024),
+          }),
+        }),
+        env,
+      );
+      expect(oversizedControl.status).toBe(413);
+    } finally {
+      d1.close();
+      cluster.closeAll();
+    }
+  });
+
+  test("redaction preserves attachments referenced by pending schedules and scrubs task_state.data", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const worker = createBoardWorker({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+      });
+      const env: BoardWorkerEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "sched-secret",
+        BOARD_URL: "https://boards.example",
+      };
+      const auth = {
+        authorization: "Bearer sched-secret",
+        "content-type": "application/json",
+      };
+
+      // Upload a shared attachment
+      const uploadRes = await worker.fetch(
+        new Request("https://boards.example/attachments", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer sched-secret",
+            "content-type": "text/plain",
+            "x-board-filename": "shared.txt",
+          },
+          body: "shared schedule payload",
+        }),
+        env,
+      );
+      expect(uploadRes.status).toBe(201);
+      const attId = ((await uploadRes.json()) as { attachment: { id: string } })
+        .attachment.id;
+
+      // Create a task message carrying the attachment and sensitive task result data
+      const taskRes = await worker.fetch(
+        new Request("https://boards.example/tasks", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({
+            channel: "ops",
+            text: "Sensitive task secret_xyz",
+            attachments: [attId],
+          }),
+        }),
+        env,
+      );
+      expect(taskRes.status).toBe(201);
+      const taskBody = (await taskRes.json()) as {
+        task?: { id: string };
+        message?: { id: string };
+      };
+      const taskId = taskBody.task?.id ?? taskBody.message?.id ?? "";
+      expect(taskId).not.toBe("");
+
+      // Plant sensitive result in task_state.data and a pending schedule referencing the same attachment
+      const storage = cluster.getBoard("general").storage;
+      storage.sql.exec(
+        "UPDATE task_state SET data = ? WHERE message_id = ?",
+        JSON.stringify({
+          owner: "vercel:user:operator",
+          result: "secret_task_output",
+          reason: "secret_reason",
+        }),
+        Number(taskId),
+      );
+      storage.sql.exec(
+        `INSERT INTO schedules
+           (id, nonce, channel, re, text, labels, no_sync, attachments, first_ms, every_ms,
+            until_ms, times, sent, next_ms, last_msg_id, canceled_json, as_json, created_at)
+         VALUES (1, 'n1', 'ops', NULL, 'scheduled reminder', '{}', 0, ?, ?, NULL, NULL, NULL, 0, ?, NULL, NULL, '{}', ?)`,
+        JSON.stringify([
+          { id: attId, name: "shared.txt", type: "text/plain", size: 23 },
+        ]),
+        Date.now() + 60_000,
+        Date.now() + 60_000,
+        new Date().toISOString(),
+      );
+
+      // Redact the task message
+      const redactRes = await worker.fetch(
+        new Request(`https://boards.example/admin/messages/${taskId}/redact`, {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ reason: "erasure" }),
+        }),
+        env,
+      );
+      expect(redactRes.status).toBe(200);
+
+      // Task data sensitive fields were scrubbed while structural owner remains
+      const taskRow = storage.sql
+        .exec(
+          "SELECT data FROM task_state WHERE message_id = ?",
+          Number(taskId),
+        )
+        .toArray()[0];
+      const parsedTaskData = JSON.parse(String(taskRow?.data)) as Record<
+        string,
+        unknown
+      >;
+      expect(parsedTaskData.result).toBeUndefined();
+      expect(parsedTaskData.reason).toBeUndefined();
+      expect(parsedTaskData.owner).toBe("vercel:user:operator");
+
+      // Attachment metadata row AND R2 blob are preserved because pending schedule still references it
+      expect(
+        storage.sql
+          .exec("SELECT COUNT(*) AS n FROM attachments WHERE id = ?", attId)
+          .toArray()[0]?.n,
+      ).toBe(1);
+      expect(
+        await cluster.getBoard("general").blobs.head(dataKey(attId)),
+      ).not.toBeNull();
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("import validates grants/schemas/messages strictly, replaces untouched default grants, restores attachments, and reconciles channel counts", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const validAuthor = JSON.stringify({
+        by: {
+          actor: "vercel:user:op",
+          principal: "vercel:user:op",
+          profile: null,
+        },
+        view: { kind: "person", handle: "op", name: "op", avatar: null },
+      });
+
+      // Reject invalid grant.can, invalid grant.principals, built-in schema, mismatched schema id, malformed message author/labels/reactions
+      const invalidLines = [
+        JSON.stringify({
+          type: "grant",
+          data: {
+            id: 1,
+            principals: [{ kind: "all-users" }],
+            can: { "*": ["not_a_real_permission"] },
+            by: null,
+            at: null,
+          },
+        }),
+        JSON.stringify({
+          type: "grant",
+          data: {
+            id: 1,
+            principals: [{ kind: "bogus" }],
+            can: { "*": "all" },
+            by: null,
+            at: null,
+          },
+        }),
+        JSON.stringify({
+          type: "schema",
+          data: {
+            id: "wrong@2",
+            name: "custom",
+            version: 1,
+            description: null,
+            schema: { type: "object" },
+            by: "op",
+            created_at: "2026-01-01T00:00:00.000Z",
+          },
+        }),
+        JSON.stringify({
+          type: "schema",
+          data: {
+            id: "git-commit@1",
+            name: "git-commit",
+            version: 1,
+            description: null,
+            schema: { type: "object" },
+            by: "op",
+            created_at: "2026-01-01T00:00:00.000Z",
+          },
+        }),
+        JSON.stringify({
+          type: "message",
+          data: {
+            id: 1,
+            channel: "general",
+            thread: 1,
+            author: JSON.stringify({ invalid: true }),
+            text: "hi",
+            labels: "{}",
+            reactions: "{}",
+            created_at: "2026-01-01T00:00:00.000Z",
+          },
+        }),
+        JSON.stringify({
+          type: "message",
+          data: {
+            id: 1,
+            channel: "general",
+            thread: 1,
+            author: validAuthor,
+            text: "hi",
+            labels: JSON.stringify({ k: 123 }),
+            reactions: "{}",
+            created_at: "2026-01-01T00:00:00.000Z",
+          },
+        }),
+        JSON.stringify({
+          type: "message",
+          data: {
+            id: 1,
+            channel: "general",
+            thread: 1,
+            author: validAuthor,
+            text: "hi",
+            labels: "{}",
+            reactions: JSON.stringify({ "👍": "not-an-array" }),
+            created_at: "2026-01-01T00:00:00.000Z",
+          },
+        }),
+      ];
+
+      for (const badLine of invalidLines) {
+        const res = await handleAdminRequest(
+          storage,
+          new Request("https://do.internal/__admin/import", {
+            method: "POST",
+            headers: { "content-type": "application/x-ndjson" },
+            body: `${badLine}\n`,
+          }),
+        );
+        expect(res.status).toBe(400);
+        expect(
+          ((await res.json()) as { error: { code: string } }).error.code,
+        ).toBe("invalid_request");
+      }
+
+      // Import messages WITHOUT channel records + attachment record + modified grant g1 replacing untouched defaults
+      // First seed untouched defaults via backend initialization
+      const backend = createBackend({ storage });
+      await backend.trust!.grants();
+
+      const ndjson = [
+        JSON.stringify({
+          type: "message",
+          data: {
+            id: 10,
+            channel: "imported-ch",
+            thread: 10,
+            parent: null,
+            after: null,
+            client: null,
+            author: validAuthor,
+            text: "root msg",
+            labels: "{}",
+            reactions: "{}",
+            origin: null,
+            from_key: null,
+            no_sync: 0,
+            version: 1,
+            revision: 1,
+            deleted: 0,
+            edited_at: null,
+            created_at: "2026-01-01T00:00:00.000Z",
+          },
+        }),
+        JSON.stringify({
+          type: "message",
+          data: {
+            id: 11,
+            channel: "imported-ch",
+            thread: 10,
+            parent: 10,
+            after: null,
+            client: null,
+            author: validAuthor,
+            text: "reply msg",
+            labels: "{}",
+            reactions: "{}",
+            origin: null,
+            from_key: null,
+            no_sync: 0,
+            version: 1,
+            revision: 1,
+            deleted: 0,
+            edited_at: null,
+            created_at: "2026-01-01T00:00:01.000Z",
+          },
+        }),
+        JSON.stringify({
+          type: "attachment",
+          data: {
+            id: "att_abc123",
+            name: "doc.pdf",
+            type: "application/pdf",
+            size: 1024,
+            sha256: null,
+            uploaded_by: "vercel:user:op",
+            created_at: "2026-01-01T00:00:00.000Z",
+          },
+        }),
+        JSON.stringify({
+          type: "grant",
+          data: {
+            id: 1,
+            principals: [{ kind: "all-users" }],
+            can: { "*": ["read", "manage"] },
+            by: "vercel:user:op",
+            at: "2026-01-01T00:00:00.000Z",
+          },
+        }),
+      ].join("\n");
+
+      const importRes = await handleAdminRequest(
+        storage,
+        new Request("https://do.internal/__admin/import", {
+          method: "POST",
+          headers: { "content-type": "application/x-ndjson" },
+          body: `${ndjson}\n`,
+        }),
+      );
+      expect(importRes.status).toBe(200);
+      const body = (await importRes.json()) as AdminImportResult;
+      expect(body.imported).toEqual({
+        channels: 0,
+        messages: 2,
+        tasks: 0,
+        schemas: 0,
+        grants: 1,
+        attachments: 1,
+      });
+
+      // Channel counts reconciled accurately from imported messages
+      const chRow = storage.sql
+        .exec(
+          "SELECT path, messages, threads, last_index FROM channels WHERE path = 'imported-ch'",
+        )
+        .toArray()[0];
+      expect(chRow).toEqual({
+        path: "imported-ch",
+        messages: 2,
+        threads: 1,
+        last_index: 11,
+      });
+
+      // Seeded defaults (g1..g3) were replaced by the backup's single modified g1
+      const grantRows = storage.sql
+        .exec("SELECT id, can FROM grants ORDER BY id ASC")
+        .toArray();
+      expect(grantRows).toEqual([
+        { id: 1, can: JSON.stringify({ "*": ["read", "manage"] }) },
+      ]);
+
+      // Attachment exported back out in streaming NDJSON export
+      const expRes = await handleAdminRequest(
+        storage,
+        new Request("https://do.internal/__admin/export"),
+      );
+      expect(expRes.status).toBe(200);
+      const exported = await expRes.text();
+      expect(exported).toContain('"type":"attachment"');
+      expect(exported).toContain('"id":"att_abc123"');
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("duplicate dead-letter ID returns 409 conflict, GC bounds retentionMs & cleans expired upload blobs, and scheduled() survives D1 errors", async () => {
+    const storage = new ShimStorage(":memory:");
+    const blobs = new MemoryBlobStore();
+    try {
+      recordDeadLetter(storage, {
+        id: "dup-1",
+        source: "sync",
+        target: "ch",
+        payload: {},
+        error: "err",
+      });
+      const dupRes = await handleAdminRequest(
+        storage,
+        new Request("https://do.internal/__admin/dead-letters", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            id: "dup-1",
+            source: "sync",
+            target: "ch",
+            payload: {},
+            error: "err2",
+          }),
+        }),
+      );
+      expect(dupRes.status).toBe(409);
+      expect(
+        ((await dupRes.json()) as { error: { code: string } }).error.code,
+      ).toBe("conflict");
+
+      // Out-of-range retentionMs returns 400 invalid_request instead of RangeError 500
+      const badRetention = await handleAdminRequest(
+        storage,
+        new Request("https://do.internal/__admin/gc", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ inboxRetentionMs: MAX_RETENTION_MS + 1 }),
+        }),
+      );
+      expect(badRetention.status).toBe(400);
+      expect(
+        ((await badRetention.json()) as { error: { code: string } }).error.code,
+      ).toBe("invalid_request");
+
+      // Expired unfinalized upload ticket has its R2 blob deleted by runRetentionGc,
+      // while finalized attachment blob is preserved.
+      const baseMs = Date.parse("2026-08-01T00:00:00.000Z");
+      const attachments = new AttachmentsStore(storage, {
+        now: () => new Date(baseMs - 10_000).toISOString(),
+      });
+      attachments.createTicket({
+        id: "orphan-ticket",
+        token: "tok",
+        name: "orphan.bin",
+        type: "application/octet-stream",
+        size: 4,
+        sha256: null,
+        uploadedBy: "u1",
+        expiresAt: new Date(baseMs - 1_000).toISOString(),
+      });
+      attachments.createTicket({
+        id: "finalized-ticket",
+        token: "tok2",
+        name: "final.bin",
+        type: "application/octet-stream",
+        size: 4,
+        sha256: null,
+        uploadedBy: "u1",
+        expiresAt: new Date(baseMs - 1_000).toISOString(),
+      });
+      attachments.putAttachment({
+        id: "finalized-ticket",
+        name: "final.bin",
+        type: "application/octet-stream",
+        size: 4,
+        sha256: null,
+        uploadedBy: "u1",
+      });
+      await blobs.put(
+        dataKey("orphan-ticket"),
+        new Uint8Array([1, 2, 3, 4]),
+        "application/octet-stream",
+      );
+      await blobs.put(
+        dataKey("finalized-ticket"),
+        new Uint8Array([5, 6, 7, 8]),
+        "application/octet-stream",
+      );
+
+      const gc = await runRetentionGc(storage, { nowMs: baseMs, blobs });
+      expect(gc.pruned.uploadTickets).toBe(2);
+      expect(await blobs.head(dataKey("orphan-ticket"))).toBeNull();
+      expect(await blobs.head(dataKey("finalized-ticket"))).not.toBeNull();
+
+      // scheduled() still runs GC on default board when BOARDS_DB throws a transient error
+      let defaultGcRan = false;
+      const worker = createBoardWorker({
+        adminFor: (name) => async () => {
+          if (name === "general") defaultGcRan = true;
+          return Response.json({ ok: true });
+        },
+      });
+      const failingD1 = {
+        prepare() {
+          throw new Error("transient D1 outage");
+        },
+        async batch() {
+          throw new Error("transient D1 outage");
+        },
+        async exec() {
+          throw new Error("transient D1 outage");
+        },
+      };
+      await worker.scheduled(
+        { cron: "0 3 * * *" },
+        {
+          BOARD: {
+            idFromName: (n) => n,
+            get: () => {
+              throw new Error("adminFor handles calls");
+            },
+          },
+          BOARDS_DB: failingD1 as unknown as BoardWorkerEnv["BOARDS_DB"],
+        },
+      );
+      expect(defaultGcRan).toBe(true);
+
+      // authorizeAdmin propagates 5xx from /me as 502/503 instead of masking as 403
+      const failingClusterWorker = createBoardWorker({
+        transportFor: () => async () => {
+          throw new Error("DO unavailable");
+        },
+      });
+      const upstreamErr = await failingClusterWorker.fetch(
+        new Request("https://boards.example/admin/health", {
+          headers: { authorization: "Bearer tok" },
+        }),
+        {
+          BOARD: {
+            idFromName: (n) => n,
+            get: () => {
+              throw new Error("transportFor handles calls");
+            },
+          },
+          BOARD_TOKEN: "tok",
+          BOARD_URL: "https://boards.example",
+        },
+      );
+      expect(upstreamErr.status).toBe(502);
+
+      // storageFromContext preserves `this` binding for method-based sql.databaseSize
+      const methodSql = {
+        bytes: 4096,
+        exec: () => ({ toArray: () => [] }),
+        databaseSize(this: { bytes: number }) {
+          return this.bytes;
+        },
+      };
+      const adapted = storageFromContext({
+        storage: {
+          sql: methodSql,
+          transactionSync: (cb) => cb(),
+        },
+      });
+      expect(adapted.sql.databaseSize?.()).toBe(4096);
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("streaming NDJSON export handles multi-page (>500 rows) boards cleanly", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const validAuthor = JSON.stringify({
+        by: {
+          actor: "vercel:user:op",
+          principal: "vercel:user:op",
+          profile: null,
+        },
+        view: { kind: "person", handle: "op", name: "op", avatar: null },
+      });
+      // Seed 550 messages directly to exercise multi-chunk keyset streaming (> EXPORT_PAGE_SIZE=500)
+      storage.transactionSync(() => {
+        // initSchema via health or direct call
+      });
+      await handleAdminRequest(
+        storage,
+        new Request("https://do.internal/__admin/health"),
+      );
+      storage.transactionSync(() => {
+        for (let i = 1; i <= 550; i++) {
+          storage.sql.exec(
+            `INSERT INTO messages
+              (id, channel, thread, parent, after, client, author, text, labels, reactions,
+               origin, from_key, no_sync, version, revision, deleted, edited_at, created_at)
+             VALUES (?, 'bulk', ?, NULL, NULL, NULL, ?, ?, '{}', '{}', NULL, NULL, 0, 1, 1, 0, NULL, '2026-01-01T00:00:00.000Z')`,
+            i,
+            i,
+            validAuthor,
+            `bulk message ${i}`,
+          );
+        }
+      });
+
+      const expRes = await handleAdminRequest(
+        storage,
+        new Request("https://do.internal/__admin/export"),
+      );
+      expect(expRes.status).toBe(200);
+      expect(expRes.body).not.toBeNull();
+      const lines = (await expRes.text()).trim().split("\n");
+      expect(lines).toHaveLength(550);
+      expect((JSON.parse(lines[0]!) as { data: { id: number } }).data.id).toBe(
+        1,
+      );
+      expect(
+        (JSON.parse(lines[549]!) as { data: { id: number } }).data.id,
+      ).toBe(550);
+    } finally {
+      storage.close();
     }
   });
 });

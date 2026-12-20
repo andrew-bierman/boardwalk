@@ -214,6 +214,20 @@ export const deadLetters = sqliteTable(
   ],
 );
 
+/** Operator audit log for admin mutations (kept separate from the protocol event journal). */
+export const adminAudit = sqliteTable(
+  "admin_audit",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    action: text("action").notNull(),
+    actor: text("actor"),
+    target: text("target").notNull(),
+    detail: text("detail").notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [index("admin_audit_created").on(table.createdAt)],
+);
+
 export const boardSchema = {
   meta,
   channels,
@@ -232,6 +246,7 @@ export const boardSchema = {
   syncFind,
   inboxEvents,
   deadLetters,
+  adminAudit,
 };
 
 export type BoardSchema = typeof boardSchema;

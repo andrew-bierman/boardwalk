@@ -1,6 +1,9 @@
 import { board, HttpError } from "@vercel/board";
 import { compileAccess, type AccessSummary } from "@vercel/board/access";
-import { ADMIN_IMPORT_BYTES_MAX } from "./admin/admin.ts";
+import {
+  ADMIN_CONTROL_BYTES_MAX,
+  ADMIN_IMPORT_BYTES_MAX,
+} from "./admin/admin.ts";
 import { createLayeredAuthenticator } from "./auth/layered.ts";
 import { cf, type CfBinding, type CfTransport } from "./cf.ts";
 import type { UploadTicketAnswer } from "./do/core.ts";
@@ -89,11 +92,79 @@ export interface MultiBoardHandlerOptions {
 const DEFAULT_BOARD_NAME = "general";
 const BOARDS_ITEM_ROUTE = /^\/boards\/([^/]+)(\/.*)?$/;
 const DIRECT_UPLOAD_ROUTE = /^\/uploads\/([A-Za-z0-9_][A-Za-z0-9_-]{0,127})$/;
+const BEARER_HEADER_PATTERN = /^bearer\s+\S/i;
+const ADMIN_SECURITY_HEADERS = {
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+} as const;
 const INSPECT_STATIC_SUBPATHS: ReadonlySet<string> = new Set([
   "/app.js",
   "/engine.js",
   "/sheet-presentation.js",
 ]);
+
+function adminErrorResponse(
+  status: number,
+  code: string,
+  message: string,
+): Response {
+  return Response.json(
+    { error: { code, message } },
+    { status, headers: ADMIN_SECURITY_HEADERS },
+  );
+}
+
+function isSameOriginAdminRequest(request: Request): boolean {
+  const originHeader = request.headers.get("origin");
+  if (originHeader === null) return false;
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  return parsedOrigin.origin === new URL(request.url).origin;
+}
+
+/**
+ * Enforces admin-only pre-flight protections before touching D1 or DO storage:
+ * - Refuses narrowed `x-board-can` and legacy `x-board-scope` headers (`403`).
+ * - Refuses cross-origin non-GET/HEAD mutations for non-Bearer (cookie / Access)
+ *   callers unless `sec-fetch-site` (when present) is `same-origin` AND `origin`
+ *   matches the request origin (`403`).
+ */
+function checkAdminRequestGuards(request: Request): Response | null {
+  if (
+    request.headers.get("x-board-can") !== null ||
+    request.headers.get("x-board-scope") !== null
+  ) {
+    return adminErrorResponse(
+      403,
+      "forbidden",
+      "narrowed x-board-can/x-board-scope tokens cannot access admin endpoints",
+    );
+  }
+  const reading = request.method === "GET" || request.method === "HEAD";
+  if (!reading) {
+    const hasBearer = BEARER_HEADER_PATTERN.test(
+      request.headers.get("authorization")?.trim() ?? "",
+    );
+    if (!hasBearer) {
+      const fetchSite = request.headers.get("sec-fetch-site");
+      if (
+        (fetchSite !== null && fetchSite !== "same-origin") ||
+        !isSameOriginAdminRequest(request)
+      ) {
+        return adminErrorResponse(
+          403,
+          "forbidden",
+          "cookie-authenticated admin mutations require same-origin",
+        );
+      }
+    }
+  }
+  return null;
+}
 
 function isInspectShellRequest(subpath: string, method: string): boolean {
   if (method !== "GET" && method !== "HEAD") return false;
@@ -532,44 +603,43 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
 
     let bodyText: string | undefined;
     if (request.method !== "GET" && request.method !== "HEAD") {
+      const maxBodyBytes =
+        adminSubpath === "/import"
+          ? ADMIN_IMPORT_BYTES_MAX
+          : ADMIN_CONTROL_BYTES_MAX;
       const rawLength = request.headers.get("content-length");
       if (rawLength !== null) {
         if (!/^\d+$/.test(rawLength)) {
-          return Response.json(
-            {
-              error: {
-                code: "invalid_request",
-                message: "invalid content-length header",
-              },
-            },
-            { status: 400 },
+          return adminErrorResponse(
+            400,
+            "invalid_request",
+            "invalid content-length header",
           );
         }
-        if (Number(rawLength) > ADMIN_IMPORT_BYTES_MAX) {
-          return Response.json(
-            {
-              error: {
-                code: "too_large",
-                message: `request body exceeds ${ADMIN_IMPORT_BYTES_MAX / 1024 / 1024} MB limit`,
-              },
-            },
-            { status: 413 },
+        if (Number(rawLength) > maxBodyBytes) {
+          return adminErrorResponse(
+            413,
+            "too_large",
+            `request body exceeds ${maxBodyBytes} byte limit`,
           );
         }
       }
       if (request.body !== null) {
         let bytes: Uint8Array;
         try {
-          bytes = await readAllBytes(request.body, ADMIN_IMPORT_BYTES_MAX);
-        } catch {
-          return Response.json(
-            {
-              error: {
-                code: "too_large",
-                message: `request body exceeds ${ADMIN_IMPORT_BYTES_MAX / 1024 / 1024} MB limit`,
-              },
-            },
-            { status: 413 },
+          bytes = await readAllBytes(request.body, maxBodyBytes);
+        } catch (error) {
+          if (error instanceof BlobSizeError) {
+            return adminErrorResponse(
+              413,
+              "too_large",
+              `request body exceeds ${maxBodyBytes} byte limit`,
+            );
+          }
+          return adminErrorResponse(
+            400,
+            "invalid_request",
+            "failed to read request body",
           );
         }
         bodyText = new TextDecoder().decode(bytes);
@@ -639,26 +709,9 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         if (authResult instanceof Response) {
           return { ok: false, response: authResult };
         }
-        if (request.headers.get("x-board-can") !== null) {
-          return {
-            ok: false,
-            response: Response.json(
-              {
-                error: {
-                  code: "forbidden",
-                  message:
-                    "narrowed x-board-can tokens cannot access admin endpoints",
-                },
-              },
-              {
-                status: 403,
-                headers: {
-                  "cache-control": "no-store",
-                  "x-content-type-options": "nosniff",
-                },
-              },
-            ),
-          };
+        const guardDenied = checkAdminRequestGuards(request);
+        if (guardDenied !== null) {
+          return { ok: false, response: guardDenied };
         }
         const meHeaders = new Headers();
         for (const name of [
@@ -674,32 +727,46 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
           authenticate,
           url: boardUrl,
         });
-        const meResponse = await team.fetch(
-          new Request(new URL("/me", request.url), {
-            method: "GET",
-            headers: meHeaders,
-          }),
-        );
+        let meResponse: Response;
+        try {
+          meResponse = await team.fetch(
+            new Request(new URL("/me", request.url), {
+              method: "GET",
+              headers: meHeaders,
+            }),
+          );
+        } catch {
+          return {
+            ok: false,
+            response: adminErrorResponse(
+              502,
+              "upstream_error",
+              "unable to verify admin permissions",
+            ),
+          };
+        }
         if (meResponse.status === 401) {
           return { ok: false, response: meResponse };
         }
-        if (!meResponse.ok) {
+        if (meResponse.status >= 500) {
+          await meResponse.body?.cancel().catch(() => {});
           return {
             ok: false,
-            response: Response.json(
-              {
-                error: {
-                  code: "forbidden",
-                  message: "admin endpoints require manage permission on *",
-                },
-              },
-              {
-                status: 403,
-                headers: {
-                  "cache-control": "no-store",
-                  "x-content-type-options": "nosniff",
-                },
-              },
+            response: adminErrorResponse(
+              meResponse.status === 503 ? 503 : 502,
+              "upstream_error",
+              "unable to verify admin permissions",
+            ),
+          };
+        }
+        if (!meResponse.ok) {
+          await meResponse.body?.cancel().catch(() => {});
+          return {
+            ok: false,
+            response: adminErrorResponse(
+              403,
+              "forbidden",
+              "admin endpoints require manage permission on *",
             ),
           };
         }
@@ -938,24 +1005,8 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         if (rest === "/admin" || rest.startsWith("/admin/")) {
           const denied = await requireAuth();
           if (denied) return denied;
-          if (request.headers.get("x-board-can") !== null) {
-            return Response.json(
-              {
-                error: {
-                  code: "forbidden",
-                  message:
-                    "narrowed x-board-can tokens cannot access admin endpoints",
-                },
-              },
-              {
-                status: 403,
-                headers: {
-                  "cache-control": "no-store",
-                  "x-content-type-options": "nosniff",
-                },
-              },
-            );
-          }
+          const guardDenied = checkAdminRequestGuards(request);
+          if (guardDenied !== null) return guardDenied;
           if (!env.BOARDS_DB) return directoryNotConfigured();
           const directory = createBoardDirectory(env.BOARDS_DB);
           let entry: BoardDirectoryEntry | null;
@@ -1188,15 +1239,19 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
     ): Promise<void> {
       const boardNames = new Set<string>([resolveBoardName(env.BOARD_NAME)]);
       if (env.BOARDS_DB) {
-        const directory = createBoardDirectory(env.BOARDS_DB);
-        let after: string | undefined;
-        for (;;) {
-          const page = await directory.list({ limit: 100, after });
-          for (const entry of page.boards) {
-            boardNames.add(entry.id);
+        try {
+          const directory = createBoardDirectory(env.BOARDS_DB);
+          let after: string | undefined;
+          for (;;) {
+            const page = await directory.list({ limit: 100, after });
+            for (const entry of page.boards) {
+              boardNames.add(entry.id);
+            }
+            if (page.next === null) break;
+            after = page.next;
           }
-          if (page.next === null) break;
-          after = page.next;
+        } catch {
+          // Continue running retention GC for the default board and any boards listed before the D1 error.
         }
       }
       const gcUrl = "https://boardwalk-cf.do/__admin/gc";
@@ -1206,14 +1261,16 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
           "x-boardwalk-board": name,
         };
         try {
-          if (options.adminFor) {
-            await options.adminFor(name)(
-              new Request(gcUrl, { method: "POST", headers, body: "{}" }),
-            );
-          } else {
-            const stub = env.BOARD.get(env.BOARD.idFromName(name));
-            await stub.fetch(gcUrl, { method: "POST", headers, body: "{}" });
-          }
+          const response = options.adminFor
+            ? await options.adminFor(name)(
+                new Request(gcUrl, { method: "POST", headers, body: "{}" }),
+              )
+            : await env.BOARD.get(env.BOARD.idFromName(name)).fetch(gcUrl, {
+                method: "POST",
+                headers,
+                body: "{}",
+              });
+          await response.body?.cancel().catch(() => {});
         } catch {
           // Continue pruning other boards if one DO is transiently unavailable.
         }

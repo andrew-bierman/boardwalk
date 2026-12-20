@@ -719,7 +719,7 @@ export function storageFromContext(context: DoStorageContext): Storage {
         ? {
             databaseSize: () => {
               const fn = sql.databaseSize as () => number;
-              const size = fn();
+              const size = fn.call(sql);
               return typeof size === "number" &&
                 Number.isFinite(size) &&
                 size >= 0

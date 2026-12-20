@@ -1,8 +1,15 @@
 import { HttpError } from "@vercel/board";
+import {
+  compileAccess,
+  PERMISSIONS,
+  type Can,
+  type Permission,
+} from "@vercel/board/access";
 import { parseMessageRef } from "../model/messages.ts";
 import { dataKey, type BlobStore } from "../storage/blob.ts";
 import type { SqlRow, SqlValue, Storage } from "../storage/interface.ts";
 import { initSchema, SCHEMA_VERSION } from "../store/schema.ts";
+import { isBuiltInSchemaName } from "../store/schemas-store.ts";
 
 /** Per-Durable-Object SQLite storage limit on paid plans (10 GiB). */
 export const DO_STORAGE_LIMIT_BYTES = 10_737_418_240;
@@ -11,11 +18,24 @@ export const DO_STORAGE_LIMIT_BYTES = 10_737_418_240;
 export const ADMIN_IMPORT_BYTES_MAX = 8 * 1024 * 1024;
 
 /** Maximum JSON body size for small admin control payloads (256 KB). */
-const ADMIN_CONTROL_BYTES_MAX = 256 * 1024;
+export const ADMIN_CONTROL_BYTES_MAX = 256 * 1024;
+
+/** Upper bound for retention GC windows (100 years) to prevent invalid Date cutoffs. */
+export const MAX_RETENTION_MS = 100 * 365 * 24 * 60 * 60 * 1000;
 
 const DEFAULT_INBOX_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_WATCHER_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_DEAD_LETTER_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Bounded keyset page size per streaming NDJSON export chunk. */
+const EXPORT_PAGE_SIZE = 500;
+
+const PROTO_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+const VALID_PERMISSIONS: ReadonlySet<string> = new Set<string>(PERMISSIONS);
 
 const DEAD_LETTER_DDL = [
   `CREATE TABLE IF NOT EXISTS dead_letters (
@@ -30,6 +50,18 @@ const DEAD_LETTER_DDL = [
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS dead_letters_status_created ON dead_letters (status, created_at)`,
+] as const;
+
+const ADMIN_AUDIT_DDL = [
+  `CREATE TABLE IF NOT EXISTS admin_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,
+    actor TEXT,
+    target TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS admin_audit_created ON admin_audit (created_at)`,
 ] as const;
 
 const SCHEMAS_DDL = `CREATE TABLE IF NOT EXISTS schemas (
@@ -56,6 +88,48 @@ const GRANTS_DDL = [
   )`,
 ] as const;
 
+const ATTACHMENTS_DDL = `CREATE TABLE IF NOT EXISTS attachments (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  type TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  sha256 TEXT,
+  uploaded_by TEXT,
+  created_at TEXT NOT NULL
+)`;
+
+const SEEDED_GRANT_SIGNATURES: ReadonlyMap<
+  number,
+  { principals: string; can: string }
+> = new Map([
+  [
+    1,
+    {
+      principals: JSON.stringify([{ kind: "all-users" }]),
+      can: JSON.stringify({ "*": "all" }),
+    },
+  ],
+  [
+    2,
+    {
+      principals: JSON.stringify([
+        {
+          kind: "all-projects",
+          environments: ["production", "preview", "development"],
+        },
+      ]),
+      can: JSON.stringify({ "*": ["read", "post", "react", "label", "sync"] }),
+    },
+  ],
+  [
+    3,
+    {
+      principals: JSON.stringify([{ kind: "all-apps" }]),
+      can: JSON.stringify({ "*": ["read", "post", "react", "label"] }),
+    },
+  ],
+]);
+
 const ADMIN_HEADERS = {
   "cache-control": "no-store",
   "x-content-type-options": "nosniff",
@@ -63,6 +137,17 @@ const ADMIN_HEADERS = {
 
 const DEAD_LETTER_RETRY_ROUTE = /^\/dead-letters\/([^/]+)\/retry$/;
 const MESSAGE_REDACT_ROUTE = /^\/messages\/([^/]+)\/redact$/;
+
+const SENSITIVE_TASK_DATA_KEYS = [
+  "result",
+  "reason",
+  "error",
+  "text",
+  "labels",
+  "origin",
+  "attachments",
+  "links",
+] as const;
 
 export type DeadLetterStatus = "pending" | "retried" | "resolved";
 
@@ -93,6 +178,8 @@ export interface RetentionGcOptions {
   inboxRetentionMs?: number;
   watcherRetentionMs?: number;
   deadLetterRetentionMs?: number;
+  /** Optional blob store for best-effort cleanup of expired unfinalized upload blobs. */
+  blobs?: BlobStore | null;
 }
 
 export interface RetentionGcResult {
@@ -142,6 +229,7 @@ export interface AdminImportResult {
     tasks: number;
     schemas: number;
     grants: number;
+    attachments: number;
   };
   skipped: number;
 }
@@ -149,9 +237,9 @@ export interface AdminImportResult {
 export interface AdminHandlerOptions {
   /** Logical board name/slug reported by `/admin/health`. */
   board?: string;
-  /** Authenticated admin actor recorded in audit journal entries (e.g. redaction). */
+  /** Authenticated admin actor recorded in `admin_audit` entries (e.g. redaction). */
   actor?: string;
-  /** Per-board blob store for best-effort R2 deletion on message redaction. */
+  /** Per-board blob store for best-effort R2 deletion on message redaction and GC. */
   blobs?: BlobStore | null;
   /** Worker-level binding availability reported by `/admin/health`. */
   bindings?: {
@@ -248,12 +336,26 @@ interface ParsedGrantImport {
   };
 }
 
+interface ParsedAttachmentImport {
+  type: "attachment";
+  data: {
+    id: string;
+    name: string;
+    type: string;
+    size: number;
+    sha256: string | null;
+    uploaded_by: string | null;
+    created_at: string;
+  };
+}
+
 type ParsedImportRecord =
   | ParsedChannelImport
   | ParsedMessageImport
   | ParsedTaskImport
   | ParsedSchemaImport
-  | ParsedGrantImport;
+  | ParsedGrantImport
+  | ParsedAttachmentImport;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -324,10 +426,16 @@ function ensureDeadLettersTable(storage: Storage): void {
   }
 }
 
+function ensureAdminAuditTable(storage: Storage): void {
+  for (const ddl of ADMIN_AUDIT_DDL) {
+    storage.sql.exec(ddl);
+  }
+}
+
 /**
  * Records a dead-letter entry in the board's SQLite store synchronously inside a
- * transaction. Usable by sync, schedule, and watcher failure paths as well as
- * `POST /admin/dead-letters`.
+ * transaction. Throws `409 conflict` on duplicate `id`. Usable by sync, schedule,
+ * and watcher failure paths as well as `POST /admin/dead-letters`.
  */
 export function recordDeadLetter(
   storage: Storage,
@@ -386,6 +494,12 @@ export function recordDeadLetter(
 
   return storage.transactionSync(() => {
     ensureDeadLettersTable(storage);
+    const existing = storage.sql
+      .exec("SELECT 1 FROM dead_letters WHERE id = ?", id)
+      .toArray();
+    if (existing.length > 0) {
+      throw new HttpError(409, "conflict", `dead letter already exists: ${id}`);
+    }
     storage.sql.exec(
       `INSERT INTO dead_letters (id, source, target, payload, error, attempts, status, last_attempt_at, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -413,40 +527,58 @@ export function recordDeadLetter(
   });
 }
 
-function validateRetentionMs(value: unknown, field: string): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+function validateRetentionMs(
+  value: unknown,
+  field: string,
+  nowMs: number,
+): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    value > MAX_RETENTION_MS ||
+    nowMs - value < 0
+  ) {
     throw new HttpError(
       400,
       "invalid_request",
-      `${field} must be a non-negative number`,
+      `${field} must be between 0 and ${Math.min(MAX_RETENTION_MS, Math.max(0, nowMs))} ms`,
     );
   }
   return value;
 }
 
 /**
- * Prunes expired upload tickets, old acknowledged inbox events, old acknowledged
- * watcher matches, and old completed/retried dead letters inside one synchronous
- * storage transaction.
+ * Prunes expired upload tickets (and deletes any orphaned R2 blobs outside the
+ * SQLite transaction), old acknowledged inbox events, old acknowledged watcher
+ * matches, and old completed/retried dead letters.
  */
-export function runRetentionGc(
+export async function runRetentionGc(
   storage: Storage,
   options: RetentionGcOptions = {},
-): RetentionGcResult {
+): Promise<RetentionGcResult> {
   const nowMs = options.nowMs ?? Date.now();
+  if (!Number.isFinite(nowMs) || nowMs < 0) {
+    throw new HttpError(400, "invalid_request", "invalid clock timestamp");
+  }
   const inboxRetentionMs =
     options.inboxRetentionMs !== undefined
-      ? validateRetentionMs(options.inboxRetentionMs, "inboxRetentionMs")
+      ? validateRetentionMs(options.inboxRetentionMs, "inboxRetentionMs", nowMs)
       : DEFAULT_INBOX_RETENTION_MS;
   const watcherRetentionMs =
     options.watcherRetentionMs !== undefined
-      ? validateRetentionMs(options.watcherRetentionMs, "watcherRetentionMs")
+      ? validateRetentionMs(
+          options.watcherRetentionMs,
+          "watcherRetentionMs",
+          nowMs,
+        )
       : DEFAULT_WATCHER_RETENTION_MS;
   const deadLetterRetentionMs =
     options.deadLetterRetentionMs !== undefined
       ? validateRetentionMs(
           options.deadLetterRetentionMs,
           "deadLetterRetentionMs",
+          nowMs,
         )
       : DEFAULT_DEAD_LETTER_RETENTION_MS;
 
@@ -457,16 +589,27 @@ export function runRetentionGc(
     nowMs - deadLetterRetentionMs,
   ).toISOString();
 
-  return storage.transactionSync(() => {
+  const { result, orphanTicketIds } = storage.transactionSync(() => {
     let uploadTickets = 0;
+    const orphanIds: string[] = [];
     if (tableExists(storage, "upload_tickets")) {
-      uploadTickets = countRows(
-        storage,
-        "upload_tickets",
-        "expires_at <= ?",
-        nowIso,
-      );
+      const expiredRows = storage.sql
+        .exec("SELECT id FROM upload_tickets WHERE expires_at <= ?", nowIso)
+        .toArray();
+      uploadTickets = expiredRows.length;
       if (uploadTickets > 0) {
+        const hasAttachments = tableExists(storage, "attachments");
+        for (const row of expiredRows) {
+          const ticketId = String(row.id);
+          const isFinalized =
+            hasAttachments &&
+            storage.sql
+              .exec("SELECT 1 FROM attachments WHERE id = ? LIMIT 1", ticketId)
+              .toArray().length > 0;
+          if (!isFinalized) {
+            orphanIds.push(ticketId);
+          }
+        }
         storage.sql.exec(
           "DELETE FROM upload_tickets WHERE expires_at <= ?",
           nowIso,
@@ -523,15 +666,31 @@ export function runRetentionGc(
     }
 
     return {
-      ok: true as const,
-      pruned: {
-        uploadTickets,
-        inboxEvents,
-        watcherMatches,
-        deadLetters,
+      result: {
+        ok: true as const,
+        pruned: {
+          uploadTickets,
+          inboxEvents,
+          watcherMatches,
+          deadLetters,
+        },
       },
+      orphanTicketIds: orphanIds,
     };
   });
+
+  // Best-effort cleanup of R2 blobs for expired unfinalized upload tickets outside tx.
+  if (
+    orphanTicketIds.length > 0 &&
+    options.blobs !== undefined &&
+    options.blobs !== null
+  ) {
+    for (const ticketId of orphanTicketIds) {
+      await options.blobs.delete(dataKey(ticketId)).catch(() => {});
+    }
+  }
+
+  return result;
 }
 
 async function readBoundedText(
@@ -581,6 +740,15 @@ async function readOptionalJsonObject(
   }
   const trimmed = read.text.trim();
   if (trimmed.length === 0) return {};
+  const rawContentType = request.headers.get("content-type");
+  const mime = rawContentType?.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (mime !== "application/json") {
+    throw new HttpError(
+      415,
+      "unsupported_media_type",
+      "JSON admin control endpoints require content-type: application/json",
+    );
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed) as unknown;
@@ -601,13 +769,13 @@ async function readOptionalJsonObject(
   return parsed;
 }
 
+function invalidImport(line: number, detail: string): HttpError {
+  return new HttpError(400, "invalid_request", `line ${line}: ${detail}`);
+}
+
 function asNonEmptyString(value: unknown, field: string, line: number): string {
   if (typeof value !== "string" || value.length === 0) {
-    throw new HttpError(
-      400,
-      "invalid_ndjson",
-      `line ${line}: ${field} must be a non-empty string`,
-    );
+    throw invalidImport(line, `${field} must be a non-empty string`);
   }
   return value;
 }
@@ -619,22 +787,14 @@ function asNullableString(
 ): string | null {
   if (value === undefined || value === null) return null;
   if (typeof value !== "string") {
-    throw new HttpError(
-      400,
-      "invalid_ndjson",
-      `line ${line}: ${field} must be a string or null`,
-    );
+    throw invalidImport(line, `${field} must be a string or null`);
   }
   return value;
 }
 
 function asPositiveInt(value: unknown, field: string, line: number): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
-    throw new HttpError(
-      400,
-      "invalid_ndjson",
-      `line ${line}: ${field} must be a positive integer`,
-    );
+    throw invalidImport(line, `${field} must be a positive integer`);
   }
   return value;
 }
@@ -647,11 +807,7 @@ function asNonNegativeInt(
 ): number {
   if (value === undefined && defaultValue !== undefined) return defaultValue;
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-    throw new HttpError(
-      400,
-      "invalid_ndjson",
-      `line ${line}: ${field} must be a non-negative integer`,
-    );
+    throw invalidImport(line, `${field} must be a non-negative integer`);
   }
   return value;
 }
@@ -668,11 +824,25 @@ function asNullablePositiveInt(
 function asBit(value: unknown, field: string, line: number): number {
   if (value === undefined || value === 0 || value === false) return 0;
   if (value === 1 || value === true) return 1;
-  throw new HttpError(
-    400,
-    "invalid_ndjson",
-    `line ${line}: ${field} must be 0, 1, or boolean`,
-  );
+  throw invalidImport(line, `${field} must be 0, 1, or boolean`);
+}
+
+function parseJsonValue(
+  value: unknown,
+  field: string,
+  line: number,
+): { raw: string; parsed: unknown } {
+  if (typeof value === "string") {
+    try {
+      return { raw: value, parsed: JSON.parse(value) as unknown };
+    } catch {
+      throw invalidImport(line, `${field} must be valid JSON`);
+    }
+  }
+  if (value !== undefined) {
+    return { raw: JSON.stringify(value), parsed: value };
+  }
+  throw invalidImport(line, `${field} is required`);
 }
 
 function asJsonString(
@@ -681,42 +851,207 @@ function asJsonString(
   line: number,
   expectKind: "object" | "array" | "any",
 ): string {
-  let raw: string;
-  let parsed: unknown;
-  if (typeof value === "string") {
-    raw = value;
-    try {
-      parsed = JSON.parse(value) as unknown;
-    } catch {
-      throw new HttpError(
-        400,
-        "invalid_ndjson",
-        `line ${line}: ${field} must be valid JSON`,
-      );
-    }
-  } else if (value !== undefined) {
-    parsed = value;
-    raw = JSON.stringify(value);
-  } else {
-    throw new HttpError(
-      400,
-      "invalid_ndjson",
-      `line ${line}: ${field} is required`,
-    );
-  }
+  const { raw, parsed } = parseJsonValue(value, field, line);
   if (expectKind === "object" && !isPlainRecord(parsed)) {
-    throw new HttpError(
-      400,
-      "invalid_ndjson",
-      `line ${line}: ${field} must be a JSON object`,
-    );
+    throw invalidImport(line, `${field} must be a JSON object`);
   }
   if (expectKind === "array" && !Array.isArray(parsed)) {
-    throw new HttpError(
-      400,
-      "invalid_ndjson",
-      `line ${line}: ${field} must be a JSON array`,
+    throw invalidImport(line, `${field} must be a JSON array`);
+  }
+  return raw;
+}
+
+function validateMessageAuthor(value: unknown, line: number): string {
+  const { raw, parsed } = parseJsonValue(value, "data.author", line);
+  if (!isPlainRecord(parsed)) {
+    throw invalidImport(line, "data.author must be a JSON object");
+  }
+  const byRecord = parsed.by;
+  const viewRecord = parsed.view;
+  if (!isPlainRecord(byRecord)) {
+    throw invalidImport(line, "data.author.by must be an object");
+  }
+  if (
+    typeof byRecord.actor !== "string" ||
+    typeof byRecord.principal !== "string"
+  ) {
+    throw invalidImport(
+      line,
+      "data.author.by.actor and data.author.by.principal must be strings",
     );
+  }
+  if (byRecord.profile !== null && typeof byRecord.profile !== "string") {
+    throw invalidImport(line, "data.author.by.profile must be string or null");
+  }
+  if (viewRecord !== null && !isPlainRecord(viewRecord)) {
+    throw invalidImport(line, "data.author.view must be object or null");
+  }
+  return raw;
+}
+
+function validateMessageLabels(value: unknown, line: number): string {
+  const { raw, parsed } = parseJsonValue(value, "data.labels", line);
+  if (!isPlainRecord(parsed)) {
+    throw invalidImport(line, "data.labels must be a JSON object");
+  }
+  for (const [k, v] of Object.entries(parsed)) {
+    if (PROTO_KEYS.has(k) || typeof v !== "string") {
+      throw invalidImport(
+        line,
+        "data.labels must map safe keys to string values",
+      );
+    }
+  }
+  return raw;
+}
+
+function validateMessageReactions(value: unknown, line: number): string {
+  const { raw, parsed } = parseJsonValue(value, "data.reactions", line);
+  if (!isPlainRecord(parsed)) {
+    throw invalidImport(line, "data.reactions must be a JSON object");
+  }
+  for (const [k, v] of Object.entries(parsed)) {
+    if (
+      PROTO_KEYS.has(k) ||
+      !Array.isArray(v) ||
+      !v.every((entry) => typeof entry === "string")
+    ) {
+      throw invalidImport(
+        line,
+        "data.reactions must map safe keys to string arrays",
+      );
+    }
+  }
+  return raw;
+}
+
+function validateGrantPrincipals(value: unknown, line: number): string {
+  const { raw, parsed } = parseJsonValue(value, "data.principals", line);
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw invalidImport(line, "data.principals must be a non-empty JSON array");
+  }
+  for (const item of parsed) {
+    if (!isPlainRecord(item) || typeof item.kind !== "string") {
+      throw invalidImport(
+        line,
+        "data.principals entries must be objects with a string kind",
+      );
+    }
+    switch (item.kind) {
+      case "user":
+        if (typeof item.userId !== "string" || item.userId.length === 0) {
+          throw invalidImport(line, "user principal requires string userId");
+        }
+        break;
+      case "project":
+        if (
+          typeof item.projectId !== "string" ||
+          item.projectId.length === 0 ||
+          !Array.isArray(item.environments) ||
+          !item.environments.every((e) => typeof e === "string")
+        ) {
+          throw invalidImport(
+            line,
+            "project principal requires string projectId and string[] environments",
+          );
+        }
+        break;
+      case "github":
+        if (
+          typeof item.repository !== "string" ||
+          item.repository.length === 0
+        ) {
+          throw invalidImport(
+            line,
+            "github principal requires string repository",
+          );
+        }
+        break;
+      case "oidc":
+        if (
+          typeof item.issuer !== "string" ||
+          item.issuer.length === 0 ||
+          !isPlainRecord(item.claims)
+        ) {
+          throw invalidImport(
+            line,
+            "oidc principal requires string issuer and claims object",
+          );
+        }
+        break;
+      case "all-projects":
+        if (
+          !Array.isArray(item.environments) ||
+          !item.environments.every((e) => typeof e === "string")
+        ) {
+          throw invalidImport(
+            line,
+            "all-projects principal requires string[] environments",
+          );
+        }
+        break;
+      case "app":
+        if (typeof item.clientId !== "string" || item.clientId.length === 0) {
+          throw invalidImport(line, "app principal requires string clientId");
+        }
+        break;
+      case "all-users":
+      case "all-apps":
+      case "everyone":
+        break;
+      default:
+        throw invalidImport(
+          line,
+          `unsupported grant principal kind: ${JSON.stringify(item.kind)}`,
+        );
+    }
+  }
+  return raw;
+}
+
+function validateGrantCan(value: unknown, line: number): string {
+  const { raw, parsed } = parseJsonValue(value, "data.can", line);
+  if (!isPlainRecord(parsed)) {
+    throw invalidImport(line, "data.can must be a JSON object");
+  }
+  const entries = Object.entries(parsed);
+  if (entries.length === 0) {
+    throw invalidImport(
+      line,
+      "data.can must specify at least one channel pattern",
+    );
+  }
+  const normalized: Record<string, "all" | Permission[]> = {};
+  for (const [pattern, grant] of entries) {
+    if (PROTO_KEYS.has(pattern)) {
+      throw invalidImport(
+        line,
+        `invalid pattern key ${JSON.stringify(pattern)}`,
+      );
+    }
+    if (grant === "all") {
+      normalized[pattern] = "all";
+      continue;
+    }
+    if (
+      !Array.isArray(grant) ||
+      !grant.every(
+        (perm) => typeof perm === "string" && VALID_PERMISSIONS.has(perm),
+      )
+    ) {
+      throw invalidImport(
+        line,
+        `data.can[${JSON.stringify(pattern)}] must be "all" or an array of valid permissions`,
+      );
+    }
+    normalized[pattern] = grant as Permission[];
+  }
+  try {
+    compileAccess(normalized as Can);
+  } catch (error) {
+    const detail =
+      error instanceof Error ? error.message : "invalid grant access map";
+    throw invalidImport(line, `invalid data.can: ${detail}`);
   }
   return raw;
 }
@@ -729,25 +1064,16 @@ function parseImportLine(
   try {
     parsed = JSON.parse(rawLine) as unknown;
   } catch {
-    throw new HttpError(
-      400,
-      "invalid_ndjson",
-      `line ${lineNumber}: malformed JSON`,
-    );
+    throw invalidImport(lineNumber, "malformed JSON");
   }
   if (!isPlainRecord(parsed) || typeof parsed.type !== "string") {
-    throw new HttpError(
-      400,
-      "invalid_ndjson",
-      `line ${lineNumber}: record must be an object with a string type`,
+    throw invalidImport(
+      lineNumber,
+      "record must be an object with a string type",
     );
   }
   if (!isPlainRecord(parsed.data)) {
-    throw new HttpError(
-      400,
-      "invalid_ndjson",
-      `line ${lineNumber}: record data must be an object`,
-    );
+    throw invalidImport(lineNumber, "record data must be an object");
   }
   const d = parsed.data;
 
@@ -775,27 +1101,18 @@ function parseImportLine(
     case "message": {
       const deleted = asBit(d.deleted, "data.deleted", lineNumber);
       if (typeof d.text !== "string") {
-        throw new HttpError(
-          400,
-          "invalid_ndjson",
-          `line ${lineNumber}: data.text must be a string`,
-        );
+        throw invalidImport(lineNumber, "data.text must be a string");
       }
       const attachments: ParsedMessageAttachmentImport[] = [];
       if (d.attachments !== undefined) {
         if (!Array.isArray(d.attachments)) {
-          throw new HttpError(
-            400,
-            "invalid_ndjson",
-            `line ${lineNumber}: data.attachments must be an array`,
-          );
+          throw invalidImport(lineNumber, "data.attachments must be an array");
         }
         for (const item of d.attachments) {
           if (!isPlainRecord(item)) {
-            throw new HttpError(
-              400,
-              "invalid_ndjson",
-              `line ${lineNumber}: data.attachments entries must be objects`,
+            throw invalidImport(
+              lineNumber,
+              "data.attachments entries must be objects",
             );
           }
           attachments.push({
@@ -822,10 +1139,9 @@ function parseImportLine(
       const linkAttachments: string[] = [];
       if (d.link_attachments !== undefined) {
         if (!Array.isArray(d.link_attachments)) {
-          throw new HttpError(
-            400,
-            "invalid_ndjson",
-            `line ${lineNumber}: data.link_attachments must be an array`,
+          throw invalidImport(
+            lineNumber,
+            "data.link_attachments must be an array",
           );
         }
         for (const item of d.link_attachments) {
@@ -848,27 +1164,20 @@ function parseImportLine(
           parent: asNullablePositiveInt(d.parent, "data.parent", lineNumber),
           after: asNullablePositiveInt(d.after, "data.after", lineNumber),
           client: asNullableString(d.client, "data.client", lineNumber),
-          author: asJsonString(d.author, "data.author", lineNumber, "object"),
+          author: validateMessageAuthor(d.author, lineNumber),
           text: deleted === 1 ? "" : d.text,
           labels:
             deleted === 1
               ? "{}"
-              : asJsonString(
-                  d.labels ?? "{}",
-                  "data.labels",
-                  lineNumber,
-                  "object",
-                ),
+              : validateMessageLabels(d.labels ?? "{}", lineNumber),
           reactions:
             deleted === 1
               ? "{}"
-              : asJsonString(
-                  d.reactions ?? "{}",
-                  "data.reactions",
-                  lineNumber,
-                  "object",
-                ),
-          origin: asNullableString(d.origin, "data.origin", lineNumber),
+              : validateMessageReactions(d.reactions ?? "{}", lineNumber),
+          origin:
+            deleted === 1
+              ? null
+              : asNullableString(d.origin, "data.origin", lineNumber),
           from_key: asNullableString(d.from_key, "data.from_key", lineNumber),
           no_sync: asBit(d.no_sync, "data.no_sync", lineNumber),
           version: asPositiveInt(d.version ?? 1, "data.version", lineNumber),
@@ -894,11 +1203,7 @@ function parseImportLine(
       const needs: number[] = [];
       if (d.needs !== undefined) {
         if (!Array.isArray(d.needs)) {
-          throw new HttpError(
-            400,
-            "invalid_ndjson",
-            `line ${lineNumber}: data.needs must be an array`,
-          );
+          throw invalidImport(lineNumber, "data.needs must be an array");
         }
         for (const item of d.needs) {
           needs.push(asPositiveInt(item, "data.needs[]", lineNumber));
@@ -936,13 +1241,28 @@ function parseImportLine(
         },
       };
     }
-    case "schema":
+    case "schema": {
+      const id = asNonEmptyString(d.id, "data.id", lineNumber);
+      const name = asNonEmptyString(d.name, "data.name", lineNumber);
+      const version = asPositiveInt(d.version, "data.version", lineNumber);
+      if (id !== `${name}@${version}`) {
+        throw invalidImport(
+          lineNumber,
+          `schema id ${JSON.stringify(id)} must match "${name}@${version}"`,
+        );
+      }
+      if (isBuiltInSchemaName(name)) {
+        throw invalidImport(
+          lineNumber,
+          `schema name ${JSON.stringify(name)} is reserved by a built-in schema`,
+        );
+      }
       return {
         type: "schema",
         data: {
-          id: asNonEmptyString(d.id, "data.id", lineNumber),
-          name: asNonEmptyString(d.name, "data.name", lineNumber),
-          version: asPositiveInt(d.version, "data.version", lineNumber),
+          id,
+          name,
+          version,
           description: asNullableString(
             d.description,
             "data.description",
@@ -957,27 +1277,43 @@ function parseImportLine(
           ),
         },
       };
+    }
     case "grant":
       return {
         type: "grant",
         data: {
           id: asPositiveInt(d.id, "data.id", lineNumber),
-          principals: asJsonString(
-            d.principals,
-            "data.principals",
-            lineNumber,
-            "array",
-          ),
-          can: asJsonString(d.can, "data.can", lineNumber, "object"),
+          principals: validateGrantPrincipals(d.principals, lineNumber),
+          can: validateGrantCan(d.can, lineNumber),
           by: asNullableString(d.by, "data.by", lineNumber),
           at: asNullableString(d.at, "data.at", lineNumber),
         },
       };
+    case "attachment":
+      return {
+        type: "attachment",
+        data: {
+          id: asNonEmptyString(d.id, "data.id", lineNumber),
+          name: asNonEmptyString(d.name, "data.name", lineNumber),
+          type: asNonEmptyString(d.type, "data.type", lineNumber),
+          size: asNonNegativeInt(d.size, "data.size", lineNumber),
+          sha256: asNullableString(d.sha256, "data.sha256", lineNumber),
+          uploaded_by: asNullableString(
+            d.uploaded_by,
+            "data.uploaded_by",
+            lineNumber,
+          ),
+          created_at: asNonEmptyString(
+            d.created_at,
+            "data.created_at",
+            lineNumber,
+          ),
+        },
+      };
     default:
-      throw new HttpError(
-        400,
-        "invalid_ndjson",
-        `line ${lineNumber}: unsupported record type ${JSON.stringify(parsed.type)}`,
+      throw invalidImport(
+        lineNumber,
+        `unsupported record type ${JSON.stringify(parsed.type)}`,
       );
   }
 }
@@ -1179,9 +1515,11 @@ async function handleCreateDeadLetter(
 async function handleRetryDeadLetter(
   storage: Storage,
   rawId: string,
+  request: Request,
   options: AdminHandlerOptions,
 ): Promise<Response> {
   initSchema(storage);
+  await readOptionalJsonObject(request);
   let id: string;
   try {
     id = decodeURIComponent(rawId);
@@ -1308,245 +1646,473 @@ async function handleRetryDeadLetter(
   return jsonResponse({ ok: true, deadLetter: completed });
 }
 
-function handleExport(storage: Storage): Response {
+type ExportStage =
+  | "channels"
+  | "messages"
+  | "tasks"
+  | "schemas"
+  | "grants"
+  | "attachments"
+  | "done";
+
+function handleExport(storage: Storage, headOnly = false): Response {
   initSchema(storage);
-  const lines = storage.transactionSync(() => {
-    const out: string[] = [];
+  const headers = {
+    ...ADMIN_HEADERS,
+    "content-type": "application/x-ndjson; charset=utf-8",
+  };
+  if (headOnly) {
+    return new Response(null, { status: 200, headers });
+  }
 
-    const channelRows = storage.sql
-      .exec(
-        "SELECT path, messages, threads, last_index FROM channels ORDER BY path ASC",
-      )
-      .toArray();
-    for (const row of channelRows) {
-      out.push(
-        JSON.stringify({
-          type: "channel",
-          data: {
-            path: String(row.path),
-            messages: Number(row.messages),
-            threads: Number(row.threads),
-            last_index: Number(row.last_index),
-          },
-        }),
-      );
-    }
+  const encoder = new TextEncoder();
+  const hasMessageAttachments = tableExists(storage, "message_attachments");
+  const hasMessageLinks = tableExists(storage, "message_links");
+  const hasMessageLinkAttachments = tableExists(
+    storage,
+    "message_link_attachments",
+  );
+  const hasTaskNeeds = tableExists(storage, "task_needs");
+  const hasSchemas = tableExists(storage, "schemas");
+  const hasGrants = tableExists(storage, "grants");
+  const hasAttachments = tableExists(storage, "attachments");
 
-    const attachmentsByMsg = new Map<
-      number,
-      Array<{ position: number; attachment_id: string; data: string }>
-    >();
-    if (tableExists(storage, "message_attachments")) {
-      const attRows = storage.sql
-        .exec(
-          `SELECT message_id, position, attachment_id, data
-           FROM message_attachments
-           ORDER BY message_id ASC, position ASC`,
-        )
-        .toArray();
-      for (const row of attRows) {
-        const msgId = Number(row.message_id);
-        let list = attachmentsByMsg.get(msgId);
-        if (list === undefined) {
-          list = [];
-          attachmentsByMsg.set(msgId, list);
+  let stage: ExportStage = "channels";
+  let lastStringCursor: string | null = null;
+  let lastNumericCursor = 0;
+
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      while (stage !== "done") {
+        const lines: string[] = [];
+
+        if (stage === "channels") {
+          const rows =
+            lastStringCursor === null
+              ? storage.sql
+                  .exec(
+                    "SELECT path, messages, threads, last_index FROM channels ORDER BY path ASC LIMIT ?",
+                    EXPORT_PAGE_SIZE,
+                  )
+                  .toArray()
+              : storage.sql
+                  .exec(
+                    "SELECT path, messages, threads, last_index FROM channels WHERE path > ? ORDER BY path ASC LIMIT ?",
+                    lastStringCursor,
+                    EXPORT_PAGE_SIZE,
+                  )
+                  .toArray();
+          for (const row of rows) {
+            const path = String(row.path);
+            lastStringCursor = path;
+            lines.push(
+              JSON.stringify({
+                type: "channel",
+                data: {
+                  path,
+                  messages: Number(row.messages),
+                  threads: Number(row.threads),
+                  last_index: Number(row.last_index),
+                },
+              }),
+            );
+          }
+          if (rows.length < EXPORT_PAGE_SIZE) {
+            stage = "messages";
+            lastNumericCursor = 0;
+          }
+        } else if (stage === "messages") {
+          const rows = storage.sql
+            .exec(
+              `SELECT id, channel, thread, parent, after, client, author, text, labels, reactions,
+                      origin, from_key, no_sync, version, revision, deleted, edited_at, created_at
+               FROM messages
+               WHERE id > ?
+               ORDER BY id ASC
+               LIMIT ?`,
+              lastNumericCursor,
+              EXPORT_PAGE_SIZE,
+            )
+            .toArray();
+          if (rows.length > 0) {
+            const minId = Number(rows[0]!.id);
+            const maxId = Number(rows[rows.length - 1]!.id);
+            lastNumericCursor = maxId;
+
+            const attachmentsByMsg = new Map<
+              number,
+              Array<{ position: number; attachment_id: string; data: string }>
+            >();
+            if (hasMessageAttachments) {
+              for (const row of storage.sql
+                .exec(
+                  `SELECT message_id, position, attachment_id, data
+                   FROM message_attachments
+                   WHERE message_id BETWEEN ? AND ?
+                   ORDER BY message_id ASC, position ASC`,
+                  minId,
+                  maxId,
+                )
+                .toArray()) {
+                const msgId = Number(row.message_id);
+                let list = attachmentsByMsg.get(msgId);
+                if (list === undefined) {
+                  list = [];
+                  attachmentsByMsg.set(msgId, list);
+                }
+                list.push({
+                  position: Number(row.position),
+                  attachment_id: String(row.attachment_id),
+                  data: String(row.data),
+                });
+              }
+            }
+
+            const linksByMsg = new Map<number, string>();
+            if (hasMessageLinks) {
+              for (const row of storage.sql
+                .exec(
+                  "SELECT message_id, links FROM message_links WHERE message_id BETWEEN ? AND ?",
+                  minId,
+                  maxId,
+                )
+                .toArray()) {
+                linksByMsg.set(Number(row.message_id), String(row.links));
+              }
+            }
+
+            const linkAttsByMsg = new Map<number, string[]>();
+            if (hasMessageLinkAttachments) {
+              for (const row of storage.sql
+                .exec(
+                  `SELECT message_id, attachment_id
+                   FROM message_link_attachments
+                   WHERE message_id BETWEEN ? AND ?
+                   ORDER BY message_id ASC, attachment_id ASC`,
+                  minId,
+                  maxId,
+                )
+                .toArray()) {
+                const msgId = Number(row.message_id);
+                let list = linkAttsByMsg.get(msgId);
+                if (list === undefined) {
+                  list = [];
+                  linkAttsByMsg.set(msgId, list);
+                }
+                list.push(String(row.attachment_id));
+              }
+            }
+
+            for (const row of rows) {
+              const id = Number(row.id);
+              const deleted = Number(row.deleted) === 1;
+              const attachments = deleted
+                ? []
+                : (attachmentsByMsg.get(id) ?? []);
+              const links = deleted ? null : (linksByMsg.get(id) ?? null);
+              const linkAttachments = deleted
+                ? []
+                : (linkAttsByMsg.get(id) ?? []);
+              lines.push(
+                JSON.stringify({
+                  type: "message",
+                  data: {
+                    id,
+                    channel: String(row.channel),
+                    thread: Number(row.thread),
+                    parent: row.parent === null ? null : Number(row.parent),
+                    after: row.after === null ? null : Number(row.after),
+                    client: row.client === null ? null : String(row.client),
+                    author: String(row.author),
+                    text: deleted ? "" : String(row.text),
+                    labels: deleted ? "{}" : String(row.labels),
+                    reactions: deleted ? "{}" : String(row.reactions),
+                    origin:
+                      deleted || row.origin === null
+                        ? null
+                        : String(row.origin),
+                    from_key:
+                      row.from_key === null ? null : String(row.from_key),
+                    no_sync: Number(row.no_sync),
+                    version: Number(row.version),
+                    revision: Number(row.revision),
+                    deleted: deleted ? 1 : 0,
+                    edited_at:
+                      row.edited_at === null ? null : String(row.edited_at),
+                    created_at: String(row.created_at),
+                    ...(attachments.length > 0 ? { attachments } : {}),
+                    ...(links !== null ? { links } : {}),
+                    ...(linkAttachments.length > 0
+                      ? { link_attachments: linkAttachments }
+                      : {}),
+                  },
+                }),
+              );
+            }
+          }
+          if (rows.length < EXPORT_PAGE_SIZE) {
+            stage = "tasks";
+            lastNumericCursor = 0;
+          }
+        } else if (stage === "tasks") {
+          const rows = storage.sql
+            .exec(
+              `SELECT message_id, state, epoch, claim_token, claim_until, claim_holder,
+                      assignee, needs_human, data
+               FROM task_state
+               WHERE message_id > ?
+               ORDER BY message_id ASC
+               LIMIT ?`,
+              lastNumericCursor,
+              EXPORT_PAGE_SIZE,
+            )
+            .toArray();
+          if (rows.length > 0) {
+            const minId = Number(rows[0]!.message_id);
+            const maxId = Number(rows[rows.length - 1]!.message_id);
+            lastNumericCursor = maxId;
+
+            const needsByTask = new Map<number, number[]>();
+            if (hasTaskNeeds) {
+              for (const row of storage.sql
+                .exec(
+                  `SELECT message_id, needs_id
+                   FROM task_needs
+                   WHERE message_id BETWEEN ? AND ?
+                   ORDER BY message_id ASC, needs_id ASC`,
+                  minId,
+                  maxId,
+                )
+                .toArray()) {
+                const msgId = Number(row.message_id);
+                let list = needsByTask.get(msgId);
+                if (list === undefined) {
+                  list = [];
+                  needsByTask.set(msgId, list);
+                }
+                list.push(Number(row.needs_id));
+              }
+            }
+
+            for (const row of rows) {
+              const messageId = Number(row.message_id);
+              const needs = needsByTask.get(messageId) ?? [];
+              lines.push(
+                JSON.stringify({
+                  type: "task",
+                  data: {
+                    message_id: messageId,
+                    state: String(row.state),
+                    epoch: Number(row.epoch),
+                    claim_token:
+                      row.claim_token === null ? null : String(row.claim_token),
+                    claim_until:
+                      row.claim_until === null ? null : String(row.claim_until),
+                    claim_holder:
+                      row.claim_holder === null
+                        ? null
+                        : String(row.claim_holder),
+                    assignee:
+                      row.assignee === null ? null : String(row.assignee),
+                    needs_human: Number(row.needs_human),
+                    data: String(row.data),
+                    ...(needs.length > 0 ? { needs } : {}),
+                  },
+                }),
+              );
+            }
+          }
+          if (rows.length < EXPORT_PAGE_SIZE) {
+            stage = hasSchemas
+              ? "schemas"
+              : hasGrants
+                ? "grants"
+                : hasAttachments
+                  ? "attachments"
+                  : "done";
+            lastStringCursor = null;
+            lastNumericCursor = 0;
+          }
+        } else if (stage === "schemas") {
+          const rows =
+            lastStringCursor === null
+              ? storage.sql
+                  .exec(
+                    `SELECT id, name, version, description, schema, by, created_at
+                     FROM schemas
+                     ORDER BY id ASC
+                     LIMIT ?`,
+                    EXPORT_PAGE_SIZE,
+                  )
+                  .toArray()
+              : storage.sql
+                  .exec(
+                    `SELECT id, name, version, description, schema, by, created_at
+                     FROM schemas
+                     WHERE id > ?
+                     ORDER BY id ASC
+                     LIMIT ?`,
+                    lastStringCursor,
+                    EXPORT_PAGE_SIZE,
+                  )
+                  .toArray();
+          for (const row of rows) {
+            const id = String(row.id);
+            lastStringCursor = id;
+            lines.push(
+              JSON.stringify({
+                type: "schema",
+                data: {
+                  id,
+                  name: String(row.name),
+                  version: Number(row.version),
+                  description:
+                    row.description === null ? null : String(row.description),
+                  schema: String(row.schema),
+                  by: String(row.by),
+                  created_at: String(row.created_at),
+                },
+              }),
+            );
+          }
+          if (rows.length < EXPORT_PAGE_SIZE) {
+            stage = hasGrants
+              ? "grants"
+              : hasAttachments
+                ? "attachments"
+                : "done";
+            lastStringCursor = null;
+            lastNumericCursor = 0;
+          }
+        } else if (stage === "grants") {
+          const rows = storage.sql
+            .exec(
+              `SELECT id, principals, can, by, at
+               FROM grants
+               WHERE id > ?
+               ORDER BY id ASC
+               LIMIT ?`,
+              lastNumericCursor,
+              EXPORT_PAGE_SIZE,
+            )
+            .toArray();
+          for (const row of rows) {
+            const id = Number(row.id);
+            lastNumericCursor = id;
+            lines.push(
+              JSON.stringify({
+                type: "grant",
+                data: {
+                  id,
+                  principals: String(row.principals),
+                  can: String(row.can),
+                  by: row.by === null ? null : String(row.by),
+                  at: row.at === null ? null : String(row.at),
+                },
+              }),
+            );
+          }
+          if (rows.length < EXPORT_PAGE_SIZE) {
+            stage = hasAttachments ? "attachments" : "done";
+            lastStringCursor = null;
+          }
+        } else if (stage === "attachments") {
+          const rows =
+            lastStringCursor === null
+              ? storage.sql
+                  .exec(
+                    `SELECT id, name, type, size, sha256, uploaded_by, created_at
+                     FROM attachments
+                     ORDER BY id ASC
+                     LIMIT ?`,
+                    EXPORT_PAGE_SIZE,
+                  )
+                  .toArray()
+              : storage.sql
+                  .exec(
+                    `SELECT id, name, type, size, sha256, uploaded_by, created_at
+                     FROM attachments
+                     WHERE id > ?
+                     ORDER BY id ASC
+                     LIMIT ?`,
+                    lastStringCursor,
+                    EXPORT_PAGE_SIZE,
+                  )
+                  .toArray();
+          for (const row of rows) {
+            const id = String(row.id);
+            lastStringCursor = id;
+            lines.push(
+              JSON.stringify({
+                type: "attachment",
+                data: {
+                  id,
+                  name: String(row.name),
+                  type: String(row.type),
+                  size: Number(row.size),
+                  sha256: row.sha256 === null ? null : String(row.sha256),
+                  uploaded_by:
+                    row.uploaded_by === null ? null : String(row.uploaded_by),
+                  created_at: String(row.created_at),
+                },
+              }),
+            );
+          }
+          if (rows.length < EXPORT_PAGE_SIZE) {
+            stage = "done";
+          }
         }
-        list.push({
-          position: Number(row.position),
-          attachment_id: String(row.attachment_id),
-          data: String(row.data),
-        });
-      }
-    }
 
-    const linksByMsg = new Map<number, string>();
-    if (tableExists(storage, "message_links")) {
-      const linkRows = storage.sql
-        .exec("SELECT message_id, links FROM message_links")
-        .toArray();
-      for (const row of linkRows) {
-        linksByMsg.set(Number(row.message_id), String(row.links));
-      }
-    }
-
-    const linkAttsByMsg = new Map<number, string[]>();
-    if (tableExists(storage, "message_link_attachments")) {
-      const linkAttRows = storage.sql
-        .exec(
-          "SELECT message_id, attachment_id FROM message_link_attachments ORDER BY message_id ASC, attachment_id ASC",
-        )
-        .toArray();
-      for (const row of linkAttRows) {
-        const msgId = Number(row.message_id);
-        let list = linkAttsByMsg.get(msgId);
-        if (list === undefined) {
-          list = [];
-          linkAttsByMsg.set(msgId, list);
+        if (lines.length > 0) {
+          controller.enqueue(encoder.encode(`${lines.join("\n")}\n`));
+          return;
         }
-        list.push(String(row.attachment_id));
       }
-    }
-
-    const messageRows = storage.sql
-      .exec(
-        `SELECT id, channel, thread, parent, after, client, author, text, labels, reactions,
-                origin, from_key, no_sync, version, revision, deleted, edited_at, created_at
-         FROM messages
-         ORDER BY id ASC`,
-      )
-      .toArray();
-    for (const row of messageRows) {
-      const id = Number(row.id);
-      const deleted = Number(row.deleted) === 1;
-      const attachments = deleted ? [] : (attachmentsByMsg.get(id) ?? []);
-      const links = deleted ? null : (linksByMsg.get(id) ?? null);
-      const linkAttachments = deleted ? [] : (linkAttsByMsg.get(id) ?? []);
-      out.push(
-        JSON.stringify({
-          type: "message",
-          data: {
-            id,
-            channel: String(row.channel),
-            thread: Number(row.thread),
-            parent: row.parent === null ? null : Number(row.parent),
-            after: row.after === null ? null : Number(row.after),
-            client: row.client === null ? null : String(row.client),
-            author: String(row.author),
-            text: deleted ? "" : String(row.text),
-            labels: deleted ? "{}" : String(row.labels),
-            reactions: deleted ? "{}" : String(row.reactions),
-            origin: row.origin === null ? null : String(row.origin),
-            from_key: row.from_key === null ? null : String(row.from_key),
-            no_sync: Number(row.no_sync),
-            version: Number(row.version),
-            revision: Number(row.revision),
-            deleted: deleted ? 1 : 0,
-            edited_at: row.edited_at === null ? null : String(row.edited_at),
-            created_at: String(row.created_at),
-            ...(attachments.length > 0 ? { attachments } : {}),
-            ...(links !== null ? { links } : {}),
-            ...(linkAttachments.length > 0
-              ? { link_attachments: linkAttachments }
-              : {}),
-          },
-        }),
-      );
-    }
-
-    const needsByTask = new Map<number, number[]>();
-    if (tableExists(storage, "task_needs")) {
-      const needRows = storage.sql
-        .exec(
-          "SELECT message_id, needs_id FROM task_needs ORDER BY message_id ASC, needs_id ASC",
-        )
-        .toArray();
-      for (const row of needRows) {
-        const msgId = Number(row.message_id);
-        let list = needsByTask.get(msgId);
-        if (list === undefined) {
-          list = [];
-          needsByTask.set(msgId, list);
-        }
-        list.push(Number(row.needs_id));
-      }
-    }
-
-    const taskRows = storage.sql
-      .exec(
-        `SELECT message_id, state, epoch, claim_token, claim_until, claim_holder,
-                assignee, needs_human, data
-         FROM task_state
-         ORDER BY message_id ASC`,
-      )
-      .toArray();
-    for (const row of taskRows) {
-      const messageId = Number(row.message_id);
-      const needs = needsByTask.get(messageId) ?? [];
-      out.push(
-        JSON.stringify({
-          type: "task",
-          data: {
-            message_id: messageId,
-            state: String(row.state),
-            epoch: Number(row.epoch),
-            claim_token:
-              row.claim_token === null ? null : String(row.claim_token),
-            claim_until:
-              row.claim_until === null ? null : String(row.claim_until),
-            claim_holder:
-              row.claim_holder === null ? null : String(row.claim_holder),
-            assignee: row.assignee === null ? null : String(row.assignee),
-            needs_human: Number(row.needs_human),
-            data: String(row.data),
-            ...(needs.length > 0 ? { needs } : {}),
-          },
-        }),
-      );
-    }
-
-    if (tableExists(storage, "schemas")) {
-      const schemaRows = storage.sql
-        .exec(
-          `SELECT id, name, version, description, schema, by, created_at
-           FROM schemas
-           ORDER BY name ASC, version ASC`,
-        )
-        .toArray();
-      for (const row of schemaRows) {
-        out.push(
-          JSON.stringify({
-            type: "schema",
-            data: {
-              id: String(row.id),
-              name: String(row.name),
-              version: Number(row.version),
-              description:
-                row.description === null ? null : String(row.description),
-              schema: String(row.schema),
-              by: String(row.by),
-              created_at: String(row.created_at),
-            },
-          }),
-        );
-      }
-    }
-
-    if (tableExists(storage, "grants")) {
-      const grantRows = storage.sql
-        .exec("SELECT id, principals, can, by, at FROM grants ORDER BY id ASC")
-        .toArray();
-      for (const row of grantRows) {
-        out.push(
-          JSON.stringify({
-            type: "grant",
-            data: {
-              id: Number(row.id),
-              principals: String(row.principals),
-              can: String(row.can),
-              by: row.by === null ? null : String(row.by),
-              at: row.at === null ? null : String(row.at),
-            },
-          }),
-        );
-      }
-    }
-
-    return out;
-  });
-
-  const payload = lines.length > 0 ? `${lines.join("\n")}\n` : "";
-  return new Response(payload, {
-    status: 200,
-    headers: {
-      ...ADMIN_HEADERS,
-      "content-type": "application/x-ndjson; charset=utf-8",
+      controller.close();
     },
   });
+
+  return new Response(stream, { status: 200, headers });
+}
+
+function hasOnlyUntouchedSeededGrants(storage: Storage): boolean {
+  const rows = storage.sql
+    .exec("SELECT id, principals, can, by, at FROM grants ORDER BY id ASC")
+    .toArray();
+  if (rows.length !== SEEDED_GRANT_SIGNATURES.size) return false;
+  for (const row of rows) {
+    const id = Number(row.id);
+    const seed = SEEDED_GRANT_SIGNATURES.get(id);
+    if (seed === undefined) return false;
+    if (row.by !== null || row.at !== null) return false;
+    if (String(row.principals) !== seed.principals) return false;
+    if (String(row.can) !== seed.can) return false;
+  }
+  const nextRow = storage.sql
+    .exec("SELECT value FROM grants_meta WHERE key = 'next_id'")
+    .toArray()[0];
+  if (nextRow !== undefined && Number(nextRow.value) > 4) return false;
+  return true;
+}
+
+function grantsMatchSeededDefaults(
+  grantRecords: readonly ParsedGrantImport[],
+): boolean {
+  if (grantRecords.length !== SEEDED_GRANT_SIGNATURES.size) return false;
+  for (const rec of grantRecords) {
+    const seed = SEEDED_GRANT_SIGNATURES.get(rec.data.id);
+    if (seed === undefined) return false;
+    if (rec.data.by !== null || rec.data.at !== null) return false;
+    if (rec.data.principals !== seed.principals) return false;
+    if (rec.data.can !== seed.can) return false;
+  }
+  return true;
 }
 
 async function handleImport(
   storage: Storage,
   request: Request,
+  url: URL,
 ): Promise<Response> {
   const rawContentType = request.headers.get("content-type");
   if (rawContentType !== null && rawContentType.trim().length > 0) {
@@ -1584,6 +2150,10 @@ async function handleImport(
     records.push(parseImportLine(trimmed, i + 1));
   }
 
+  const replaceGrantsParam = url.searchParams.get("replaceGrants");
+  const forceReplaceGrants =
+    replaceGrantsParam === "1" || replaceGrantsParam === "true";
+
   initSchema(storage);
 
   const result = storage.transactionSync((): AdminImportResult => {
@@ -1593,24 +2163,40 @@ async function handleImport(
       tasks: 0,
       schemas: 0,
       grants: 0,
+      attachments: 0,
     };
     let skipped = 0;
     let maxMessageId = 0;
     let maxGrantId = 0;
     let hasSchemas = false;
-    let hasGrants = false;
+    let hasAttachments = false;
+    const grantRecords: ParsedGrantImport[] = [];
+    const touchedChannels = new Set<string>();
 
     for (const rec of records) {
       if (rec.type === "schema") hasSchemas = true;
-      if (rec.type === "grant") hasGrants = true;
+      if (rec.type === "grant") grantRecords.push(rec);
+      if (rec.type === "attachment") hasAttachments = true;
     }
     if (hasSchemas) {
       storage.sql.exec(SCHEMAS_DDL);
     }
-    if (hasGrants) {
+    if (grantRecords.length > 0) {
       for (const ddl of GRANTS_DDL) {
         storage.sql.exec(ddl);
       }
+      // Replace untouched seeded default grants when the backup carries a different
+      // grant set (or when `?replaceGrants=1` is explicitly requested).
+      if (
+        forceReplaceGrants ||
+        (hasOnlyUntouchedSeededGrants(storage) &&
+          !grantsMatchSeededDefaults(grantRecords))
+      ) {
+        storage.sql.exec("DELETE FROM grants");
+      }
+    }
+    if (hasAttachments) {
+      storage.sql.exec(ATTACHMENTS_DDL);
     }
 
     for (const record of records) {
@@ -1703,6 +2289,7 @@ async function handleImport(
               );
             }
           }
+          touchedChannels.add(d.channel);
           imported.messages += 1;
           break;
         }
@@ -1791,7 +2378,57 @@ async function handleImport(
           imported.grants += 1;
           break;
         }
+        case "attachment": {
+          const d = record.data;
+          const exists =
+            storage.sql
+              .exec("SELECT 1 FROM attachments WHERE id = ?", d.id)
+              .toArray().length > 0;
+          if (exists) {
+            skipped += 1;
+            break;
+          }
+          storage.sql.exec(
+            `INSERT INTO attachments (id, name, type, size, sha256, uploaded_by, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            d.id,
+            d.name,
+            d.type,
+            d.size,
+            d.sha256,
+            d.uploaded_by,
+            d.created_at,
+          );
+          imported.attachments += 1;
+          break;
+        }
       }
+    }
+
+    // Reconcile/upsert channels counts for every channel touched by newly imported messages.
+    for (const channelPath of touchedChannels) {
+      const stats = storage.sql
+        .exec(
+          `SELECT COUNT(*) AS messages,
+                  COALESCE(SUM(CASE WHEN id = thread THEN 1 ELSE 0 END), 0) AS threads,
+                  COALESCE(MAX(id), 0) AS last_index
+           FROM messages
+           WHERE channel = ?`,
+          channelPath,
+        )
+        .toArray()[0];
+      storage.sql.exec(
+        `INSERT INTO channels (path, messages, threads, last_index)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(path) DO UPDATE SET
+           messages = excluded.messages,
+           threads = excluded.threads,
+           last_index = excluded.last_index`,
+        channelPath,
+        Number(stats?.messages ?? 0),
+        Number(stats?.threads ?? 0),
+        Number(stats?.last_index ?? 0),
+      );
     }
 
     // Advance ID counters so future allocations never collide with imported IDs.
@@ -1814,11 +2451,14 @@ async function handleImport(
         .toArray()[0];
       const currentNext = Number(nextRow?.value ?? 1);
       const requiredNext = maxGrantId + 1;
-      if (nextRow === undefined || requiredNext > currentNext) {
+      const nextValue = forceReplaceGrants
+        ? requiredNext
+        : Math.max(currentNext, requiredNext);
+      if (nextRow === undefined || nextValue !== currentNext) {
         storage.sql.exec(
           `INSERT INTO grants_meta (key, value) VALUES ('next_id', ?)
            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-          String(Math.max(currentNext, requiredNext)),
+          String(nextValue),
         );
       }
     }
@@ -1827,6 +2467,86 @@ async function handleImport(
   });
 
   return jsonResponse(result);
+}
+
+function scrubJournalPayloadForMessage(
+  rawPayload: string,
+  numericId: number,
+): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawPayload) as unknown;
+  } catch {
+    return null;
+  }
+  if (!isPlainRecord(parsed)) return null;
+  const targetsMessage =
+    parsed.id === numericId ||
+    parsed.message_id === numericId ||
+    parsed.id === String(numericId);
+  if (!targetsMessage) return null;
+
+  let changed = false;
+  const scrubbed: Record<string, unknown> = { ...parsed };
+  if (Object.hasOwn(scrubbed, "text") && scrubbed.text !== "") {
+    scrubbed.text = "";
+    changed = true;
+  }
+  if (Object.hasOwn(scrubbed, "labels")) {
+    scrubbed.labels = {};
+    changed = true;
+  }
+  if (Object.hasOwn(scrubbed, "origin")) {
+    scrubbed.origin = null;
+    changed = true;
+  }
+  if (Object.hasOwn(scrubbed, "result")) {
+    scrubbed.result = null;
+    changed = true;
+  }
+  if (Object.hasOwn(scrubbed, "reason")) {
+    scrubbed.reason = null;
+    changed = true;
+  }
+  if (Object.hasOwn(scrubbed, "attachments")) {
+    scrubbed.attachments = [];
+    changed = true;
+  }
+  if (Object.hasOwn(scrubbed, "links")) {
+    scrubbed.links = [];
+    changed = true;
+  }
+  return changed ? JSON.stringify(scrubbed) : null;
+}
+
+function collectPendingScheduleAttachmentIds(storage: Storage): Set<string> {
+  const ids = new Set<string>();
+  if (!tableExists(storage, "schedules")) return ids;
+  const rows = storage.sql
+    .exec("SELECT attachments FROM schedules WHERE next_ms IS NOT NULL")
+    .toArray();
+  for (const row of rows) {
+    if (typeof row.attachments !== "string") continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.attachments) as unknown;
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(parsed)) continue;
+    for (const item of parsed) {
+      if (typeof item === "string" && item.length > 0) {
+        ids.add(item);
+      } else if (
+        isPlainRecord(item) &&
+        typeof item.id === "string" &&
+        item.id.length > 0
+      ) {
+        ids.add(item.id);
+      }
+    }
+  }
+  return ids;
 }
 
 async function handleRedactMessage(
@@ -1864,6 +2584,7 @@ async function handleRedactMessage(
   const actor = options.actor ?? "admin";
 
   const redacted = storage.transactionSync(() => {
+    ensureAdminAuditTable(storage);
     const existing = storage.sql
       .exec("SELECT id, thread FROM messages WHERE id = ?", numericId)
       .toArray()[0];
@@ -1893,7 +2614,7 @@ async function handleRedactMessage(
 
     storage.sql.exec(
       `UPDATE messages
-       SET text = '', labels = '{}', reactions = '{}', deleted = 1,
+       SET text = '', labels = '{}', reactions = '{}', origin = NULL, deleted = 1,
            version = version + 1, revision = revision + 1
        WHERE id = ?`,
       numericId,
@@ -1912,9 +2633,66 @@ async function handleRedactMessage(
       numericId,
     );
 
-    // Only delete R2 blobs that are no longer referenced by any other message.
+    // Scrub plaintext fields from existing journal rows targeting this message.
+    if (tableExists(storage, "journal")) {
+      const candidateRows = storage.sql
+        .exec(
+          "SELECT seq, payload FROM journal WHERE payload LIKE ?",
+          `%${numericId}%`,
+        )
+        .toArray();
+      for (const row of candidateRows) {
+        const scrubbed = scrubJournalPayloadForMessage(
+          String(row.payload),
+          numericId,
+        );
+        if (scrubbed !== null) {
+          storage.sql.exec(
+            "UPDATE journal SET payload = ? WHERE seq = ?",
+            scrubbed,
+            Number(row.seq),
+          );
+        }
+      }
+    }
+
+    // Scrub sensitive plaintext fields from task_state.data if this message is a task.
+    if (tableExists(storage, "task_state")) {
+      const taskRow = storage.sql
+        .exec("SELECT data FROM task_state WHERE message_id = ?", numericId)
+        .toArray()[0];
+      if (taskRow !== undefined && typeof taskRow.data === "string") {
+        try {
+          const parsedData = JSON.parse(taskRow.data) as unknown;
+          if (isPlainRecord(parsedData)) {
+            const cleaned: Record<string, unknown> = { ...parsedData };
+            let mutated = false;
+            for (const key of SENSITIVE_TASK_DATA_KEYS) {
+              if (Object.hasOwn(cleaned, key)) {
+                delete cleaned[key];
+                mutated = true;
+              }
+            }
+            if (mutated) {
+              storage.sql.exec(
+                "UPDATE task_state SET data = ? WHERE message_id = ?",
+                JSON.stringify(cleaned),
+                numericId,
+              );
+            }
+          }
+        } catch {
+          // Leave malformed task_state.data untouched rather than throwing.
+        }
+      }
+    }
+
+    // Only delete attachments/blobs not referenced by another message OR pending schedule.
+    const scheduledAttachmentIds = collectPendingScheduleAttachmentIds(storage);
+    const hasAttachmentsTable = tableExists(storage, "attachments");
     const orphanAttachmentIds: string[] = [];
     for (const attId of attachmentIds) {
+      if (scheduledAttachmentIds.has(attId)) continue;
       const stillInDirect =
         storage.sql
           .exec(
@@ -1931,26 +2709,19 @@ async function handleRedactMessage(
           .toArray().length > 0;
       if (!stillInDirect && !stillInLinks) {
         orphanAttachmentIds.push(attId);
+        if (hasAttachmentsTable) {
+          storage.sql.exec("DELETE FROM attachments WHERE id = ?", attId);
+        }
       }
     }
 
-    // Allocate journal sequence and append audit entry atomically.
+    // Record audit entry in dedicated admin_audit table (keeping public journal protocol-pure).
     storage.sql.exec(
-      "INSERT OR IGNORE INTO counters (key, value) VALUES ('journal', 0)",
-    );
-    storage.sql.exec(
-      "UPDATE counters SET value = value + 1 WHERE key = 'journal'",
-    );
-    const seqRow = storage.sql
-      .exec("SELECT value FROM counters WHERE key = 'journal'")
-      .toArray()[0];
-    const seq = Number(seqRow?.value ?? 1);
-    storage.sql.exec(
-      `INSERT INTO journal (seq, type, actor, payload, created_at)
+      `INSERT INTO admin_audit (action, actor, target, detail, created_at)
        VALUES (?, ?, ?, ?, ?)`,
-      seq,
       "message.redacted",
       actor,
+      String(numericId),
       JSON.stringify({
         id: numericId,
         thread: Number(existing.thread),
@@ -1988,6 +2759,7 @@ async function handleGc(
   const body = await readOptionalJsonObject(request);
   const gcOptions: RetentionGcOptions = {
     ...(options.now ? { nowMs: options.now() } : {}),
+    ...(options.blobs !== undefined ? { blobs: options.blobs } : {}),
     ...(body.inboxRetentionMs !== undefined
       ? { inboxRetentionMs: body.inboxRetentionMs as number }
       : {}),
@@ -1998,7 +2770,7 @@ async function handleGc(
       ? { deadLetterRetentionMs: body.deadLetterRetentionMs as number }
       : {}),
   };
-  const result = runRetentionGc(storage, gcOptions);
+  const result = await runRetentionGc(storage, gcOptions);
   return jsonResponse(result);
 }
 
@@ -2013,7 +2785,7 @@ function normalizeAdminPath(pathname: string): string {
 
 /**
  * Durable Object core handler for `/admin/*` (and internal `/__admin/*`)
- * operational endpoints: health, dead letters, NDJSON export/import,
+ * operational endpoints: health, dead letters, streaming NDJSON export/import,
  * irreversible message redaction, and retention garbage collection.
  */
 export async function handleAdminRequest(
@@ -2064,7 +2836,12 @@ export async function handleAdminRequest(
           { allow: "POST" },
         );
       }
-      return await handleRetryDeadLetter(storage, retryMatch[1]!, options);
+      return await handleRetryDeadLetter(
+        storage,
+        retryMatch[1]!,
+        request,
+        options,
+      );
     }
 
     if (subpath === "/export") {
@@ -2076,10 +2853,7 @@ export async function handleAdminRequest(
           { allow: "GET, HEAD" },
         );
       }
-      const res = handleExport(storage);
-      return method === "HEAD"
-        ? new Response(null, { status: res.status, headers: res.headers })
-        : res;
+      return handleExport(storage, method === "HEAD");
     }
 
     if (subpath === "/import") {
@@ -2091,7 +2865,7 @@ export async function handleAdminRequest(
           { allow: "POST" },
         );
       }
-      return await handleImport(storage, request);
+      return await handleImport(storage, request, url);
     }
 
     const redactMatch = MESSAGE_REDACT_ROUTE.exec(subpath);

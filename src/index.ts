@@ -34,9 +34,11 @@ export {
 } from "./directory/schema.ts";
 export type { DirectorySchema } from "./directory/schema.ts";
 export {
+  ADMIN_CONTROL_BYTES_MAX,
   ADMIN_IMPORT_BYTES_MAX,
   DO_STORAGE_LIMIT_BYTES,
   handleAdminRequest,
+  MAX_RETENTION_MS,
   recordDeadLetter,
   runRetentionGc,
 } from "./admin/admin.ts";

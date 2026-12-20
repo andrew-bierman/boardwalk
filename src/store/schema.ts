@@ -211,6 +211,17 @@ const TABLES: readonly string[] = [
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS dead_letters_status_created ON dead_letters (status, created_at)`,
+
+  // Operator audit log for admin actions (redactions, etc.) kept separate from the protocol event journal.
+  `CREATE TABLE IF NOT EXISTS admin_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,
+    actor TEXT,
+    target TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS admin_audit_created ON admin_audit (created_at)`,
 ];
 
 interface SchemaMigration {
