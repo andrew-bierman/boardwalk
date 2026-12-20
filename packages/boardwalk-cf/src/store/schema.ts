@@ -222,6 +222,27 @@ const TABLES: readonly string[] = [
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS admin_audit_created ON admin_audit (created_at)`,
+
+  // Syncs the board runs itself. A row exists only while it can receive events.
+  `CREATE TABLE IF NOT EXISTS managed_syncs (
+    id TEXT PRIMARY KEY,
+    channel TEXT NOT NULL,
+    source TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reason TEXT,
+    by_actor TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    slack_app TEXT,
+    slack_workspace TEXT,
+    slack_channel TEXT,
+    slack_name TEXT,
+    connector TEXT,
+    service TEXT,
+    raw INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE INDEX IF NOT EXISTS managed_syncs_channel ON managed_syncs (channel)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS managed_syncs_connector ON managed_syncs (connector) WHERE connector IS NOT NULL`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS managed_syncs_slack ON managed_syncs (slack_app, slack_workspace, slack_channel) WHERE slack_app IS NOT NULL`,
 ];
 
 interface SchemaMigration {

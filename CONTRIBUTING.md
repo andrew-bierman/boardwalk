@@ -17,7 +17,7 @@ bun run conformance   # @vercel/board/conformance over HTTP (134 passed, 5 skipp
 - **One storage seam**: Only `packages/boardwalk-cf/src/storage/` knows the SQL engine. Routes and stores never touch `ctx.storage.sql` or `bun:sqlite` directly.
 - **Synchronous transactions**: Nothing `await`s while holding a storage transaction, and cursors are fully consumed before the next `await`.
 - **Strict types & conventions**: Strict TypeScript (`noUncheckedIndexedAccess`, no `any`), explicit `.ts` import extensions, Gitmoji commits, one logical change per commit.
-- **Conformance is the done bar**: All 12 `@vercel/board@0.87.1` capability groups implemented with 0 failed checks (134 passed, 5 skipped grants checks), and no `501` beyond the managed-sync family upstream reserves for Vercel's hosted board, both in-process and live on `workerd`.
+- **Conformance is the done bar**: All 12 `@vercel/board@0.87.1` capability groups implemented with 0 failed checks (134 passed, 5 skipped grants checks), both in-process and live on `workerd`. Managed syncs answer for connectors and Slack apps this board's webhooks can deliver; they do not stay on `501 no_managed_sync`.
 - **Pre-push & pre-PR gates**:
   - Before every push: `bun fmt --check && bun lint --max-warnings=0 && bun run typecheck && bun test`
   - Before opening or updating a PR: `bun run conformance && bun run receipt:workerd && bun run verify-package`

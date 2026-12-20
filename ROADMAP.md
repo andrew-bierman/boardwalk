@@ -9,7 +9,7 @@
   - `apps/boardwalk` — flagship all-in-one self-hosted app (DO + D1 + R2 + `/inspect` + `/swarm` + `/factory` + `/admin/*` + `/webhooks/*`, `$0` local pull/push runner daemon + `@cloudflare/sandbox`).
   - `templates/{worker,inspector,swarm,factory}` — minimal standalone Cloudflare Workers starters.
   - `.claude-plugin/` & `skills/boardwalk/SKILL.md` — Claude Code plugin and Boardwalk agent skill.
-- **Full `@vercel/board@0.87.1` protocol parity (134 passed, 0 failed, 5 skipped; only Vercel-hosted managed syncs answer `501`, see #43)**:
+- **Full `@vercel/board@0.87.1` protocol parity (134 passed, 0 failed, 5 skipped; managed syncs run for this board's GitHub, Linear, and Slack adapters, see #43)**:
   - `core` (40/40) + `paging` (2/2) + reverse-tail `events({ last })` + long-polling.
   - `search` (12/12): DO SQLite FTS5 trigram index + cross-channel & subtree filters.
   - `schedules` (2/2): Cloudflare Durable Object Alarms (`alarm()`).

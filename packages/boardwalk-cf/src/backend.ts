@@ -28,6 +28,11 @@ import { createGrantsRoutes } from "./routes/grants.ts";
 import { createTasksRoutes } from "./routes/tasks.ts";
 import { createWatchersRoutes } from "./routes/watchers.ts";
 import { createSyncRoutes } from "./routes/sync.ts";
+import {
+  createManagedSyncRoutes,
+  type ManagedCatalog,
+} from "./routes/managed-sync.ts";
+import { ManagedSyncStore } from "./store/managed-sync-store.ts";
 import { createTypingTracker } from "./routes/typing.ts";
 import { createWaiters, type Waiters } from "./events/waiters.ts";
 
@@ -113,11 +118,6 @@ const FAMILIES: readonly {
       "follows",
     ],
   },
-  {
-    code: "no_managed_sync",
-    message: "this board keeps no managed syncs",
-    methods: ["createSync", "syncs", "removeSync"],
-  },
 ];
 
 /** The methods the route modules implement; everything else in the table above is refused. */
@@ -170,6 +170,9 @@ const IMPLEMENTED: ReadonlySet<Method> = new Set<Method>([
   "register",
   "matches",
   "ack",
+  "createSync",
+  "syncs",
+  "removeSync",
   "syncImport",
   "syncReceipt",
   "syncThread",
@@ -228,6 +231,13 @@ export interface BackendOptions {
   blobs?: BlobStore | null;
   /** Optional public base URL used to form direct upload ticket URLs. */
   uploadBaseUrl?: string;
+  /**
+   * Connectors and Slack apps this board can deliver. An empty catalog still
+   * answers `createSync` / `syncs` / `removeSync`: unknown connectors are
+   * `404 connector_not_found`, and an unconfigured Slack app is
+   * `400 slack_app_not_configured`.
+   */
+  managed?: ManagedCatalog;
 }
 
 /** Backend extended with the alarm/schedule firing hook invoked by Durable Object alarms. */
@@ -349,6 +359,11 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
     resolveAttachments: attachmentsRoutes.resolveAttachments,
     resolveLinks: attachmentsRoutes.resolveLinks,
   });
+  const managedRoutes = createManagedSyncRoutes(
+    store,
+    new ManagedSyncStore(storage),
+    options.managed,
+  );
   const schemasRoutes = createSchemasRoutes(schemasStore);
 
   const refused = Object.fromEntries(
@@ -379,6 +394,7 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
     ...tasks,
     ...watchers,
     ...syncRoutes,
+    ...managedRoutes,
     ...typingTracker.routes,
     ...schemasRoutes,
     grants: grantsRoutes.grants,
