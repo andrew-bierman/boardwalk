@@ -8,8 +8,9 @@
  * error comes back a real `HttpError`, so Board's exact status codes (the 409
  * race family, the 404s, the 503 backoffs, the declared 501s) survive a
  * transport that would otherwise flatten them into opaque failures. `trust`
- * stays unset (the template owns the auth story), `bind` is a no-op on the
- * proxy, and `routes` stays empty.
+ * stays unset (the template owns the auth story), `bind` captures the board
+ * binding so `discovery()` projects its `sync` entries, and `routes` stays
+ * empty.
  *
  * `transport` is the seam the tests inject: a transport backed by the DO core's
  * own handler over the shim store runs the whole proxy in-process.
@@ -79,24 +80,32 @@ const isBackendAnswer = (value: unknown): value is BackendAnswer => {
     return false;
   }
   const record = value as Record<string, unknown>;
-  if (record.ok === true) return true;
+  if (record.ok === true) return Object.hasOwn(record, "output");
   if (record.ok !== false) return false;
   return (
     typeof record.status === "number" &&
+    Number.isInteger(record.status) &&
+    record.status >= 400 &&
+    record.status <= 599 &&
     typeof record.code === "string" &&
     typeof record.message === "string" &&
     (record.hint === undefined || typeof record.hint === "string") &&
-    (record.retryAfter === undefined || typeof record.retryAfter === "number")
+    (record.retryAfter === undefined ||
+      (typeof record.retryAfter === "number" &&
+        Number.isFinite(record.retryAfter) &&
+        record.retryAfter >= 0))
   );
 };
 
-const transportError = (response: Response, detail: string): HttpError => {
-  const status = response.status >= 400 ? response.status : 502;
-  return new HttpError(
-    status,
-    "do_transport_error",
-    `Durable Object returned an unexpected response (HTTP ${response.status}): ${detail}`,
-  );
+const isAbortError = (error: unknown, signal: AbortSignal): boolean =>
+  signal.aborted ||
+  (signal.reason !== undefined && error === signal.reason) ||
+  (error instanceof Error && error.name === "AbortError");
+
+const transportError = (response: Response, message: string): HttpError => {
+  const status =
+    response.status >= 400 && response.status <= 599 ? response.status : 502;
+  return new HttpError(status, "do_transport_error", message);
 };
 
 /** The default transport: POST `{ method, caller, input }` JSON to the DO stub. */
@@ -108,27 +117,37 @@ const fetchTransport =
       caller: serializeCaller(caller),
       input,
     } satisfies BackendRequest);
-    const response = await binding.get(id).fetch(DO_ROUTE + method, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body,
-      signal,
-    });
-    const text = await response.text();
+    let response: Response;
+    let text: string;
+    try {
+      response = await binding.get(id).fetch(DO_ROUTE + method, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+        signal,
+      });
+      text = await response.text();
+    } catch (error) {
+      if (isAbortError(error, signal)) throw error;
+      throw new HttpError(
+        502,
+        "do_transport_error",
+        "Durable Object transport request failed",
+      );
+    }
     let decoded: unknown;
     try {
       decoded = JSON.parse(text);
     } catch {
-      const snippet = text.replace(/\s+/g, " ").trim().slice(0, 200);
       throw transportError(
         response,
-        snippet.length > 0 ? snippet : "empty non-JSON body",
+        "Durable Object returned a non-JSON response",
       );
     }
-    if (!isBackendAnswer(decoded)) {
+    if (!isBackendAnswer(decoded) || (decoded.ok && !response.ok)) {
       throw transportError(
         response,
-        "response JSON is missing a valid backend answer envelope",
+        "Durable Object returned a malformed response",
       );
     }
     return decoded;
@@ -163,6 +182,8 @@ export function cf(binding: CfBinding, options: CfOptions): Backend {
   const id = binding.idFromName(name);
   const transport = options.transport ?? fetchTransport(binding, id);
 
+  let bound: BoardBinding | null = null;
+
   const table = Object.fromEntries(
     METHODS.map((method) => [
       method,
@@ -170,17 +191,33 @@ export function cf(binding: CfBinding, options: CfOptions): Backend {
         caller: Caller,
         input: unknown,
         signal: AbortSignal,
-      ): Promise<unknown> =>
-        reconstitute(await transport(method, caller, input, signal)),
+      ): Promise<unknown> => {
+        const output = reconstitute(
+          await transport(method, caller, input, signal),
+        );
+        if (
+          method === "discovery" &&
+          bound !== null &&
+          bound.sync.length > 0 &&
+          typeof output === "object" &&
+          output !== null &&
+          !Array.isArray(output)
+        ) {
+          return {
+            ...output,
+            sync: bound.sync.map((entry) => ({ ...entry })),
+          };
+        }
+        return output;
+      },
     ]),
   ) as ProtocolMethods;
 
   return {
     routes: [],
     keeps: true,
-    bind(_boardBinding: BoardBinding) {
-      // cf() proxies every protocol method to the Durable Object; the DO owns
-      // its own backend instance, so the Worker proxy keeps no local binding.
+    bind(boardBinding: BoardBinding) {
+      bound = boardBinding;
     },
     ...table,
   } satisfies Backend;
