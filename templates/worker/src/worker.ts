@@ -4,7 +4,7 @@
 //
 // The package's own source while running in-repo tests/receipts. Once
 // installed from npm, replace this relative import with:
-//   import { createBoardWorker, type BoardWorkerEnv } from "board-cloudflare";
+//   import { createBoardWorker, type BoardWorkerEnv } from "boardwalk-cf";
 import { createBoardWorker, type BoardWorkerEnv } from "../../../src/index.ts";
 
 export type WorkerEnv = BoardWorkerEnv;

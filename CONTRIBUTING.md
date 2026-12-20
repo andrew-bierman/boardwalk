@@ -1,4 +1,4 @@
-# Contributing to board-cloudflare
+# Contributing to Boardwalk (`boardwalk-cf`)
 
 ## Setup
 

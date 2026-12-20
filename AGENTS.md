@@ -4,7 +4,7 @@ Instructions for coding agents working in this repository.
 
 ## What this is
 
-`board-cloudflare` — an npm package exporting `cf()` (`board-cloudflare`) and `BoardBackendDO` (`board-cloudflare/do`): a [Vercel Board](https://github.com/vercel/board) `Backend` whose storage is Cloudflare Workers + SQLite Durable Objects, one DO per board. Board is the protocol skin; the Durable Object is the source of truth. The implementation plan lives in `docs/plans/`.
+`boardwalk-cf` (Boardwalk) — an npm package exporting `cf()` (`boardwalk-cf`) and `BoardBackendDO` (`boardwalk-cf/do`): a [Vercel Board](https://github.com/vercel/board) `Backend` whose storage is Cloudflare Workers + SQLite Durable Objects (via Drizzle ORM), one DO per board, with an optional thin D1 multi-board directory. Board is the protocol skin; the Durable Object is the source of truth. The implementation plan lives in `docs/plans/`.
 
 ## Commands
 

@@ -73,7 +73,7 @@ export interface CfOptions {
 }
 
 /** The DO route each request posts to; the path names the method for the logs. */
-const DO_ROUTE = "https://board-cloudflare.do/";
+const DO_ROUTE = "https://boardwalk-cf.do/";
 
 const isBackendAnswer = (value: unknown): value is BackendAnswer => {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {

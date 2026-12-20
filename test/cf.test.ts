@@ -153,7 +153,7 @@ describe("cf() default fetchTransport", () => {
     const call = calls[0];
     expect(call).toBeDefined();
     expect(call?.id).toEqual({ doName: "alpha" });
-    expect(call?.url).toBe("https://board-cloudflare.do/post");
+    expect(call?.url).toBe("https://boardwalk-cf.do/post");
     expect(call?.method).toBe("POST");
     expect(call?.headers).toEqual({ "content-type": "application/json" });
     expect(call?.signal).toBe(controller.signal);
@@ -400,6 +400,7 @@ const makeTestBinding = (
     linkOf: async () => null,
     typing: async () => [],
     accessNow: async () => null,
+    actorAccess: async () => null,
     explain: async () => {
       throw new HttpError(501, "no_grants", "no grants");
     },

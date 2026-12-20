@@ -8,7 +8,7 @@
 //
 // The Durable Object class wrangler needs exported from the main module.
 // Once installed from npm, replace this relative import with:
-//   import { BoardBackendDO } from "board-cloudflare/do";
+//   import { BoardBackendDO } from "boardwalk-cf/do";
 import { BoardBackendDO } from "../../../src/do/board-do.ts";
 import { createWorkerHandler, type WorkerEnv } from "./worker.ts";
 

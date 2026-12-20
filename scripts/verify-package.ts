@@ -51,8 +51,7 @@ type PackResultEntry = {
 };
 
 const resolveTempBase = (): string =>
-  process.env.TMPDIR?.trim() ||
-  join(homedir(), ".cache", "board-cloudflare", "tmp");
+  process.env.TMPDIR?.trim() || join(homedir(), ".cache", "boardwalk", "tmp");
 
 const packDryRunPaths = (cwd: string, tempBase: string): string[] => {
   const result = Bun.spawnSync(["npm", "pack", "--dry-run", "--json"], {

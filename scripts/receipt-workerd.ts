@@ -218,8 +218,7 @@ const run = async (): Promise<void> => {
   }
   const base = `http://127.0.0.1:${port}`;
   const tempBase =
-    process.env.TMPDIR?.trim() ||
-    join(homedir(), ".cache", "board-cloudflare", "tmp");
+    process.env.TMPDIR?.trim() || join(homedir(), ".cache", "boardwalk", "tmp");
   mkdirSync(tempBase, { recursive: true });
   const scratchDir = mkdtempSync(join(tempBase, "workerd-receipt-"));
   let proc: Proc | null = null;
@@ -910,7 +909,7 @@ const run = async (): Promise<void> => {
   }
 
   const receipt = {
-    backend: "board-cloudflare",
+    backend: "boardwalk-cf",
     suite: "scripts/receipt-workerd.ts",
     startedAt,
     finishedAt: new Date().toISOString(),
@@ -927,6 +926,6 @@ const run = async (): Promise<void> => {
 };
 
 run().catch((error: unknown) => {
-  console.error("board-cloudflare workerd receipt crashed:", error);
+  console.error("boardwalk-cf workerd receipt crashed:", error);
   process.exit(1);
 });
