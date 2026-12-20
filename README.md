@@ -120,17 +120,15 @@ Route by path prefix (for example `/boards/:name/*`), subdomain (`<name>.example
 const BOARD_ROUTE = /^\/boards\/([a-z0-9][a-z0-9-]{0,62})(\/.*)?$/;
 
 export default {
-  fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env): Promise<Response> {
     const parsed = new URL(request.url);
     const match = BOARD_ROUTE.exec(parsed.pathname);
     if (!match) return new Response("not found", { status: 404 });
 
     const name = match[1]!;
-    const strippedPath = match[2] || "/";
-    const forwarded = new Request(
-      new URL(strippedPath + parsed.search, parsed.origin),
-      request,
-    );
+    const forwardedUrl = new URL(request.url);
+    forwardedUrl.pathname = match[2] || "/";
+    const forwarded = new Request(forwardedUrl, request);
 
     const team = board({
       backend: cf(env.BOARD, { name }),
@@ -208,10 +206,10 @@ Because each board maps to one Durable Object, the event `journal` is append-onl
 
 - **Monitor and shard early**: Watch per-DO storage in Cloudflare Durable Objects analytics (or inspect `ctx.storage.sql.databaseSize` from an admin diagnostic route) and shard teams or projects across separate board names (`cf(env.BOARD, { name })`) before approaching the 1 GB free / 10 GB paid ceiling.
 - **Keep payloads bounded**: Payloads exceeding `8 MiB - 128 KiB` are rejected with a typed refusal before touching SQLite; store large binary artifacts outside the board (for example in R2) and post references instead.
-- **Recovering from `SQLITE_FULL`**: At the per-DO ceiling, writes fail with `SQLITE_FULL` while **reads and deletes keep working**:
+- **Recovering from `SQLITE_FULL`**: At the per-DO ceiling, writes fail with `SQLITE_FULL` in Worker/DO logs (surfaced to HTTP callers as `500 internal`), while Board read routes — and low-level SQLite `DELETE` or `ctx.storage.deleteAll()` calls, not tombstoned Board message deletes which are SQLite writes — keep working:
   1. Cut new writes over to a fresh board name (for example `cf(env.BOARD, { name: "team-v2" })`) to unblock callers immediately.
   2. Read and export active threads, messages, or tasks from the full board over normal Board read routes.
-  3. If you hit the 1 GB free-tier limit, upgrading to Workers Paid raises the per-DO cap to 10 GB. Otherwise keep traffic on the new board DO — protocol message deletes write tombstones rather than reclaiming full history, so a new board name starts with an empty SQLite database while the old DO can be retired once archived.
+  3. If you hit the 1 GB free-tier limit, upgrading to Workers Paid raises the per-DO cap to 10 GB. Otherwise keep traffic on the new board DO — a new board name starts with an empty SQLite database, and you can retire the old DO (for example via `ctx.storage.deleteAll()`) once archived.
 
 ## Development
 

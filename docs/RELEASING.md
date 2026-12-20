@@ -139,7 +139,7 @@ If headless automation lacks permission to merge PRs, push tags to `origin`, or 
 
    ```bash
    gh pr list --state open
-   gh pr merge <pr-number> --merge --auto --delete-branch
+   gh pr merge <pr-number> --merge --delete-branch
    ```
 
 2. **Sync `main`** from a clean checkout.
