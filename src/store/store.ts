@@ -1,3 +1,4 @@
+import { asc, eq, gt, sql } from "drizzle-orm";
 import type {
   ChannelView,
   MessageView,
@@ -39,6 +40,14 @@ import {
   type Tx,
 } from "./commit.ts";
 import { initSchema } from "./schema.ts";
+import {
+  channels as channelsTable,
+  journal as journalTable,
+  mentionedActors as mentionedActorsTable,
+  messages as messagesTable,
+  taskBatches as taskBatchesTable,
+} from "./drizzle-schema.ts";
+import { createBoardDb, type BoardDrizzleDb } from "../storage/drizzle.ts";
 import type { SqlRow, SqlValue, Storage } from "../storage/interface.ts";
 
 const TASK_LABEL = "board.task";
@@ -223,6 +232,7 @@ function decodeStoredAuthor(value: SqlValue): AuthorBlob | null {
  */
 export class BoardStore {
   private readonly now: () => string;
+  private readonly db: BoardDrizzleDb;
   private readonly commitListeners = new Set<CommitListener>();
 
   constructor(
@@ -230,6 +240,7 @@ export class BoardStore {
     options: BoardStoreOptions = {},
   ) {
     this.now = options.now ?? (() => new Date().toISOString());
+    this.db = createBoardDb(storage);
     initSchema(storage);
   }
 
@@ -1446,18 +1457,22 @@ export class BoardStore {
   }
 
   channelView(path: string): ChannelView | null {
-    const row = this.storage.sql
-      .exec(
-        "SELECT path, messages, threads, last_index FROM channels WHERE path = ?",
-        path,
-      )
-      .toArray()[0];
+    const row = this.db
+      .select({
+        path: channelsTable.path,
+        messages: channelsTable.messages,
+        threads: channelsTable.threads,
+        lastIndex: channelsTable.lastIndex,
+      })
+      .from(channelsTable)
+      .where(eq(channelsTable.path, path))
+      .get();
     if (!row) return null;
     return {
-      path: String(row.path),
-      messages: Number(row.messages),
-      threads: Number(row.threads),
-      lastIndex: Number(row.last_index),
+      path: row.path,
+      messages: row.messages,
+      threads: row.threads,
+      lastIndex: row.lastIndex,
     };
   }
 
@@ -1508,25 +1523,30 @@ export class BoardStore {
   }
 
   findByClient(clientId: string): ReadResult<MessageView> {
-    const row = this.storage.sql
-      .exec(
-        "SELECT id FROM messages WHERE client = ? ORDER BY id LIMIT 1",
-        clientId,
-      )
-      .toArray()[0];
+    const row = this.db
+      .select({ id: messagesTable.id })
+      .from(messagesTable)
+      .where(eq(messagesTable.client, clientId))
+      .orderBy(asc(messagesTable.id))
+      .limit(1)
+      .get();
     if (!row) return { ok: false, code: "not_found" };
-    return this.readMessage(this.reader(), Number(row.id));
+    return this.readMessage(this.reader(), row.id);
   }
 
   findBatch(id: string): ReadResult<BatchRecord> {
-    const row = this.storage.sql
-      .exec(
-        "SELECT principal, actor, request, task_ids FROM task_batches WHERE id = ?",
-        id,
-      )
-      .toArray()[0];
+    const row = this.db
+      .select({
+        principal: taskBatchesTable.principal,
+        actor: taskBatchesTable.actor,
+        request: taskBatchesTable.request,
+        taskIds: taskBatchesTable.taskIds,
+      })
+      .from(taskBatchesTable)
+      .where(eq(taskBatchesTable.id, id))
+      .get();
     if (!row) return { ok: false, code: "not_found" };
-    const taskIds = JSON.parse(String(row.task_ids)) as number[];
+    const taskIds = JSON.parse(row.taskIds) as number[];
     const read = this.reader();
     const tasks: MessageView[] = [];
     for (const taskId of taskIds) {
@@ -1537,9 +1557,9 @@ export class BoardStore {
     return {
       ok: true,
       value: {
-        principal: String(row.principal),
-        actor: String(row.actor),
-        request: row.request === null ? null : String(row.request),
+        principal: row.principal,
+        actor: row.actor,
+        request: row.request,
         tasks,
       },
     };
@@ -1686,12 +1706,19 @@ export class BoardStore {
   /** Records platform users mentioned in an import so actors() knows them. */
   recordMentionedActors(channel: string, authors: readonly AuthorBlob[]): void {
     for (const author of authors) {
-      this.storage.sql.exec(
-        "INSERT INTO mentioned_actors (actor_id, channel, author) VALUES (?, ?, ?) ON CONFLICT(actor_id, channel) DO UPDATE SET author = excluded.author",
-        author.by.actor,
-        channel,
-        JSON.stringify(author),
-      );
+      const encoded = JSON.stringify(author);
+      this.db
+        .insert(mentionedActorsTable)
+        .values({
+          actorId: author.by.actor,
+          channel,
+          author: encoded,
+        })
+        .onConflictDoUpdate({
+          target: [mentionedActorsTable.actorId, mentionedActorsTable.channel],
+          set: { author: encoded },
+        })
+        .run();
     }
   }
 
@@ -1885,32 +1912,36 @@ export class BoardStore {
   // ── journal ─────────────────────────────────────────────────────────────
 
   eventsAfter(after: number, limit?: number): JournalEntry[] {
-    const rows = this.storage.sql
-      .exec(
-        "SELECT seq, type, actor, payload, created_at FROM journal WHERE seq > ? ORDER BY seq LIMIT ?",
-        after,
-        clampLimit(limit),
-      )
-      .toArray();
+    const rows = this.db
+      .select({
+        seq: journalTable.seq,
+        type: journalTable.type,
+        actor: journalTable.actor,
+        payload: journalTable.payload,
+        createdAt: journalTable.createdAt,
+      })
+      .from(journalTable)
+      .where(gt(journalTable.seq, after))
+      .orderBy(asc(journalTable.seq))
+      .limit(clampLimit(limit))
+      .all();
     return rows.map((row) => {
-      const payload = decodeStoredJson(row.payload ?? null);
+      const payload = decodeStoredJson(row.payload);
       return {
-        seq: Number(row.seq),
-        type: String(row.type),
-        actor:
-          row.actor === null || row.actor === undefined
-            ? null
-            : String(row.actor),
+        seq: row.seq,
+        type: row.type,
+        actor: row.actor,
         payload: (payload ?? null) as JsonValue,
-        createdAt: String(row.created_at),
+        createdAt: row.createdAt,
       };
     });
   }
 
   journalHead(): number {
-    const row = this.storage.sql
-      .exec("SELECT MAX(seq) AS head FROM journal")
-      .toArray()[0];
+    const row = this.db
+      .select({ head: sql<number | null>`MAX(${journalTable.seq})` })
+      .from(journalTable)
+      .get();
     return row?.head === null || row?.head === undefined ? 0 : Number(row.head);
   }
 
@@ -1922,7 +1953,10 @@ export class BoardStore {
   }
 
   private run<C, T>(input: CommitInput<C, T>): CommitOutcome<C, T> {
-    const outcome = commit(this.storage, input, { now: this.now });
+    const outcome = commit(this.storage, input, {
+      now: this.now,
+      db: this.db,
+    });
     if (outcome.ok && outcome.journal.length > 0)
       this.wakeListeners(outcome.journal);
     return outcome;

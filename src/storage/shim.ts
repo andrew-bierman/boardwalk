@@ -1,5 +1,12 @@
 import { Database } from "bun:sqlite";
-import type { Sql, SqlCursor, SqlRow, SqlValue, Storage } from "./interface.ts";
+import {
+  createSqlCursor,
+  type Sql,
+  type SqlCursor,
+  type SqlRow,
+  type SqlValue,
+  type Storage,
+} from "./interface.ts";
 
 type Prepared = ReturnType<Database["prepare"]>;
 
@@ -15,9 +22,28 @@ function isThenable(value: unknown): boolean {
   );
 }
 
+/** Maps positional SQLite rows into column-keyed records using the statement's column names. */
+function rowsFromValues(
+  columnNames: readonly string[],
+  rawRows: readonly SqlValue[][],
+): SqlRow[] {
+  if (columnNames.length === 0 || rawRows.length === 0) return [];
+  const rows: SqlRow[] = new Array<SqlRow>(rawRows.length);
+  for (let r = 0; r < rawRows.length; r++) {
+    const raw = rawRows[r]!;
+    const record: SqlRow = {};
+    for (let c = 0; c < columnNames.length; c++) {
+      record[columnNames[c]!] = raw[c] ?? null;
+    }
+    rows[r] = record;
+  }
+  return rows;
+}
+
 /**
  * The local leg of the storage seam: bun:sqlite behind the same exec and
- * transactionSync surface the Durable Object's ctx.storage presents in workerd.
+ * transactionSync surface the Durable Object's ctx.storage presents in workerd,
+ * including `raw()` and cursor iteration for `drizzle-orm/durable-sqlite`.
  *
  * The transaction is synchronous-only, and that is enforced, not documented: a
  * callback that returns a thenable rolls the transaction back and is refused.
@@ -41,8 +67,31 @@ export class ShimStorage implements Storage {
           statement = this.db.prepare(query);
           this.statements.set(query, statement);
         }
-        const rows = statement.all(...bindings) as SqlRow[];
-        return { toArray: () => rows };
+        const rawRows = statement.values(...bindings) as SqlValue[][];
+        const columnNames = statement.columnNames;
+        let cachedRows: SqlRow[] | null = null;
+        const getRows = (): SqlRow[] => {
+          if (cachedRows === null) {
+            cachedRows = rowsFromValues(columnNames, rawRows);
+          }
+          return cachedRows;
+        };
+        let index = 0;
+        return {
+          toArray: () => getRows(),
+          raw: () => ({
+            toArray: () => rawRows,
+            [Symbol.iterator]: () => rawRows[Symbol.iterator](),
+          }),
+          next: (): IteratorResult<SqlRow> => {
+            const rows = getRows();
+            if (index < rows.length) {
+              return { value: rows[index++]!, done: false };
+            }
+            return { value: undefined, done: true };
+          },
+          [Symbol.iterator]: () => getRows()[Symbol.iterator](),
+        };
       },
     };
   }
@@ -87,3 +136,5 @@ export class ShimStorage implements Storage {
     }
   }
 }
+
+export { createSqlCursor };

@@ -1,12 +1,17 @@
+import { eq, sql } from "drizzle-orm";
 import type { JsonValue } from "../model/types.ts";
+import { createBoardDb, type BoardDrizzleDb } from "../storage/drizzle.ts";
 import type { SqlRow, SqlValue, Storage } from "../storage/interface.ts";
+import { counters, journal } from "./drizzle-schema.ts";
 
 /**
- * One open write transaction. Everything a write needs — reads, writes, id
- * allocation, journal appends — happens through it and therefore inside the
- * transaction, where a failure undoes all of it together.
+ * One open write transaction. Everything a write needs — Drizzle queries,
+ * parameterized reads/writes, id allocation, journal appends — happens through
+ * it and therefore inside the synchronous Durable Object transaction, where a
+ * failure undoes all of it together.
  */
 export interface Tx {
+  readonly db: BoardDrizzleDb;
   rows(query: string, ...bindings: SqlValue[]): SqlRow[];
   run(query: string, ...bindings: SqlValue[]): void;
   /**
@@ -53,39 +58,47 @@ class Rejected<C> {
   constructor(readonly conflict: C) {}
 }
 
-/** Spends the next value of a named sequence. Always runs inside a transaction. */
-function nextSequence(storage: Storage, key: string): number {
-  storage.sql.exec(
-    "INSERT INTO counters (key, value) VALUES (?, 0) ON CONFLICT(key) DO NOTHING",
-    key,
-  );
-  storage.sql.exec("UPDATE counters SET value = value + 1 WHERE key = ?", key);
-  const row = storage.sql
-    .exec("SELECT value FROM counters WHERE key = ?", key)
-    .toArray()[0];
+/** Spends the next value of a named sequence through Drizzle inside a transaction. */
+function nextSequence(db: BoardDrizzleDb, key: string): number {
+  db.insert(counters).values({ key, value: 0 }).onConflictDoNothing().run();
+  db.update(counters)
+    .set({ value: sql`${counters.value} + 1` })
+    .where(eq(counters.key, key))
+    .run();
+  const row = db
+    .select({ value: counters.value })
+    .from(counters)
+    .where(eq(counters.key, key))
+    .get();
   return Number(row?.value);
 }
 
-function makeTx(storage: Storage, now: () => string): Tx & { seqs: number[] } {
+function makeTx(
+  storage: Storage,
+  db: BoardDrizzleDb,
+  now: () => string,
+): Tx & { seqs: number[] } {
   const seqs: number[] = [];
   return {
+    db,
     seqs,
     rows: (query, ...bindings) =>
       storage.sql.exec(query, ...bindings).toArray(),
     run: (query, ...bindings) => {
       storage.sql.exec(query, ...bindings);
     },
-    nextId: (key) => nextSequence(storage, key),
+    nextId: (key) => nextSequence(db, key),
     journal: (type, actor, payload) => {
-      const seq = nextSequence(storage, "journal");
-      storage.sql.exec(
-        "INSERT INTO journal (seq, type, actor, payload, created_at) VALUES (?, ?, ?, ?, ?)",
-        seq,
-        type,
-        actor,
-        JSON.stringify(payload),
-        now(),
-      );
+      const seq = nextSequence(db, "journal");
+      db.insert(journal)
+        .values({
+          seq,
+          type,
+          actor,
+          payload: JSON.stringify(payload),
+          createdAt: now(),
+        })
+        .run();
       seqs.push(seq);
       return seq;
     },
@@ -93,22 +106,24 @@ function makeTx(storage: Storage, now: () => string): Tx & { seqs: number[] } {
 }
 
 /**
- * The claim-then-write primitive. Runs inside one synchronous transaction:
- * the claim query reads the rows the write fences on; no rows means the write
- * lost whatever it was racing and the typed conflict comes back with nothing
- * written; rows mean apply runs, journal rows append with sequences allocated
- * inside this transaction, and it all commits together. The transaction is the
- * arbiter — there is no lock, no retry, no mutex anywhere around it.
+ * The claim-then-write primitive. Runs inside one synchronous Durable Object
+ * Drizzle transaction: the claim query reads the rows the write fences on; no
+ * rows means the write lost whatever it was racing and the typed conflict comes
+ * back with nothing written; rows mean apply runs, journal rows append with
+ * sequences allocated inside this transaction, and it all commits together. The
+ * transaction is the arbiter — there is no lock, no retry, no mutex anywhere
+ * around it.
  */
 export function commit<C, T>(
   storage: Storage,
   input: CommitInput<C, T>,
-  options: { now?: () => string } = {},
+  options: { now?: () => string; db?: BoardDrizzleDb } = {},
 ): CommitOutcome<C, T> {
   const now = options.now ?? (() => new Date().toISOString());
+  const db = options.db ?? createBoardDb(storage);
   try {
-    return storage.transactionSync(() => {
-      const tx = makeTx(storage, now);
+    return db.transaction((dtx) => {
+      const tx = makeTx(storage, dtx as unknown as BoardDrizzleDb, now);
       const claimed = tx.rows(input.claim.query, ...(input.claim.args ?? []));
       if (claimed.length === 0) throw new Rejected(input.conflict(tx));
       const applied = input.apply(tx, claimed);
