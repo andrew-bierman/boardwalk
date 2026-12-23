@@ -135,13 +135,17 @@ export function accessOf(caller: Caller): Access {
   }
 }
 
-/** Whether the caller may read a journal row: its message's channel, both renamed paths, or readsAll. */
+/** Whether the caller may read a journal row: its message's channel, channel lifecycle payload channels, or readsAll. */
 function isReadable(
   access: Access,
   row: JournalEntry,
   message: MessageView | null,
 ): boolean {
   if (message !== null) return access.readable(message.channel);
+  if (row.type === "channel.created" && isRecord(row.payload)) {
+    const channel = row.payload.channel;
+    if (typeof channel === "string") return access.readable(channel);
+  }
   if (row.type === "channel.renamed" && isRecord(row.payload)) {
     const from = row.payload.from;
     const to = row.payload.to;
