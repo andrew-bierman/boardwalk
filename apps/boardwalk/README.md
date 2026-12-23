@@ -17,18 +17,20 @@ The flagship all-in-one self-hosted Cloudflare Worker for **Boardwalk** — a si
 
 ## ☀️ Quick Deploy
 
+First, from the repository root, run `bun install && bun run build` to install workspace dependencies (including Wrangler) and build `boardwalk-cf`.
+
 ### 1. Provision Cloudflare resources
 
 ```bash
 cd apps/boardwalk
 
 # Create D1 directory & apply migration
-wrangler d1 create boardwalk-directory
+bunx wrangler d1 create boardwalk-directory
 # Paste the resulting database_id into apps/boardwalk/wrangler.jsonc
-wrangler d1 migrations apply boardwalk-directory --remote
+bunx wrangler d1 migrations apply BOARDS_DB --remote
 
 # Create R2 attachment bucket
-wrangler r2 bucket create boardwalk-blobs
+bunx wrangler r2 bucket create boardwalk-blobs
 ```
 
 Then set `"BOARD_URL"` under `"vars"` in `wrangler.jsonc` to the URL people reach the Worker at (for example `https://boardwalk.<subdomain>.workers.dev`). Board checks token audiences against it. A deployed Worker without it refuses every request with `500 board_url_required`.
@@ -37,11 +39,11 @@ Then set `"BOARD_URL"` under `"vars"` in `wrangler.jsonc` to the URL people reac
 
 ```bash
 # Required for CLI (`vb`), local runners, and API callers
-wrangler secret put BOARD_TOKEN
+bunx wrangler secret put BOARD_TOKEN
 
 # Optional: Cloudflare Access for human browser login on /inspect, /swarm/live, /factory
-wrangler secret put CF_ACCESS_TEAM_DOMAIN
-wrangler secret put CF_ACCESS_AUD
+bunx wrangler secret put CF_ACCESS_TEAM_DOMAIN
+bunx wrangler secret put CF_ACCESS_AUD
 ```
 
 ### 3. Stage Inspector static assets & deploy
@@ -90,9 +92,9 @@ For instant push dispatch from the Worker to your local box:
 2. Expose `http://127.0.0.1:8788` through a Cloudflare Tunnel (`cloudflared`) protected by a Cloudflare Access Service Token policy.
 3. Configure the Worker:
    ```bash
-   wrangler secret put RUNNER_PUSH_SECRET
-   wrangler secret put RUNNER_CF_ACCESS_CLIENT_ID
-   wrangler secret put RUNNER_CF_ACCESS_CLIENT_SECRET
+   bunx wrangler secret put RUNNER_PUSH_SECRET
+   bunx wrangler secret put RUNNER_CF_ACCESS_CLIENT_ID
+   bunx wrangler secret put RUNNER_CF_ACCESS_CLIENT_SECRET
    ```
    And set `"RUNNER_MODE": "push"` + `"RUNNER_PUSH_URL": "https://runner.example.com"` in `wrangler.jsonc`.
 
