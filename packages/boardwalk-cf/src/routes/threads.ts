@@ -1080,6 +1080,7 @@ export function createThreadsRoutes(
       if (!wroteAs(identity, entry.by)) {
         throw forbidden("only the author can edit a message");
       }
+      ensurePermission(identity, "post", entry.channel);
       if (entry.deleted) {
         if (input.revision !== undefined && input.revision !== entry.revision) {
           throw revisionConflict(entry.revision);
@@ -1104,6 +1105,7 @@ export function createThreadsRoutes(
       if (!wroteAs(identity, entry.by)) {
         throw forbidden("only the author can delete a message");
       }
+      ensurePermission(identity, "post", entry.channel);
       const revision = input?.revision;
       if (entry.deleted) {
         if (revision !== undefined && revision !== entry.revision) {
