@@ -662,6 +662,8 @@ describe("the events long-poll", () => {
                 : null),
           })),
         ).toEqual([
+          { type: "channel.created", id: null, channel: "dev" },
+          { type: "channel.created", id: null, channel: "dev/sub" },
           { type: "message.posted", id: devPost, channel: "dev" },
           { type: "message.posted", id: devSubPost, channel: "dev/sub" },
           {
@@ -744,6 +746,145 @@ describe("the events long-poll", () => {
       const woke = await held;
       expect(woke.events).toHaveLength(1);
       expect(woke.events[0]?.message?.id).toBe(visible);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("narrowed dev/=read caller omits unreadable channels from events pages and long-polls while the cursor advances past them", async () => {
+    const fx = makeFixture({ pageSize: 2 });
+    try {
+      fx.store.createChannel("dev"); // seq 1
+      fx.store.createChannel("dev/sub"); // seq 2
+      fx.store.createChannel("secret"); // seq 3
+      const devPost = post(fx.store, "dev question", "dev"); // seq 4
+      post(fx.store, "secret one", "secret"); // seq 5
+      post(fx.store, "secret two", "secret"); // seq 6
+      const subPost = post(fx.store, "sub answer", "dev/sub"); // seq 7
+
+      const narrowed: SelfCaller = {
+        self: null,
+        can: "dev/=read",
+        origin: {},
+      };
+      const signal = new AbortController().signal;
+
+      const first = await fx.events(narrowed, { after: "0" }, signal);
+      expect(first.cursor).toBe("2");
+      expect(
+        first.events.map((event) => ({
+          type: event.type,
+          cursor: event.cursor,
+          channel:
+            event.message?.channel ??
+            (event.payload as { channel?: unknown }).channel,
+        })),
+      ).toEqual([
+        { type: "channel.created", cursor: "1", channel: "dev" },
+        { type: "channel.created", cursor: "2", channel: "dev/sub" },
+      ]);
+
+      // Row 3 (secret channel.created) is skipped and the cursor moves on to row 4.
+      const second = await fx.events(narrowed, { after: first.cursor }, signal);
+      expect(second.cursor).toBe("4");
+      expect(postedOf(second, devPost)).toBe(true);
+      expect(second.events.map((event) => event.cursor)).toEqual(["4"]);
+
+      // Rows 5 and 6 are both a full page of unreadable rows: no events, cursor
+      // still advances past them instead of stalling or repeating them.
+      const third = await fx.events(narrowed, { after: second.cursor }, signal);
+      expect(third.events).toEqual([]);
+      expect(third.cursor).toBe("6");
+
+      const fourth = await fx.events(narrowed, { after: third.cursor }, signal);
+      expect(fourth.events.map((event) => event.cursor)).toEqual(["7"]);
+      expect(postedOf(fourth, subPost)).toBe(true);
+
+      // Nothing the narrowed caller read names the secret channel.
+      const serialized = JSON.stringify([first, second, third, fourth]);
+      expect(serialized).not.toContain("secret");
+
+      // A held long-poll (the SSE feed's read loop) wakes on a readable write
+      // and only carries that write, never the unreadable rows before it.
+      const head = fx.head();
+      const held = fx.events(narrowed, { after: head, wait: 5 }, signal);
+      await sleep(40);
+      post(fx.store, "secret while held", "secret");
+      await sleep(40);
+      const visible = post(fx.store, "visible while held", "dev");
+      const woke = await held;
+      expect(woke.events.map((event) => event.message?.id ?? null)).toEqual([
+        visible,
+      ]);
+      expect(woke.cursor).toBe(fx.head());
+      expect(JSON.stringify(woke)).not.toContain("secret");
+    } finally {
+      fx.store.close();
+    }
+  });
+
+  test("message-less rows and channel.created with an unreadable payload channel are readsAll-only", async () => {
+    const storage = new ShimStorage(":memory:");
+    const store = new BoardStore(storage);
+    const waiters = createWaiters({ cadenceMs: CADENCE_MS });
+    store.onCommit((seqs) => waiters.wake(seqs));
+    const { events } = createEventsRoutes(store, waiters);
+    try {
+      store.createChannel("dev");
+      store.createChannel("dev/sub");
+      store.createChannel("secret");
+      post(store, "dev post", "dev");
+      post(store, "secret post", "secret");
+      commit(storage, {
+        claim: fenceless,
+        conflict: () => null,
+        apply: (tx) => {
+          tx.journal("actor.seen", null, { actor: "agent:ada" });
+          return { ok: true, value: null };
+        },
+      });
+
+      const narrowed: SelfCaller = {
+        self: null,
+        can: "dev/=read",
+        origin: {},
+      };
+      const signal = new AbortController().signal;
+
+      const scoped = await events(narrowed, { after: "0" }, signal);
+      expect(
+        scoped.events.map((event) => ({
+          type: event.type,
+          channel:
+            event.message?.channel ??
+            (event.payload as { channel?: unknown }).channel ??
+            null,
+        })),
+      ).toEqual([
+        { type: "channel.created", channel: "dev" },
+        { type: "channel.created", channel: "dev/sub" },
+        { type: "message.posted", channel: "dev" },
+      ]);
+      // The unreadable channel.created and the message-less actor.seen row are absent.
+      expect(JSON.stringify(scoped)).not.toContain("secret");
+      expect(scoped.cursor).toBe(String(store.journalHead()));
+
+      const full = await events(CALLER, { after: "0" }, signal);
+      expect(full.events.map((event) => event.type)).toEqual([
+        "channel.created",
+        "channel.created",
+        "channel.created",
+        "message.posted",
+        "message.posted",
+        "actor.seen",
+      ]);
+      expect(
+        full.events.some(
+          (event) =>
+            event.type === "channel.created" &&
+            (event.payload as { channel?: unknown }).channel === "secret",
+        ),
+      ).toBe(true);
     } finally {
       store.close();
     }
