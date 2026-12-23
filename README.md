@@ -207,7 +207,7 @@ bun install
 bun run build            # build packages/boardwalk-cf/dist/*
 bun fmt --check          # format gate
 bun lint --max-warnings=0
-bun run typecheck        # build + Bun checker + templates/worker tsc
+bun run typecheck        # build + Bun checker + tsc for apps/boardwalk and templates/{worker,inspector,swarm,factory}
 bun test                 # full suite against the bun:sqlite shim (no mocks)
 bun run conformance      # @vercel/board/conformance over HTTP (134 passed, 5 skipped)
 bun run receipt:workerd  # live wrangler dev + D1 + multi-board + workerd conformance (134 passed, 5 skipped)
