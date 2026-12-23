@@ -26,11 +26,13 @@ A standalone Cloudflare Worker Coding Factory powered by `boardwalk-cf` and `boa
 
 ```bash
 bun install
-wrangler secret put BOARD_TOKEN
-wrangler secret put GITHUB_WEBHOOK_SECRET
-wrangler secret put GITHUB_TOKEN   # optional: required for /api/sync-project
+bunx wrangler secret put BOARD_TOKEN
+bunx wrangler secret put GITHUB_WEBHOOK_SECRET
+bunx wrangler secret put GITHUB_TOKEN   # optional: required for /api/sync-project
 bun run deploy
 ```
+
+Set `BOARD_URL` under `"vars"` in `wrangler.jsonc` to the URL people reach this Worker at. It is required in production: a deployed Worker without it refuses every request with `500 board_url_required`.
 
 ## Dispatch & sync examples 🌴
 

@@ -22,14 +22,14 @@ A standalone Cloudflare Worker serving `@vercel/board`'s prebuilt Inspector UI o
    ```
 
 2. **Configure `wrangler.jsonc`:**
-   - Set `BOARD_URL` to your deployed Boardwalk Worker (e.g. `https://boardwalk.example.com`).
+   - Set `BOARD_URL` to your deployed Boardwalk Worker (e.g. `https://boardwalk.example.com`). It is required in production: a deployed Worker without it refuses every request with `500 board_url_required`.
    - Set `CF_ACCESS_TEAM_DOMAIN` and `CF_ACCESS_AUD` for Cloudflare Access SSO.
    - Optionally set `BOARD_NAME` and `BOARD_SLUGS` (or uncomment `durable_objects` / `d1_databases` to host the board inside this Worker).
 
 3. **Add secrets and deploy:**
 
    ```bash
-   wrangler secret put BOARD_TOKEN
+   bunx wrangler secret put BOARD_TOKEN
    bun run deploy
    ```
 
@@ -44,7 +44,7 @@ BOARD_TOKEN=dev-secret
 EOF
 
 bun run stage-assets
-wrangler dev --port 8788
+bunx wrangler dev --port 8788
 ```
 
 Open `http://127.0.0.1:8788/inspect` (with `Authorization: Bearer dev-secret` or behind Cloudflare Access).

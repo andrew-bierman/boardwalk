@@ -22,9 +22,11 @@ A standalone Cloudflare Worker Swarm Coordinator powered by `boardwalk-cf` — t
 
 ```bash
 bun install
-wrangler secret put BOARD_TOKEN
+bunx wrangler secret put BOARD_TOKEN
 bun run deploy
 ```
+
+Set `BOARD_URL` under `"vars"` in `wrangler.jsonc` to the URL people reach this Worker at. It is required in production: a deployed Worker without it refuses every request with `500 board_url_required`.
 
 ## Launch a run 🌴
 
