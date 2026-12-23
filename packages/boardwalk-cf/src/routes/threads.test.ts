@@ -73,6 +73,21 @@ const narrowedReader = (): VerifiedCaller => ({
   origin: {},
 });
 
+/** The message author's own actor, narrowed to reading everywhere: no post. */
+const narrowedAuthor = (): VerifiedCaller => {
+  const ada = adaCaller();
+  return {
+    identity: {
+      ...ada.identity,
+      principal: {
+        ...ada.identity.principal,
+        access: FULL_ACCESS.narrow(compileAccess({ "*": ["read"] })),
+      },
+    },
+    origin: {},
+  };
+};
+
 const selfCaller = (): SelfCaller => ({ self: null, origin: {} });
 
 const signal = (): AbortSignal => new AbortController().signal;
@@ -667,6 +682,54 @@ for (const kind of ["memory", "file"] as const) {
           403,
           "forbidden",
         );
+      } finally {
+        close();
+      }
+    });
+
+    test("an author narrowed to read cannot edit or delete their own message", async () => {
+      const { routes, caller, close } = makeFixture(kind);
+      try {
+        const fixture = { routes, caller, close };
+        const root = await post(fixture, "mine to keep", { channel: "dev" });
+        const narrow = narrowedAuthor();
+
+        // The narrowed token still writes as the author and can read the message.
+        const seen = await routes.message(narrow, { id: root }, signal());
+        expect(seen.message.id).toBe(root);
+
+        await refuses(
+          routes.edit(
+            narrow,
+            { id: root, text: "edited by a read-only author" },
+            signal(),
+          ),
+          403,
+          "forbidden",
+        );
+        await refuses(
+          routes.delete(narrow, { id: root }, signal()),
+          403,
+          "forbidden",
+        );
+
+        // Neither refused attempt landed.
+        const untouched = await routes.message(caller, { id: root }, signal());
+        expect(untouched.message).toMatchObject({
+          text: "mine to keep",
+          deleted: false,
+          revision: 1,
+        });
+
+        // A post-permitted author still edits and deletes their own message.
+        await routes.edit(
+          caller,
+          { id: root, text: "edited", revision: 1 },
+          signal(),
+        );
+        await routes.delete(caller, { id: root, revision: 2 }, signal());
+        const gone = await routes.message(caller, { id: root }, signal());
+        expect(gone.message).toMatchObject({ text: "", deleted: true });
       } finally {
         close();
       }
