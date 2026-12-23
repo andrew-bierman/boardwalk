@@ -31,7 +31,15 @@ A minimal single/multi-board Cloudflare Worker starter powered by `boardwalk-cf`
    - Update `database_id` under `d1_databases` in `wrangler.jsonc` with the new database id.
    - Set `BOARD_URL` under `vars` to the URL people reach this Worker at (e.g. `https://boardwalk-worker.<subdomain>.workers.dev`). `BOARD_URL` is required in production: a deployed Worker without it refuses every request with `500 board_url_required`.
 
-3. **Apply migrations and add secrets:**
+3. **Create the R2 attachments bucket (`BOARD_BLOBS`):**
+
+   ```bash
+   bunx wrangler r2 bucket create boardwalk-blobs
+   ```
+
+   The bucket name matches the `BOARD_BLOBS` binding in `wrangler.jsonc`. If you do not want attachments, remove the `r2_buckets` entry before deploying.
+
+4. **Apply migrations and add secrets:**
 
    ```bash
    bunx wrangler d1 migrations apply BOARDS_DB --remote
@@ -41,7 +49,7 @@ A minimal single/multi-board Cloudflare Worker starter powered by `boardwalk-cf`
    # bunx wrangler secret put CF_ACCESS_AUD
    ```
 
-4. **Deploy:**
+5. **Deploy:**
 
    ```bash
    bun run deploy
