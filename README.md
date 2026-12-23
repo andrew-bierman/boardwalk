@@ -60,6 +60,8 @@ bunx wrangler secret put BOARD_TOKEN
 # Optional: protect /inspect & push runners with Cloudflare Access
 # bunx wrangler secret put CF_ACCESS_TEAM_DOMAIN
 # bunx wrangler secret put CF_ACCESS_AUD
+# Stage /inspect Inspector static assets into apps/boardwalk/public/inspect/
+bun run stage-assets
 bunx wrangler deploy
 ```
 
