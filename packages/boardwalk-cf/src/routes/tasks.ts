@@ -16,7 +16,8 @@
  * Access follows the verified caller the protocol hands each method: reads
  * hold to channels the caller can read, a claim needs `label` where it
  * claims, and the owner's verbs (block, unblock, reopen, assign, needs,
- * cancel) hold to the task's owner or `manage` in its channel.
+ * cancel) hold to the task's owner or `manage` in its channel and need
+ * `post` or `label` there.
  */
 import {
   HttpError,
@@ -419,7 +420,10 @@ function ensureClaimPermission(identity: RouteIdentity, pattern: string): void {
   if (!allowed) throw forbidden(`this caller can't claim in ${pattern}`);
 }
 
-/** Whether the task's owner, or manage in its channel, is this caller. */
+/**
+ * Whether the task's owner, or manage in its channel, is this caller and may
+ * write there by post or label.
+ */
 function ensureTaskOwner(
   identity: RouteIdentity,
   task: TaskView,
@@ -428,7 +432,12 @@ function ensureTaskOwner(
   const owns =
     task.owner === identity.principalId &&
     (identity.profile === null || isOrUnder(identity.actorId, task.by));
-  if (!owns && !identity.access.can("manage", channel)) throw taskNotOwned();
+  const actsInChannel =
+    identity.access.can("post", channel) ||
+    identity.access.can("label", channel);
+  if ((!owns && !identity.access.can("manage", channel)) || !actsInChannel) {
+    throw taskNotOwned();
+  }
 }
 
 /**
@@ -1191,6 +1200,7 @@ export function createTasksRoutes(
           const task = root.task;
           if (task === undefined) continue;
           if (!identity.access.readable(root.channel)) continue;
+          if (!identity.access.can("label", root.channel)) continue;
           if (!channelMatches(root.channel, input.channel)) continue;
           if (!wanted.every(([name, value]) => root.labels[name] === value))
             continue;
