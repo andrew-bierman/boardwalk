@@ -27,6 +27,7 @@ function messageRow(overrides: Partial<SqlRow> = {}): SqlRow {
     thread: 5,
     parent: null,
     after: null,
+    reply_to: null,
     client: null,
     author: JSON.stringify(AUTHOR),
     text: "hello",
@@ -75,20 +76,36 @@ describe("row to message view", () => {
     expect(view.value.undelivered).toEqual({});
   });
 
-  test("a reply row maps re to its thread and replyTo to its parent", () => {
+  test("a reply row maps re to its thread and replyTo to its stored reply target", () => {
     const view = rowToMessage(
-      messageRow({ id: 6, thread: 5, parent: 5, after: null }),
+      messageRow({ id: 6, thread: 5, parent: 5, after: null, reply_to: null }),
     );
     expect(view).toMatchObject({
       ok: true,
       value: { id: "6", re: "5", replyTo: null, thread: "5" },
     });
     const nested = rowToMessage(
-      messageRow({ id: 7, thread: 5, parent: 6, after: 6 }),
+      messageRow({ id: 7, thread: 5, parent: 6, after: 6, reply_to: 6 }),
     );
     expect(nested).toMatchObject({
       ok: true,
       value: { re: "5", replyTo: "6" },
+    });
+    // replyTo comes from reply_to, independently of the parent/after order.
+    const answeringEarlier = rowToMessage(
+      messageRow({ id: 8, thread: 5, parent: 7, after: 7, reply_to: 6 }),
+    );
+    expect(answeringEarlier).toMatchObject({
+      ok: true,
+      value: { re: "5", replyTo: "6" },
+    });
+    // A stored target equal to the thread root still reads as a direct reply.
+    const rootTarget = rowToMessage(
+      messageRow({ id: 9, thread: 5, parent: 8, after: 8, reply_to: 5 }),
+    );
+    expect(rootTarget).toMatchObject({
+      ok: true,
+      value: { re: "5", replyTo: null },
     });
   });
 

@@ -220,6 +220,7 @@ for (const kind of ["memory", "file"] as const) {
           channel: "dev",
           thread,
           after: null,
+          replyTo: null,
           text: "first reply",
           author: OTHER,
         });
@@ -232,17 +233,25 @@ for (const kind of ["memory", "file"] as const) {
           revision: 1,
         });
 
+        // Replying to the root follows the first reply in thread order, but
+        // its reply target stays the root (null), never the ordering cursor.
         const second = store.reply({
           channel: "dev",
           thread,
           after: first.value.id,
+          replyTo: null,
           text: "second reply",
           author: AUTHOR,
+          clientId: "reply-2",
         });
         if (!second.ok) throw new Error("fixture reply failed");
         expect(second.value).toMatchObject({
           re: thread,
-          replyTo: first.value.id,
+          replyTo: null,
+        });
+        expect(store.findByClient("reply-2")).toMatchObject({
+          ok: true,
+          value: { id: second.value.id, re: thread, replyTo: null },
         });
 
         // Another writer fenced on the same slot: the transaction refused it.
@@ -250,6 +259,7 @@ for (const kind of ["memory", "file"] as const) {
           channel: "dev",
           thread,
           after: first.value.id,
+          replyTo: null,
           text: "too late",
           author: AUTHOR,
         });
@@ -258,16 +268,48 @@ for (const kind of ["memory", "file"] as const) {
           refusal: { code: "newer_message", newer: second.value.id },
         });
 
+        // A nested reply answers the first reply while following the second in
+        // thread order: replyTo and after persist independently.
+        const nested = store.reply({
+          channel: "dev",
+          thread,
+          after: second.value.id,
+          replyTo: first.value.id,
+          text: "nested reply",
+          author: OTHER,
+        });
+        if (!nested.ok) throw new Error("fixture reply failed");
+        expect(nested.value).toMatchObject({
+          re: thread,
+          replyTo: first.value.id,
+        });
+
+        const posted = store
+          .eventsAfter(0)
+          .filter((event) => event.type === "message.posted");
+        expect(posted[2]?.payload).toMatchObject({
+          id: Number(second.value.id),
+          re: Number(thread),
+          replyTo: null,
+        });
+        expect(posted[3]?.payload).toMatchObject({
+          id: Number(nested.value.id),
+          re: Number(thread),
+          replyTo: Number(first.value.id),
+        });
+
         const replies = store.getReplies(thread);
         expect(replies.map((reply) => reply.id)).toEqual([
           first.value.id,
           second.value.id,
+          nested.value.id,
         ]);
         expect(
           store.reply({
             channel: "dev",
             thread: "999",
             after: null,
+            replyTo: null,
             text: "x",
             author: AUTHOR,
           }),
@@ -979,6 +1021,7 @@ for (const kind of ["memory", "file"] as const) {
           channel: "dev",
           thread: root.value.id,
           after: null,
+          replyTo: null,
           text: "r",
           author: OTHER,
         });
@@ -1065,6 +1108,7 @@ for (const kind of ["memory", "file"] as const) {
           channel: "dev",
           thread: roots[0]!,
           after: null,
+          replyTo: null,
           text: "late reply",
           author: OTHER,
         });
@@ -1146,6 +1190,7 @@ for (const kind of ["memory", "file"] as const) {
           channel: "dev",
           thread: onReplyRoot.value.id,
           after: null,
+          replyTo: null,
           text: "tagged reply",
           labels: { urgent: "" },
           author: OTHER,
@@ -1265,6 +1310,7 @@ describe("the board store's durability", () => {
           channel: "dev",
           thread: made.value.id,
           after: null,
+          replyTo: null,
           text: "kept too",
           author: OTHER,
         });
@@ -1555,6 +1601,7 @@ describe("task state reporting and edit claim invalidation", () => {
         channel: "work/ci",
         thread: lookalike.value.id,
         after: null,
+        replyTo: null,
         text: "Crème Brûlée served",
         author: AUTHOR,
       });

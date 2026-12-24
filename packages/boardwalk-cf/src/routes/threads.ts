@@ -1031,6 +1031,7 @@ export function createThreadsRoutes(
           channel,
           thread: rootId,
           after,
+          replyTo: place.replyTo,
           text: input.text,
           labels: input.labels,
           author,

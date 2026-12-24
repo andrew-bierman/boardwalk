@@ -410,6 +410,38 @@ for (const kind of ["memory", "file"] as const) {
       }
     });
 
+    test("retrying a second reply to a root with the same id returns it", async () => {
+      const { routes, caller, close } = makeFixture(kind);
+      try {
+        const fixture = { routes, caller, close };
+        const root = await post(fixture, "a root", { channel: "dev" });
+        const first = await post(fixture, "first reply", { re: root });
+        const second = await post(fixture, "second reply", {
+          re: root,
+          id: "reply-2",
+        });
+        expect(second).not.toBe(first);
+
+        // The retry carries the same id and target: it gets the same reply back.
+        const retried = await post(fixture, "second reply", {
+          re: root,
+          id: "reply-2",
+        });
+        expect(retried).toBe(second);
+
+        const thread = await routes.message(caller, { id: root }, signal());
+        expect(thread.replies.map((message) => message.id)).toEqual([
+          first,
+          second,
+        ]);
+        expect(
+          thread.replies.find((message) => message.id === second),
+        ).toMatchObject({ re: root, thread: root, replyTo: null });
+      } finally {
+        close();
+      }
+    });
+
     test("an edit bumps version and revision; stale revisions lose", async () => {
       const { routes, caller, close } = makeFixture(kind);
       try {

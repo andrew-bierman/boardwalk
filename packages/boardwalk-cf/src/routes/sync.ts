@@ -369,6 +369,7 @@ export function createSyncRoutes(
           throw badRequest("an import needs `channel`; a reply needs `re`");
         }
         let re: string | null = null;
+        let replyTo: string | null = null;
         let channel: string;
         if (body.re !== undefined) {
           const read = store.getMessage(body.re);
@@ -379,6 +380,7 @@ export function createSyncRoutes(
             );
           }
           re = read.value.re ?? read.value.id;
+          replyTo = read.value.re === null ? null : body.re;
           channel = read.value.channel;
         } else {
           channel = body.channel!;
@@ -510,6 +512,7 @@ export function createSyncRoutes(
                   body.after !== undefined
                     ? body.after
                     : (store.getReplies(re, { limit: 1 })[0]?.id ?? re),
+                replyTo,
                 text,
                 labels: body.labels,
                 author: authorBlob,

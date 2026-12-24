@@ -93,6 +93,8 @@ export interface ReplyInput extends Omit<PostInput, "labels"> {
   thread: string;
   /** The message this reply follows in the thread's order; null opens the thread. */
   after: string | null;
+  /** The message this reply answers; null when it answers the thread root. */
+  replyTo: string | null;
   labels?: BoardLabels;
 }
 
@@ -311,7 +313,7 @@ export class BoardStore {
         conflict: () => NOT_FOUND,
         apply: (tx) => {
           const id = tx.nextId("message");
-          this.insertMessage(tx, id, id, null, null, input, 1, 1);
+          this.insertMessage(tx, id, id, null, null, null, input, 1, 1);
           tx.run(
             "INSERT INTO channels (path) VALUES (?) ON CONFLICT(path) DO NOTHING",
             input.channel,
@@ -347,6 +349,11 @@ export class BoardStore {
     if (threadId === null) return refused(NOT_FOUND);
     const afterId = input.after === null ? null : parseMessageRef(input.after);
     if (input.after !== null && afterId === null) return refused(NOT_FOUND);
+    const replyToParsed =
+      input.replyTo === null ? null : parseMessageRef(input.replyTo);
+    if (input.replyTo !== null && replyToParsed === null)
+      return refused(NOT_FOUND);
+    const replyToId = replyToParsed === threadId ? null : replyToParsed;
     const tooLarge = this.guardPayload(input.text, input.labels, input.origin);
     if (tooLarge) return refused(tooLarge);
     return this.map(
@@ -378,6 +385,7 @@ export class BoardStore {
             threadId,
             afterId ?? threadId,
             afterId,
+            replyToId,
             input,
             1,
             1,
@@ -392,7 +400,7 @@ export class BoardStore {
             channel: input.channel,
             text: input.text,
             re: threadId,
-            replyTo: afterId === null || afterId === threadId ? null : afterId,
+            replyTo: replyToId,
             thread: threadId,
             labels: labelApi.toStoredLabels(input.labels ?? {}),
             noSync: input.noSync ?? false,
@@ -725,6 +733,7 @@ export class BoardStore {
             id,
             null,
             null,
+            null,
             {
               ...input,
               labels: this.mergeTaskLabel(
@@ -923,6 +932,7 @@ export class BoardStore {
               tx,
               id,
               id,
+              null,
               null,
               null,
               {
@@ -2655,19 +2665,21 @@ export class BoardStore {
     thread: number,
     parent: number | null,
     after: number | null,
+    replyTo: number | null,
     input: PostInput,
     version: number,
     revision: number,
   ): void {
     tx.run(
       `INSERT INTO messages
-        (id, channel, thread, parent, after, client, author, text, labels, reactions, origin, from_key, no_sync, version, revision, deleted, edited_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)`,
+        (id, channel, thread, parent, after, reply_to, client, author, text, labels, reactions, origin, from_key, no_sync, version, revision, deleted, edited_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)`,
       id,
       input.channel,
       thread,
       parent,
       after,
+      replyTo,
       input.clientId ?? null,
       JSON.stringify(input.author),
       input.text,

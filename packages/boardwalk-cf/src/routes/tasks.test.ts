@@ -1354,6 +1354,7 @@ for (const kind of ["memory", "file"] as const) {
           channel: "dev",
           thread: t1,
           after: null,
+          replyTo: null,
           text: "reply bumps t1",
           author: {
             by: { actor: "alice", principal: "alice", profile: null },
