@@ -379,6 +379,23 @@ function ensureText(text: string, hasAttachments = false): void {
   }
 }
 
+/** Client-ID prefixes reserved for the board's own writers, never a caller. */
+const RESERVED_CLIENT_ID_PREFIXES = ["sync:", "key:"] as const;
+
+/** Refuse a client id that uses a prefix reserved for sync imports or client keys. */
+function ensureClientId(id: string | undefined): void {
+  if (id === undefined) return;
+  for (const prefix of RESERVED_CLIENT_ID_PREFIXES) {
+    if (id.startsWith(prefix)) {
+      throw badRequest(
+        prefix === "sync:"
+          ? "id: sync:… IDs are what sync imports, under the principal that imports them"
+          : "id: key:… IDs derive from a client's key, and are reserved for that client",
+      );
+    }
+  }
+}
+
 /** Clamp a page size to the protocol bounds. */
 function pageLimit(
   limit: number | undefined,
@@ -954,6 +971,7 @@ export function createThreadsRoutes(
     /** The caller's own post with a client id, as it landed. */
     async posted(caller, body): Promise<Protocol["posted"]["output"]> {
       const identity = identityOf(caller);
+      ensureClientId(body.id);
       const found = store.findByClient(body.id);
       if (found.ok) {
         const message = viewOf(found.value);
@@ -1023,6 +1041,7 @@ export function createThreadsRoutes(
           re: rootId,
           replyTo: input.re === rootId ? null : input.re,
         };
+        ensureClientId(input.id);
         if (input.id !== undefined) {
           const replay = ownPost(identity, input.id, place);
           if (replay !== null) return { message: replay };
@@ -1055,6 +1074,7 @@ export function createThreadsRoutes(
       }
       options.validateBlocks?.(input.text);
       const place = { channel, re: null, replyTo: null };
+      ensureClientId(input.id);
       if (input.id !== undefined) {
         const replay = ownPost(identity, input.id, place);
         if (replay !== null) return { message: replay };
