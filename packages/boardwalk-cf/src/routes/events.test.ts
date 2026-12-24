@@ -84,6 +84,7 @@ describe("the events long-poll", () => {
         text: "two",
         thread: root,
         after: null,
+        replyTo: null,
         author: AUTHOR,
       });
       if (!made.ok) throw new Error("fixture reply failed");

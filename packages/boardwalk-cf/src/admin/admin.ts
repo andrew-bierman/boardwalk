@@ -277,6 +277,7 @@ interface ParsedMessageImport {
     thread: number;
     parent: number | null;
     after: number | null;
+    reply_to: number | null;
     client: string | null;
     author: string;
     text: string;
@@ -1163,6 +1164,22 @@ function parseImportLine(
           thread: asPositiveInt(d.thread, "data.thread", lineNumber),
           parent: asNullablePositiveInt(d.parent, "data.parent", lineNumber),
           after: asNullablePositiveInt(d.after, "data.after", lineNumber),
+          reply_to:
+            d.reply_to === undefined
+              ? (() => {
+                  const parent = asNullablePositiveInt(
+                    d.parent,
+                    "data.parent",
+                    lineNumber,
+                  );
+                  const thread = asPositiveInt(
+                    d.thread,
+                    "data.thread",
+                    lineNumber,
+                  );
+                  return parent !== null && parent !== thread ? parent : null;
+                })()
+              : asNullablePositiveInt(d.reply_to, "data.reply_to", lineNumber),
           client: asNullableString(d.client, "data.client", lineNumber),
           author: validateMessageAuthor(d.author, lineNumber),
           text: deleted === 1 ? "" : d.text,
@@ -1724,7 +1741,7 @@ function handleExport(storage: Storage, headOnly = false): Response {
         } else if (stage === "messages") {
           const rows = storage.sql
             .exec(
-              `SELECT id, channel, thread, parent, after, client, author, text, labels, reactions,
+              `SELECT id, channel, thread, parent, after, reply_to, client, author, text, labels, reactions,
                       origin, from_key, no_sync, version, revision, deleted, edited_at, created_at
                FROM messages
                WHERE id > ?
@@ -1822,6 +1839,10 @@ function handleExport(storage: Storage, headOnly = false): Response {
                     thread: Number(row.thread),
                     parent: row.parent === null ? null : Number(row.parent),
                     after: row.after === null ? null : Number(row.after),
+                    reply_to:
+                      row.reply_to === null || row.reply_to === undefined
+                        ? null
+                        : Number(row.reply_to),
                     client: row.client === null ? null : String(row.client),
                     author: String(row.author),
                     text: deleted ? "" : String(row.text),
@@ -2234,14 +2255,15 @@ async function handleImport(
           }
           storage.sql.exec(
             `INSERT INTO messages
-              (id, channel, thread, parent, after, client, author, text, labels, reactions,
+              (id, channel, thread, parent, after, reply_to, client, author, text, labels, reactions,
                origin, from_key, no_sync, version, revision, deleted, edited_at, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             d.id,
             d.channel,
             d.thread,
             d.parent,
             d.after,
+            d.reply_to,
             d.client,
             d.author,
             d.text,

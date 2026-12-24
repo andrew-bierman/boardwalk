@@ -30,8 +30,8 @@ describe("schema initialization and migrations", () => {
     try {
       initSchema(storage);
 
-      expect(SCHEMA_VERSION).toBe(3);
-      expect(schemaVersion(storage)).toBe("3");
+      expect(SCHEMA_VERSION).toBe(4);
+      expect(schemaVersion(storage)).toBe("4");
       expect(tableColumns(storage, "inbox_events")).toContain("owner");
       expect(indexColumns(storage, "inbox_events_dedupe")).toEqual([
         "owner",
@@ -69,7 +69,7 @@ describe("schema initialization and migrations", () => {
 
       initSchema(storage);
 
-      expect(schemaVersion(storage)).toBe("3");
+      expect(schemaVersion(storage)).toBe("4");
       const rows = storage.sql
         .exec("SELECT id, owner, key, dedupe FROM inbox_events")
         .toArray();
@@ -132,7 +132,7 @@ describe("schema initialization and migrations", () => {
 
       initSchema(storage);
 
-      expect(schemaVersion(storage)).toBe("3");
+      expect(schemaVersion(storage)).toBe("4");
       expect(tableColumns(storage, "inbox_events")).toContain("owner");
       expect(indexColumns(storage, "inbox_events_dedupe")).toEqual([
         "owner",
@@ -193,7 +193,7 @@ describe("schema initialization and migrations", () => {
 
       // Re-running initSchema after migration stays a safe no-op.
       initSchema(storage);
-      expect(schemaVersion(storage)).toBe("3");
+      expect(schemaVersion(storage)).toBe("4");
     } finally {
       storage.close();
     }
@@ -252,7 +252,7 @@ describe("schema initialization and migrations", () => {
         },
       });
 
-      expect(schemaVersion(storage)).toBe("3");
+      expect(schemaVersion(storage)).toBe("4");
       // Legacy row stays under owner = '' and is not visible to real principals.
       expect(sync.listInbox("", "slack", { limit: 10 })).toHaveLength(1);
       expect(sync.listInbox("prj_a", "slack", { limit: 10 })).toEqual([]);
@@ -300,6 +300,75 @@ describe("schema initialization and migrations", () => {
           lease: leasedA[0]!.lease,
         }),
       ).toBe("acked");
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("migrates a v3 database by adding reply_to and seeding it from legacy parent targets", () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      storage.sql.exec(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+      );
+      storage.sql.exec(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', '3')",
+      );
+      storage.sql.exec(`
+        CREATE TABLE messages (
+          id INTEGER PRIMARY KEY,
+          channel TEXT NOT NULL,
+          thread INTEGER NOT NULL,
+          parent INTEGER,
+          after INTEGER,
+          client TEXT,
+          author TEXT NOT NULL,
+          text TEXT NOT NULL,
+          labels TEXT NOT NULL,
+          reactions TEXT NOT NULL,
+          origin TEXT,
+          from_key TEXT,
+          no_sync INTEGER NOT NULL DEFAULT 0,
+          version INTEGER NOT NULL,
+          revision INTEGER NOT NULL,
+          deleted INTEGER NOT NULL DEFAULT 0,
+          edited_at TEXT,
+          created_at TEXT NOT NULL
+        )
+      `);
+      const insertMessage = (
+        id: number,
+        parent: number | null,
+        after: number | null,
+        text: string,
+      ) => {
+        storage.sql.exec(
+          `INSERT INTO messages
+             (id, channel, thread, parent, after, author, text, labels, reactions, version, revision, created_at)
+           VALUES (?, 'dev', 1, ?, ?, '{}', ?, '{}', '{}', 1, 1, '2026-01-01T00:00:00.000Z')`,
+          id,
+          parent,
+          after,
+          text,
+        );
+      };
+      insertMessage(1, null, null, "root");
+      insertMessage(2, 1, null, "first reply");
+      insertMessage(3, 2, 2, "second reply following first");
+
+      initSchema(storage);
+
+      expect(schemaVersion(storage)).toBe("4");
+      expect(tableColumns(storage, "messages")).toContain("reply_to");
+      expect(
+        storage.sql
+          .exec("SELECT id, reply_to FROM messages ORDER BY id")
+          .toArray(),
+      ).toEqual([
+        { id: 1, reply_to: null },
+        { id: 2, reply_to: null },
+        { id: 3, reply_to: 2 },
+      ]);
     } finally {
       storage.close();
     }

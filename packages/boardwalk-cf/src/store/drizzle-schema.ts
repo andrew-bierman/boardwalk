@@ -30,6 +30,7 @@ export const messages = sqliteTable(
     thread: integer("thread").notNull(),
     parent: integer("parent"),
     after: integer("after"),
+    replyTo: integer("reply_to"),
     client: text("client"),
     author: text("author").notNull(),
     text: text("text").notNull(),

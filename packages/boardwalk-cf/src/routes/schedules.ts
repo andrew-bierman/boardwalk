@@ -487,6 +487,7 @@ export function createSchedulesRoutes(
         channel,
         thread: rootId,
         after,
+        replyTo: null,
         text: schedule.text,
         labels: schedule.labels,
         author,

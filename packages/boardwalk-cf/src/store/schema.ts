@@ -7,7 +7,7 @@ import { meta } from "./drizzle-schema.ts";
  * The schema version this build reads and writes. A database stamped with a
  * higher version was made by a newer build: refuse it rather than misread it.
  */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const TABLES: readonly string[] = [
   // Board-level metadata: the schema version lives here.
@@ -32,6 +32,7 @@ const TABLES: readonly string[] = [
     thread INTEGER NOT NULL,
     parent INTEGER,
     after INTEGER,
+    reply_to INTEGER,
     client TEXT,
     author TEXT NOT NULL,
     text TEXT NOT NULL,
@@ -284,6 +285,22 @@ const MIGRATIONS: readonly SchemaMigration[] = [
         "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, tokenize='trigram')",
       );
       backfillMessagesFts(storage);
+    },
+  },
+  {
+    from: 3,
+    to: 4,
+    apply: (storage) => {
+      const columns = storage.sql.exec("PRAGMA table_info(messages)").toArray();
+      if (columns.length === 0) return;
+      if (!columns.some((col) => col.name === "reply_to")) {
+        storage.sql.exec("ALTER TABLE messages ADD COLUMN reply_to INTEGER");
+      }
+      // Older rows exposed their reply target through `parent` whenever it
+      // wasn't the root; seed `reply_to` from that so views keep their answer.
+      storage.sql.exec(
+        "UPDATE messages SET reply_to = parent WHERE reply_to IS NULL AND parent IS NOT NULL AND parent != thread",
+      );
     },
   },
 ];
