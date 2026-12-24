@@ -730,6 +730,135 @@ describe("sync routes", () => {
     expect(Object.keys(theirs.copies[id] ?? {})).toEqual([]);
   });
 
+  test("a files receipt keeps the copy's thread and message", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const id = await importRoot(fx);
+    const external = { thread: "conformance:run:2", message: "2" };
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "thread",
+      message: id,
+      target: external.thread,
+      targetKind: "thread",
+      cause: "request",
+    });
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "message",
+      message: id,
+      target: external.thread,
+      external,
+    });
+
+    await expect(
+      fx.routes.syncReceipt(fx.caller, {
+        kind: "files",
+        message: id,
+        target: external.thread,
+        files: ["attachments/a", "attachments/b"],
+      }),
+    ).resolves.toEqual({ ok: true });
+
+    const copies = await fx.routes.syncCopies(fx.caller, { message: [id] });
+    expect(copies.copies[id]?.[external.thread]).toEqual({
+      ...external,
+      files: ["attachments/a", "attachments/b"],
+    });
+    const rows = fx.storage.sql
+      .exec(
+        "SELECT data FROM sync_receipts WHERE message_id = ? AND target = ?",
+        Number(id),
+        external.thread,
+      )
+      .toArray();
+    expect(JSON.parse(String(rows[0]?.data))).toEqual({
+      ...external,
+      files: ["attachments/a", "attachments/b"],
+    });
+    const where = await fx.routes.synced(fx.caller, { id });
+    expect(
+      where.targets.some(
+        (row) =>
+          row.target === external.thread && row.message === external.message,
+      ),
+    ).toBe(true);
+  });
+
+  test("a failed receipt keeps the copy's metadata and files; platform replies still import", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const id = await importRoot(fx);
+    const external = { thread: "conformance:run:2", message: "2" };
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "thread",
+      message: id,
+      target: external.thread,
+      targetKind: "thread",
+      cause: "request",
+    });
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "message",
+      message: id,
+      target: external.thread,
+      external,
+    });
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "files",
+      message: id,
+      target: external.thread,
+      files: ["attachments/a"],
+    });
+
+    await expect(
+      fx.routes.syncReceipt(fx.caller, {
+        kind: "failed",
+        message: id,
+        target: external.thread,
+        error: "rate limited",
+      }),
+    ).resolves.toEqual({ ok: true });
+
+    const copies = await fx.routes.syncCopies(fx.caller, { message: [id] });
+    expect(copies.copies[id]?.[external.thread]).toEqual({
+      ...external,
+      files: ["attachments/a"],
+    });
+    const rows = fx.storage.sql
+      .exec(
+        "SELECT data FROM sync_receipts WHERE message_id = ? AND target = ?",
+        Number(id),
+        external.thread,
+      )
+      .toArray();
+    expect(JSON.parse(String(rows[0]?.data))).toEqual({
+      ...external,
+      files: ["attachments/a"],
+      error: "rate limited",
+    });
+
+    const reply = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      re: id,
+      text: "conformance: a reply after a failed receipt",
+      noSync: true,
+      id: "conformance-reply-after-failed-receipt",
+      origin: {
+        channel: "conformance:run",
+        thread: external.thread,
+        subthread: null,
+        message: "9",
+        context: null,
+      },
+    });
+    expect(reply.message).not.toBeNull();
+    const found = await fx.routes.syncFind(fx.caller, {
+      thread: external.thread,
+      message: "9",
+    });
+    expect(found.message).toBe(reply.message);
+  });
+
   test("a message receipt without the thread target is refused as not_a_target", async () => {
     const fx = makeFixture();
     await registerSync(fx);

@@ -1129,24 +1129,35 @@ export class SyncStore {
           };
         }
       }
-      const data: {
-        thread?: string;
-        message?: string;
-        files?: string[] | null;
-        error?: string;
-      } = {
-        thread: external?.thread,
-        message: external?.message,
-      };
-      if (input.kind === "message" || input.kind === "files")
+      const previous = this.db
+        .select({ data: syncReceiptsTable.data })
+        .from(syncReceiptsTable)
+        .where(
+          and(
+            eq(syncReceiptsTable.messageId, input.messageId),
+            eq(syncReceiptsTable.target, input.target),
+          ),
+        )
+        .get();
+      const stored = decodeJson(previous?.data ?? null);
+      const data: Record<string, unknown> = isRecord(stored)
+        ? { ...stored }
+        : {};
+      if (external !== null) {
+        data.thread = external.thread;
+        data.message = external.message;
+      }
+      if (input.kind === "message" || input.kind === "files") {
         data.files =
           input.files === null || input.files === undefined
             ? null
             : [...input.files];
+        delete data.error;
+      }
       if (input.kind === "failed" && input.error !== undefined)
         data.error = input.error;
       this.storage.sql.exec(
-        "INSERT OR REPLACE INTO sync_receipts (message_id, target, data) VALUES (?, ?, ?)",
+        "INSERT INTO sync_receipts (message_id, target, data) VALUES (?, ?, ?) ON CONFLICT (message_id, target) DO UPDATE SET data = excluded.data",
         input.messageId,
         input.target,
         JSON.stringify(data),
