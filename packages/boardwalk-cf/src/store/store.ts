@@ -14,6 +14,10 @@ import {
   encodeThreadBoundary,
   type ThreadBoundary,
 } from "../model/cursors.ts";
+import {
+  matchesLabelsWithRoot,
+  type LabelCondition,
+} from "../model/filters.ts";
 import { createLabels } from "../model/labels.ts";
 import { isOrUnder } from "../model/profiles.ts";
 import { claimToken, newClaimToken } from "../tasks/leases.ts";
@@ -213,7 +217,7 @@ export interface ThreadsPageOptions {
   /** Message source filter: `"board"` (from_key IS NULL) or exact sync key. */
   from?: string;
   /** Label conditions one of the thread's live messages (or its live root) must meet; null requires presence. */
-  labels?: ReadonlyArray<readonly [string, readonly string[] | null]>;
+  labels?: ReadonlyArray<LabelCondition>;
   limit?: number;
 }
 
@@ -2429,7 +2433,7 @@ export class BoardStore {
       by: ((author: AuthorBlob) => boolean) | undefined;
       mentions: ((text: string) => boolean) | undefined;
       from: string | undefined;
-      labels: ReadonlyArray<readonly [string, readonly string[] | null]>;
+      labels: ReadonlyArray<LabelCondition>;
     },
   ): boolean {
     const scopeToSingleReply = filters.reId !== null && filters.reId !== thread;
@@ -2487,24 +2491,11 @@ export class BoardStore {
         const ownVisible = isRecord(parsed)
           ? labelApi.fromStoredLabels(parsed as BoardLabels)
           : {};
-        const hits = filters.labels.every(([name, values]) => {
-          const ownVal = Object.hasOwn(ownVisible, name)
-            ? ownVisible[name]
-            : undefined;
-          const ownMatch =
-            values === null
-              ? ownVal !== undefined
-              : ownVal !== undefined && values.includes(ownVal);
-          if (ownMatch) return true;
-          if (rootVisibleLabels === null) return false;
-          const rootVal = Object.hasOwn(rootVisibleLabels, name)
-            ? rootVisibleLabels[name]
-            : undefined;
-          return values === null
-            ? rootVal !== undefined
-            : rootVal !== undefined && values.includes(rootVal);
-        });
-        if (!hits) continue;
+        if (
+          !matchesLabelsWithRoot(ownVisible, rootVisibleLabels, filters.labels)
+        ) {
+          continue;
+        }
       }
       return true;
     }

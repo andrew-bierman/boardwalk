@@ -191,6 +191,17 @@ function makeFixture(): Fixture {
         const read = store.getMessage(String(id));
         return read.ok ? read.value : null;
       },
+      actors: () =>
+        store.seenActors().flatMap((entry) =>
+          entry.author.view === null
+            ? []
+            : [
+                {
+                  id: entry.author.by.actor,
+                  handle: entry.author.view.handle,
+                },
+              ],
+        ),
     },
   });
   const waiters = createWaiters({ cadenceMs: 20 });

@@ -21,7 +21,11 @@
  *
  * Filters (`channel`, `re`, `by`, `mentions`, `label`, `from`, `text`) run
  * against the message as it stands when the row is read, the protocol's
- * "matched before the event or after it" arm.
+ * "matched before the event or after it" arm. Label conditions match a
+ * message's own labels or its thread root's, through the shared matchers in
+ * `model/filters.ts`; mention filters match both `@handle` text and resolved
+ * `@[actor-id]` mentions. Bookkeeping entries (`actor.seen`, delivery
+ * receipts, claim renewals) stay out of the feed unless `all` asks for them.
  *
  * The caller of `createEventsRoutes` wires the store's post-commit wake into
  * `waiters.wake` — `store.onCommit((seqs) => waiters.wake(seqs))` — so held
@@ -40,11 +44,18 @@ import type { Access } from "@vercel/board/access";
 import { decodeEventCursor } from "../model/cursors.ts";
 import { messageRef, redactTombstone } from "../model/messages.ts";
 import {
-  extractMentionTerms,
-  matchesActorFilter,
-  matchesMentionFilter,
-} from "../model/profiles.ts";
-import type { JournalEntry, JsonValue, TaskStateName } from "../model/types.ts";
+  isEventVisible,
+  matchesLabelsWithRoot,
+  matchesMention,
+  type LabelCondition,
+} from "../model/filters.ts";
+import { matchesActorFilter } from "../model/profiles.ts";
+import type {
+  BoardLabels,
+  JournalEntry,
+  JsonValue,
+  TaskStateName,
+} from "../model/types.ts";
 import type { BoardStore } from "../store/store.ts";
 import { toViewPayload } from "../events/view.ts";
 import type { WaiterRefusal, Waiters } from "../events/waiters.ts";
@@ -207,7 +218,9 @@ function matchesFilters(
   knownActors: ReadonlyArray<{ id: string; handle: string }>,
   knownHandles: ReadonlyMap<string, string>,
   me: { id: string; handle: string },
+  rootLabels: BoardLabels | null,
 ): boolean {
+  if (!isEventVisible(row.type, input.all === true)) return false;
   const payload = row.payload;
   if (input.channel !== undefined) {
     if (message === null) return false;
@@ -237,14 +250,7 @@ function matchesFilters(
   }
   if (input.mentions !== undefined && input.mentions !== "") {
     if (message === null) return false;
-    if (input.mentions === "me") {
-      const terms = extractMentionTerms(message.text);
-      if (!terms.includes(me.id) && !terms.includes(me.handle.toLowerCase())) {
-        return false;
-      }
-    } else if (
-      !matchesMentionFilter(message.text, input.mentions, knownActors)
-    ) {
+    if (!matchesMention(message.text, input.mentions, { knownActors, me })) {
       return false;
     }
   }
@@ -264,7 +270,8 @@ function matchesFilters(
   }
   if (input.label !== undefined) {
     if (message === null) return false;
-    for (const [name, values] of input.label) {
+    for (const condition of input.label as ReadonlyArray<LabelCondition>) {
+      const [name, values] = condition;
       if (
         !message.deleted &&
         name === "board.task" &&
@@ -274,12 +281,7 @@ function matchesFilters(
       ) {
         continue;
       }
-      const carried = Object.hasOwn(message.labels, name)
-        ? message.labels[name]
-        : undefined;
-      if (values === null) {
-        if (carried === undefined) return false;
-      } else if (!values.some((value) => carried === value)) {
+      if (!matchesLabelsWithRoot(message.labels, rootLabels, [condition])) {
         return false;
       }
     }
@@ -449,6 +451,16 @@ export function createEventsRoutes(
     return { knownHandles, knownActors };
   }
 
+  /** Root labels for a reply, read through the same redaction as its own message. */
+  function rootLabelsOf(
+    message: MessageView | null,
+    lookup: (id: string) => MessageView | null,
+  ): BoardLabels | null {
+    if (message === null || message.re === null) return null;
+    const root = lookup(message.re);
+    return root === null ? null : root.labels;
+  }
+
   /** One journal read, classified and filtered at the caller's cursor. */
   function readPage(
     from: number,
@@ -468,9 +480,24 @@ export function createEventsRoutes(
         row,
         read !== null && read.ok ? redactTombstone(read.value) : null,
       );
+      const rootLabels =
+        input.label !== undefined && input.label.length > 0
+          ? rootLabelsOf(message, (rootId) => {
+              const rootRead = store.getMessage(rootId);
+              return rootRead.ok ? redactTombstone(rootRead.value) : null;
+            })
+          : null;
       if (
         isReadable(access, row, message) &&
-        matchesFilters(row, message, input, knownActors, knownHandles, me)
+        matchesFilters(
+          row,
+          message,
+          input,
+          knownActors,
+          knownHandles,
+          me,
+          rootLabels,
+        )
       ) {
         matched.push(toEventView(row, message));
       }
@@ -511,9 +538,21 @@ export function createEventsRoutes(
           row,
           id === null ? null : readCached(id),
         );
+        const rootLabels =
+          input.label !== undefined && input.label.length > 0
+            ? rootLabelsOf(message, readCached)
+            : null;
         if (
           isReadable(access, row, message) &&
-          matchesFilters(row, message, input, knownActors, knownHandles, me)
+          matchesFilters(
+            row,
+            message,
+            input,
+            knownActors,
+            knownHandles,
+            me,
+            rootLabels,
+          )
         ) {
           collected.push(toEventView(row, message, true));
           if (collected.length >= last) break;

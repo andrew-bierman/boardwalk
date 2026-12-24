@@ -693,11 +693,11 @@ describe("the events long-poll", () => {
         events(badScope, { after: "0" }, new AbortController().signal),
       ).rejects.toMatchObject({ status: 400, code: "invalid_scope" });
 
-      // Full-access callers (both VerifiedCaller and SelfCaller) see every event.
+      // Full-access callers (both VerifiedCaller and SelfCaller) see every event with all.
       for (const caller of [fullVerified, CALLER] as const) {
         const page = await events(
           caller,
-          { after: "0" },
+          { after: "0", all: true },
           new AbortController().signal,
         );
         expect(page.events).toHaveLength(11);
@@ -870,7 +870,16 @@ describe("the events long-poll", () => {
       expect(JSON.stringify(scoped)).not.toContain("secret");
       expect(scoped.cursor).toBe(String(store.journalHead()));
 
-      const full = await events(CALLER, { after: "0" }, signal);
+      const withoutAll = await events(CALLER, { after: "0" }, signal);
+      expect(withoutAll.events.map((event) => event.type)).toEqual([
+        "channel.created",
+        "channel.created",
+        "channel.created",
+        "message.posted",
+        "message.posted",
+      ]);
+
+      const full = await events(CALLER, { after: "0", all: true }, signal);
       expect(full.events.map((event) => event.type)).toEqual([
         "channel.created",
         "channel.created",
@@ -967,6 +976,100 @@ describe("the events long-poll", () => {
         new AbortController().signal,
       );
       expect(byLabel.events).toEqual([]);
+    } finally {
+      fx.store.close();
+    }
+  });
+
+  test("label and mention filters share one matcher: bare labels, resolved mentions, and all", async () => {
+    const fx = makeFixture();
+    try {
+      fx.store.createChannel("dev");
+      const grace: AuthorBlob = {
+        by: { actor: "slack:user:U7", principal: "prj_run", profile: null },
+        view: { kind: "person", handle: "grace", name: "Grace", avatar: null },
+      };
+      const labelled = fx.store.post({
+        channel: "dev",
+        text: "ping @[slack:user:U7] about it",
+        labels: { triage: "urgent" },
+        author: grace,
+      });
+      if (!labelled.ok) throw new Error("fixture post failed");
+      const plain = post(fx.store, "nothing special");
+
+      const graceVerified: VerifiedCaller = {
+        identity: {
+          principal: {
+            id: "prj_run",
+            kind: "deployment",
+            handle: "run",
+            expiresAt: null,
+            access: FULL_ACCESS,
+          },
+          author: {
+            actor: "slack:user:U7",
+            principal: "prj_run",
+            profile: null,
+          },
+          actor: {
+            id: "slack:user:U7",
+            kind: "agent",
+            handle: "grace",
+            name: "Grace",
+            avatar: null,
+          },
+        },
+        origin: {},
+      };
+      const signal = new AbortController().signal;
+
+      // A resolved `@[actor-id]` mention matches the actor's handle for any caller.
+      for (const caller of [CALLER, graceVerified] as const) {
+        const byHandle = await fx.events(
+          caller,
+          { after: "0", mentions: "grace" },
+          signal,
+        );
+        expect(postedOf(byHandle, labelled.value.id)).toBe(true);
+        expect(postedOf(byHandle, plain)).toBe(false);
+      }
+
+      // `me` names the caller's own actor even without a recorded actor row.
+      const byMe = await fx.events(
+        graceVerified,
+        { after: "0", mentions: "me" },
+        signal,
+      );
+      expect(postedOf(byMe, labelled.value.id)).toBe(true);
+      expect(postedOf(byMe, plain)).toBe(false);
+
+      // A bare label condition matches a carried label whatever its value.
+      const bare = await fx.events(
+        CALLER,
+        { after: "0", label: [["triage", null]] },
+        signal,
+      );
+      expect(postedOf(bare, labelled.value.id)).toBe(true);
+      expect(postedOf(bare, plain)).toBe(false);
+
+      const valued = await fx.events(
+        CALLER,
+        { after: "0", label: [["triage", ["urgent"]]] },
+        signal,
+      );
+      expect(postedOf(valued, labelled.value.id)).toBe(true);
+      expect(postedOf(valued, plain)).toBe(false);
+
+      // Bookkeeping rows stay hidden without `all`, even when a label is asked for.
+      const hidden = await fx.events(
+        CALLER,
+        { after: "0", label: [["triage", ["urgent"]]] },
+        signal,
+      );
+      expect(hidden.events.some((event) => event.type === "actor.seen")).toBe(
+        false,
+      );
     } finally {
       fx.store.close();
     }
