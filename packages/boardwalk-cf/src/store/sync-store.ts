@@ -1,12 +1,14 @@
 import { and, asc, desc, eq } from "drizzle-orm";
 import type { MessageView } from "@vercel/board";
 import { guardJsonBytes, messageRef } from "../model/messages.ts";
-import type {
-  JournalEntry,
-  JsonValue,
-  BoardLabels,
-  TooLarge,
-} from "../model/types.ts";
+import {
+  matchesLabelsWithRoot,
+  matchesMention,
+  parseLabelCondition,
+  type LabelCondition,
+  type MentionActor,
+} from "../model/filters.ts";
+import type { JournalEntry, JsonValue, TooLarge } from "../model/types.ts";
 import { commit, fenceless } from "./commit.ts";
 import {
   inboxEvents as inboxEventsTable,
@@ -31,6 +33,8 @@ export interface SyncReads {
   journalHead(): number;
   /** The message an id names, or null when there is none to read. */
   message(id: number): MessageView | null;
+  /** Actors the board has seen, for resolving `@[actor-id]` mentions; empty when omitted. */
+  actors?: () => ReadonlyArray<MentionActor>;
 }
 
 export interface SyncStoreOptions {
@@ -141,9 +145,6 @@ export interface ImportLocation {
 // Watcher tails: parsed once at registration, matched against journal events.
 // ---------------------------------------------------------------------------
 
-/** A label condition of a tail: its name, and its values, or null for any. */
-type TailLabel = [string, string[] | null];
-
 /** The filters a watcher's tail carries, normalized as the events feed takes them. */
 interface TailFilters {
   channel?: string;
@@ -152,7 +153,7 @@ interface TailFilters {
   mentions?: string;
   from?: string;
   text?: string;
-  label: TailLabel[];
+  label: LabelCondition[];
 }
 
 /** A compiled tail: its filters, and whether `--all` asked for receipts too. */
@@ -226,17 +227,6 @@ function words(expression: string): string[] {
   return out;
 }
 
-/** A label filter as tails write it: `key`, `key=value`, or `key=a|b`. */
-function labelFilter(raw: string): TailLabel {
-  if (!/^[a-z0-9][a-z0-9_.-]*(=.*)?$/.test(raw)) {
-    throw new Error("label filters look like key, key=value, or key=a|b");
-  }
-  const at = raw.indexOf("=");
-  return at === -1
-    ? [raw, null]
-    : [raw.slice(0, at), raw.slice(at + 1).split("|")];
-}
-
 /** Compiles a watcher's tail into its filters; anything it can't parse throws. */
 export function compileTail(spec: string): CompiledTail {
   const values: Record<string, string | boolean | string[]> = {};
@@ -303,7 +293,7 @@ export function compileTail(spec: string): CompiledTail {
         : {}),
       ...(typeof values.source === "string" ? { from: values.source } : {}),
       ...(typeof values.text === "string" ? { text: values.text } : {}),
-      label: label.map(labelFilter),
+      label: label.map(parseLabelCondition),
     },
     all: values.all === true,
   };
@@ -353,13 +343,6 @@ function decodeSpec(raw: SqlValue): WatcherSpec | null {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** One label condition against a label map. */
-function labelHit(labels: BoardLabels, [name, values]: TailLabel): boolean {
-  const carried = Object.hasOwn(labels, name) ? labels[name] : undefined;
-  if (values === null) return carried !== undefined;
-  return carried !== undefined && values.includes(carried);
 }
 
 /** The registry row id for one owner's watcher of `name`. */
@@ -698,8 +681,13 @@ export class SyncStore {
         return false;
     }
     if (filters.mentions !== undefined) {
-      const needle = `@${filters.mentions.toLowerCase()}`;
-      if (!message.text.toLowerCase().includes(needle)) return false;
+      if (
+        !matchesMention(message.text, filters.mentions, {
+          knownActors: this.reads.actors?.() ?? [],
+        })
+      ) {
+        return false;
+      }
     }
     if (filters.from !== undefined) {
       const carried = message.from === null ? "board" : message.from;
@@ -710,11 +698,18 @@ export class SyncStore {
       !message.text.toLowerCase().includes(filters.text.toLowerCase())
     )
       return false;
-    for (const condition of filters.label) {
-      if (labelHit(message.labels, condition)) continue;
+    if (filters.label.length > 0) {
       const root =
         message.re === null ? null : this.reads.message(Number(message.re));
-      if (root === null || !labelHit(root.labels, condition)) return false;
+      if (
+        !matchesLabelsWithRoot(
+          message.labels,
+          root === null ? null : root.labels,
+          filters.label,
+        )
+      ) {
+        return false;
+      }
     }
     return true;
   }

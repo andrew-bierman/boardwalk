@@ -39,12 +39,11 @@ import {
   createLabels,
   isAuthorLabel,
 } from "../model/labels.ts";
+import { matchesMention } from "../model/filters.ts";
 import {
   actorAbove,
-  extractMentionTerms,
   isOrUnder,
   matchesActorFilter,
-  matchesMentionFilter,
   nameOrUnder,
   nameUnderOwner,
   wroteAsActor,
@@ -886,21 +885,16 @@ export function createThreadsRoutes(
 
       let mentionsMatcher: ((text: string) => boolean) | undefined;
       if (query.mentions !== undefined && query.mentions.length > 0) {
-        if (query.mentions === "me") {
-          const meId = identity.actorId;
-          const meHandle = identity.card.handle.toLowerCase();
-          mentionsMatcher = (text) => {
-            const terms = extractMentionTerms(text);
-            return terms.includes(meId) || terms.includes(meHandle);
-          };
-        } else {
-          const filter = query.mentions;
-          const knownActors = [...knownHandles.entries()].map(
-            ([id, handle]) => ({ id, handle }),
-          );
-          mentionsMatcher = (text) =>
-            matchesMentionFilter(text, filter, knownActors);
-        }
+        const filter = query.mentions;
+        const knownActors = [...knownHandles.entries()].map(([id, handle]) => ({
+          id,
+          handle,
+        }));
+        mentionsMatcher = (text) =>
+          matchesMention(text, filter, {
+            knownActors,
+            me: { id: identity.actorId, handle: identity.card.handle },
+          });
       }
 
       const page = store.threadsPage({

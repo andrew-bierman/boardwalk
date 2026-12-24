@@ -152,6 +152,17 @@ function open(path: string): {
         const read = store.getMessage(String(id));
         return read.ok ? read.value : null;
       },
+      actors: () =>
+        store.seenActors().flatMap((entry) =>
+          entry.author.view === null
+            ? []
+            : [
+                {
+                  id: entry.author.by.actor,
+                  handle: entry.author.view.handle,
+                },
+              ],
+        ),
     },
   });
   return { store, sync, storage };
@@ -504,6 +515,37 @@ describe("watchers routes", () => {
   test("a caller with no registration pulls against no_registration", async () => {
     const fx = makeFixture();
     await refuses(fx.routes.matches(bobCaller(), {}), 404, "no_registration");
+  });
+
+  test("a bare label tail matches any carried value and a resolved mention matches its handle", async () => {
+    const fx = makeFixture();
+    await fx.routes.register(fx.caller, {
+      watch: {
+        bare: { tail: "dev --label conformance" },
+        resolved: { tail: "dev --mentions ada" },
+        handle: { tail: "dev --mentions @ada" },
+      },
+    });
+
+    const labelled = await post(fx, "dev", "no handles here", {
+      labels: { conformance: "run9" },
+    });
+    const resolvedId = await post(fx, "dev", "hi @[agent:ada]");
+    await post(fx, "dev", "hi @ada");
+    await post(fx, "dev", "nothing at all");
+
+    const pulled = await fx.routes.matches(fx.caller, { wait: 0 });
+    const byWatcher = new Map<string, string[]>();
+    for (const match of pulled.matches) {
+      const message = match.event.message as { id?: string } | undefined;
+      if (message?.id === undefined) continue;
+      const list = byWatcher.get(match.watcher) ?? [];
+      list.push(message.id);
+      byWatcher.set(match.watcher, list);
+    }
+    expect(byWatcher.get("bare")).toEqual([labelled]);
+    expect(byWatcher.get("resolved")).toEqual([resolvedId, expect.any(String)]);
+    expect(byWatcher.get("handle")).toEqual([resolvedId, expect.any(String)]);
   });
 
   test("a registered sync's @sync watcher matches message changes", async () => {

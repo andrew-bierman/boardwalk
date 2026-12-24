@@ -14,6 +14,7 @@ import {
 import { FULL_ACCESS, InvalidCan, parseCan } from "@vercel/board/access";
 import type { Access } from "@vercel/board/access";
 import { WAITER_DEFAULTS } from "../events/waiters.ts";
+import { matchesLabels, type LabelCondition } from "../model/filters.ts";
 import {
   messageRef,
   parseMessageRef,
@@ -410,13 +411,14 @@ export function createInboxRoutes(
         reached = item;
         const built = buildItemView(identity.access, item);
         if (built === null) continue;
-        const matchesLabels = labels.every(
-          ([key, values]) =>
-            Object.hasOwn(built.root.labels, key) &&
-            (values === null ||
-              values.includes(built.root.labels[key] as string)),
-        );
-        if (!matchesLabels) continue;
+        if (
+          !matchesLabels(
+            built.root.labels,
+            labels as ReadonlyArray<LabelCondition>,
+          )
+        ) {
+          continue;
+        }
         items.push(built.view);
       }
 

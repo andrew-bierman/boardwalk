@@ -33,6 +33,7 @@ import {
 } from "@vercel/board";
 import { FULL_ACCESS, parseCan } from "@vercel/board/access";
 import type { Access, Permission } from "@vercel/board/access";
+import { matchesLabels, type LabelCondition } from "../model/filters.ts";
 import { createLabels } from "../model/labels.ts";
 import {
   clientIdRefusal,
@@ -679,15 +680,14 @@ export function createTasksRoutes(
         if (wanted !== "all" && wanted !== "open" && task.state !== wanted) {
           continue;
         }
-        if (query.label !== undefined) {
-          const hit = query.label.every(([name, values]) => {
-            const carried = Object.hasOwn(root.labels, name)
-              ? root.labels[name]
-              : undefined;
-            if (values === null) return carried !== undefined;
-            return carried !== undefined && values.includes(carried);
-          });
-          if (!hit) continue;
+        if (
+          query.label !== undefined &&
+          !matchesLabels(
+            root.labels,
+            query.label as ReadonlyArray<LabelCondition>,
+          )
+        ) {
+          continue;
         }
         if (query.by !== undefined) {
           const matched = matchesActorFilter(query.by, {
@@ -1199,7 +1199,9 @@ export function createTasksRoutes(
         identity.principalId,
         ...(input.from ?? []),
       ]);
-      const wanted = Object.entries(input.label ?? {});
+      const wanted: LabelCondition[] = Object.entries(input.label ?? {}).map(
+        ([name, value]) => [name, [value]],
+      );
       const token = newClaimToken(input.token);
       const waitMs = claimWaitMs(input.wait);
       const deadline = Date.now() + waitMs;
@@ -1215,8 +1217,7 @@ export function createTasksRoutes(
           if (!identity.access.readable(root.channel)) continue;
           if (!identity.access.can("label", root.channel)) continue;
           if (!channelMatches(root.channel, input.channel)) continue;
-          if (!wanted.every(([name, value]) => root.labels[name] === value))
-            continue;
+          if (!matchesLabels(root.labels, wanted)) continue;
           const mine =
             task.for !== null && canClaimAssigned(identity.actorId, task.for);
           const open = task.for === null;
