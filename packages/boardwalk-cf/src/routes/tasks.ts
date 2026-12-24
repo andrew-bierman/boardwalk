@@ -1374,28 +1374,35 @@ export function createTasksRoutes(
       ensureWord("reason", input.reason, TASK_WORD_MAX);
       ensureWord("kind", input.kind, BLOCK_KIND_MAX);
       const entry = readableTask(identity, input.id);
-      ensureTaskOwner(identity, entry.task, entry.message.channel);
+      const proof = input.epoch !== undefined && input.token !== undefined;
+      if (!proof) {
+        ensureTaskOwner(identity, entry.task, entry.message.channel);
+      }
       if (input.kind === "edited") {
         throw badRequest("kind edited is the board's own hold for a root edit");
       }
-      if (entry.task.state === "completed" || entry.task.state === "canceled") {
-        throw conflictError("task_finished", "the task is finished");
-      }
-      if (
-        entry.task.claim !== null &&
-        (input.epoch === undefined || input.token === undefined)
-      ) {
-        throw conflictError(
-          "task_claimed",
-          "someone holds the task: block it with the claim's epoch and token",
-        );
+      if (!proof) {
+        if (entry.task.state === "blocked") {
+          throw conflictError("task_blocked", "the task is held");
+        }
+        if (
+          entry.task.state === "completed" ||
+          entry.task.state === "failed" ||
+          entry.task.state === "canceled"
+        ) {
+          throw conflictError("task_finished", "the task is finished");
+        }
+        if (entry.task.claim !== null) {
+          throw conflictError(
+            "task_claimed",
+            "someone holds the task: block it with the claim's epoch and token",
+          );
+        }
       }
       const blocked = store.blockTask(input.id, {
         reason: input.reason,
         kind: input.kind ?? null,
-        ...(input.epoch !== undefined && input.token !== undefined
-          ? { epoch: input.epoch, token: input.token }
-          : {}),
+        ...(proof ? { epoch: input.epoch, token: input.token } : {}),
         actor: identity.actorId,
       });
       if (!blocked.ok) throw refusalToError(blocked.refusal);
