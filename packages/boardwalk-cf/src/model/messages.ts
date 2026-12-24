@@ -146,9 +146,9 @@ export function rowToMessage(row: SqlRow): ReadResult<MessageView> {
     row.reply_to === null || row.reply_to === undefined
       ? null
       : Number(row.reply_to);
-  const visible = labelApi.fromStoredLabels(decodedLabels);
-  const text = String(row.text);
   const deleted = row.deleted === 1;
+  const visible = deleted ? {} : labelApi.fromStoredLabels(decodedLabels);
+  const text = deleted ? "" : String(row.text);
   const from =
     row.from_key === null || row.from_key === undefined
       ? null
@@ -164,7 +164,7 @@ export function rowToMessage(row: SqlRow): ReadResult<MessageView> {
         replyTo === null || replyTo === thread ? null : messageRef(replyTo),
       thread: messageRef(thread),
       labels: visible,
-      reactions,
+      reactions: deleted ? {} : reactions,
       by: author.by,
       noSync: row.no_sync === 1,
       origin: decodeOrigin(row.origin),
