@@ -241,6 +241,12 @@ export function toViewPayload(
         view[key] = null;
         continue;
       }
+      // A task canceled by its root's delete keeps that one fixed reason:
+      // it is the board's own word, not anything a caller wrote.
+      if (key === "reason" && value === "deleted") {
+        view[key] = value;
+        continue;
+      }
       if (key === "result" || key === "reason" || key === "kind") {
         view[key] = null;
         continue;

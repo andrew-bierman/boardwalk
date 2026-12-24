@@ -1431,9 +1431,10 @@ export class SyncStore {
       if (row.lease_until !== input.lease) return "stale" as const;
       if (typeof input.error === "string") {
         this.storage.sql.exec(
-          "UPDATE inbox_events SET lease_until = ?, attempt = ? WHERE id = ? AND owner = ? AND key = ?",
+          // The try was counted when it was leased: an error only schedules
+          // the retry, so one failure is one attempt.
+          "UPDATE inbox_events SET lease_until = ? WHERE id = ? AND owner = ? AND key = ?",
           new Date(now + RETRY_MS).toISOString(),
-          Number(row.attempt) + 1,
           id,
           owner,
           key,

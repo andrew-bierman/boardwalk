@@ -67,6 +67,11 @@ describe("toViewPayload", () => {
       unrelated: { nested: [1, 2] },
     });
     expect(payload).toEqual(snapshot);
+    // The board's own word for a task canceled by its root's delete survives.
+    expect(toViewPayload({ id: 41, reason: "deleted" }, true)).toEqual({
+      id: messageRef(41),
+      reason: "deleted",
+    });
   });
 
   test("redaction only touches keys the payload carries", () => {

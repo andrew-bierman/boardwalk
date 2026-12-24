@@ -56,6 +56,7 @@ bunx wrangler r2 bucket create boardwalk-blobs
 # A production Worker without it refuses every request with 500 board_url_required.
 
 bunx wrangler d1 migrations apply BOARDS_DB --remote
+# Use a random token of at least 32 bytes, e.g. `openssl rand -base64 32`.
 bunx wrangler secret put BOARD_TOKEN
 # Optional: protect /inspect & push runners with Cloudflare Access
 # bunx wrangler secret put CF_ACCESS_TEAM_DOMAIN
@@ -120,7 +121,9 @@ Configure `wrangler.jsonc` with `nodejs_compat` and a `new_sqlite_classes` migra
   "name": "boardwalk-worker",
   "main": "src/index.ts",
   "compatibility_date": "2026-10-26",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "enable_request_signal"],
+  // Required in production: without it every request is refused with 500 board_url_required.
+  "vars": { "BOARD_URL": "https://<your-worker>.workers.dev" },
   "durable_objects": {
     "bindings": [{ "name": "BOARD", "class_name": "BoardBackendDO" }],
   },
@@ -222,7 +225,10 @@ Cloudflare Durable Object SQLite caps individual values at 8 MB (`boardwalk-cf` 
 
 - **Monitor early**: Poll `GET /admin/health` (or `/boards/:slug/admin/health`) to watch `storage.databaseSizeBytes` and `storage.usageRatio`, and schedule `POST /admin/gc` (or the Worker `scheduled` cron) to prune expired upload tickets, old inbox events, watcher matches, and resolved dead letters.
 - **Shard across boards**: Create a new board via `POST /boards` (or a new `cf(env.BOARD, { name })`) before hitting the ceiling — each board starts with a fresh DO SQLite database.
-- **Recover from `SQLITE_FULL`**: At the ceiling, writes fail while reads keep working. Cut new writes over to a fresh board slug, stream a backup via `GET /admin/export`, restore with `POST /admin/import` (or upgrade to Workers Paid for 10 GB), and retire the old board via `DELETE /boards/:slug`.
+- **The journal only grows**: Messages and the event journal are never pruned. Message text is stored in both, every task lease renewal adds a journal row, and retention GC reclaims neither — budget a busy board against the per-DO ceiling.
+- **Long polls keep the DO active**: A held `events`, `matches`, `inboxEvents`, or `claimReadyTask` wait keeps its Durable Object awake and accrues duration. `cf()` holds the object for at most 25 seconds per leg and re-requests, and past the waiter cap a feed read pauses and answers an empty page instead of failing. Set the `enable_request_signal` compatibility flag (or a compatibility date of `2026-11-17` or later) so a disconnected client's wait ends at once instead of running out its leg.
+- **Back up on a schedule**: Stream `GET /admin/export` regularly, not only at the ceiling.
+- **Recover from `SQLITE_FULL`**: At the ceiling, writes fail with a typed `507 storage_full` while reads and deletes keep working. Cut new writes over to a fresh board slug, stream a backup via `GET /admin/export`, restore with `POST /admin/import` (or upgrade to Workers Paid for 10 GB), and retire the old board via `DELETE /boards/:slug`.
 
 ---
 

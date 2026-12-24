@@ -3,7 +3,11 @@
   "name": "boardwalk",
   "main": "src/index.ts",
   "compatibility_date": "2026-10-26",
-  "compatibility_flags": ["nodejs_compat"],
+  // enable_request_signal: a client that disconnects aborts its held long poll
+  // (the default from compatibility date 2026-11-17).
+  "compatibility_flags": ["nodejs_compat", "enable_request_signal"],
+  // Workers Logs: backend failures are logged by method, never sent to clients.
+  "observability": { "enabled": true },
   "durable_objects": {
     "bindings": [
       { "name": "BOARD", "class_name": "BoardBackendDO" },
