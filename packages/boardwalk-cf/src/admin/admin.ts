@@ -2510,12 +2510,36 @@ function scrubJournalPayloadForMessage(
 
   let changed = false;
   const scrubbed: Record<string, unknown> = { ...parsed };
-  if (Object.hasOwn(scrubbed, "text") && scrubbed.text !== "") {
-    scrubbed.text = "";
+  for (const key of ["text", "emoji", "actor"] as const) {
+    if (Object.hasOwn(scrubbed, key) && scrubbed[key] !== "") {
+      scrubbed[key] = "";
+      changed = true;
+    }
+  }
+  for (const key of ["labels", "set"] as const) {
+    if (Object.hasOwn(scrubbed, key)) {
+      scrubbed[key] = {};
+      changed = true;
+    }
+  }
+  if (Object.hasOwn(scrubbed, "unset")) {
+    scrubbed.unset = [];
     changed = true;
   }
-  if (Object.hasOwn(scrubbed, "labels")) {
-    scrubbed.labels = {};
+  if (Object.hasOwn(scrubbed, "by")) {
+    const by = scrubbed.by;
+    if (
+      !isPlainRecord(by) ||
+      by.actor !== "" ||
+      by.principal !== "" ||
+      by.profile !== null
+    ) {
+      scrubbed.by = { actor: "", principal: "", profile: null };
+      changed = true;
+    }
+  }
+  if (Object.hasOwn(scrubbed, "from") && scrubbed.from !== null) {
+    scrubbed.from = null;
     changed = true;
   }
   if (Object.hasOwn(scrubbed, "origin")) {

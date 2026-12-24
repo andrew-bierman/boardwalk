@@ -59,6 +59,7 @@ import type {
 } from "../model/types.ts";
 import type { BoardStore } from "../store/store.ts";
 import {
+  boardEventView,
   eventActor,
   toEventPayload,
   toViewPayload,
@@ -394,7 +395,7 @@ function toEventView(
   };
   const actor = eventActor(payload, message, actors);
   const withActor = actor !== undefined ? { ...event, actor } : event;
-  return withActor as BoardEventView;
+  return boardEventView(withActor);
 }
 
 /** The message a row's payload names, as a ref; null when it names none. */
