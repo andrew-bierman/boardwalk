@@ -28,6 +28,11 @@ import {
   type ThreadView,
 } from "@vercel/board";
 import { createHash } from "node:crypto";
+import { AUTHOR_LABEL_PREFIX, isAuthorLabel } from "../model/labels.ts";
+
+/** How many labels one label write may check, as the label route bounds it. */
+const LABEL_CONDITIONS_MAX = 16;
+
 import { messageRef, parseMessageRef } from "../model/messages.ts";
 import type { JsonValue, StoreRefusal } from "../model/types.ts";
 import type { BoardStore } from "../store/store.ts";
@@ -677,6 +682,41 @@ export function createSyncRoutes(
           actor: actorId,
           by: authorBlob.by,
           from: body.from ?? null,
+        });
+        if (!written.ok) {
+          if (written.refusal.code === "not_found") return { message: null };
+          throw storeRefusalToError(written.refusal);
+        }
+        store.refreshActor(authorBlob);
+        return { message: String(id) };
+      }
+      if (body.op === "labels") {
+        if (!identity.access.can("label", read.value.channel)) {
+          throw forbidden(`this token can't label in ${read.value.channel}`);
+        }
+        if (Object.keys(body.if ?? {}).length > LABEL_CONDITIONS_MAX) {
+          throw badRequest(
+            `a label write checks ${LABEL_CONDITIONS_MAX} labels at most`,
+          );
+        }
+        if (read.value.deleted) {
+          throw badRequest("message was deleted", "message_deleted");
+        }
+        const touched = [...Object.keys(body.set ?? {}), ...(body.unset ?? [])];
+        const authored =
+          read.value.by.principal === identity.principalId &&
+          read.value.by.actor === actorId;
+        if (touched.some(isAuthorLabel) && !authored) {
+          throw forbidden(
+            `only the author can change a message's labels under ${AUTHOR_LABEL_PREFIX}`,
+          );
+        }
+        const written = store.setLabels(String(id), {
+          ...(body.set !== undefined ? { set: body.set } : {}),
+          ...(body.unset !== undefined ? { unset: body.unset } : {}),
+          ...(body.if !== undefined ? { if: body.if } : {}),
+          actor: actorId,
+          by: authorBlob.by,
         });
         if (!written.ok) {
           if (written.refusal.code === "not_found") return { message: null };

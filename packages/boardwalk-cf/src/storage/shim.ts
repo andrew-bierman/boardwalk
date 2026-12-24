@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import {
+  assertSynchronous,
   createSqlCursor,
   type Sql,
   type SqlCursor,
@@ -9,18 +10,6 @@ import {
 } from "./interface.ts";
 
 type Prepared = ReturnType<Database["prepare"]>;
-
-/**
- * True when a value is a promise-like. The transaction discipline here is
- * synchronous-only: nothing may await while a transaction holds the database.
- */
-function isThenable(value: unknown): boolean {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof (value as { then?: unknown }).then === "function"
-  );
-}
 
 /** Maps positional SQLite rows into column-keyed records using the statement's column names. */
 function rowsFromValues(
@@ -139,23 +128,12 @@ export class ShimStorage implements Storage {
     if (this.depth > 0) {
       // Already inside a transaction: the callback joins it. A thenable still
       // refuses — the outer transaction rolls back when the refusal propagates.
-      const joined = callback();
-      if (isThenable(joined))
-        throw new TypeError(
-          "a transaction callback must be synchronous: nothing may await inside a transaction",
-        );
-      return joined;
+      return assertSynchronous(callback());
     }
     this.db.exec("BEGIN IMMEDIATE");
     this.depth++;
     try {
-      const result = callback();
-      if (isThenable(result)) {
-        this.db.exec("ROLLBACK");
-        throw new TypeError(
-          "a transaction callback must be synchronous: nothing may await inside a transaction",
-        );
-      }
+      const result = assertSynchronous(callback());
       this.db.exec("COMMIT");
       return result;
     } catch (error) {

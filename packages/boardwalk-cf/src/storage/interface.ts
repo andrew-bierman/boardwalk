@@ -76,3 +76,21 @@ export interface Storage {
   /** Durable alarm hook when backed by a Cloudflare Durable Object. */
   readonly alarm?: AlarmScheduler;
 }
+
+/**
+ * Refuses a promise-like transaction result. The transaction discipline is
+ * synchronous-only on every engine: nothing may await while a transaction
+ * holds the database. Throwing inside the transaction callback rolls it back.
+ */
+export function assertSynchronous<T>(result: T): T {
+  if (
+    typeof result === "object" &&
+    result !== null &&
+    typeof (result as { then?: unknown }).then === "function"
+  ) {
+    throw new TypeError(
+      "a transaction callback must be synchronous: nothing may await inside a transaction",
+    );
+  }
+  return result;
+}

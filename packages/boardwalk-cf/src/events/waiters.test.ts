@@ -22,6 +22,7 @@ describe("the waiter registry", () => {
       stallMs: 30_000,
       maxWaiters: 48,
       retryAfterSeconds: 30,
+      saturatedHoldMs: 5_000,
     });
     expect(createWaiters().constants).toEqual(WAITER_DEFAULTS);
     expect(createWaiters({ cadenceMs: 42 }).constants.cadenceMs).toBe(42);

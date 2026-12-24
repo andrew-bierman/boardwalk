@@ -294,7 +294,13 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
   const blobs: BlobStore | null =
     options.blobs === undefined ? new MemoryBlobStore() : options.blobs;
   const waiters: Waiters = createWaiters();
-  store.onCommit((seqs) => waiters.wake(seqs));
+  // Watcher polls hold their own registry: a crowd of event feeds never
+  // starves match delivery of a slot, nor the other way round.
+  const matchWaiters: Waiters = createWaiters();
+  store.onCommit((seqs) => {
+    waiters.wake(seqs);
+    matchWaiters.wake(seqs);
+  });
   const sync = new SyncStore(storage, {
     reads: {
       eventsAfter: (after, limit) => store.eventsAfter(after, limit),
@@ -364,7 +370,7 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
     validateBlocks,
     resolveAttachments: attachmentsRoutes.resolveAttachments,
   });
-  const watchers = createWatchersRoutes(store, sync, waiters, { binding });
+  const watchers = createWatchersRoutes(store, sync, matchWaiters, { binding });
   const syncRoutes = createSyncRoutes(store, sync, {
     binding,
     resolveAttachments: attachmentsRoutes.resolveAttachments,

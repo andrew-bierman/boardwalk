@@ -145,7 +145,7 @@ function makeFixture(kind: "memory" | "file"): Fixture {
   let store: BoardStore;
   let close: () => void;
   if (kind === "file") {
-    const dir = mkdtempSync(join(tmpdir(), "board-tasks-s3-"));
+    const dir = mkdtempSync(join(tmpdir(), "board-tasks-authz-"));
     store = new BoardStore(new ShimStorage(join(dir, "board.db")), {
       now: clock,
     });
@@ -211,7 +211,7 @@ function journalLength(fixture: Fixture): number {
 // ── the tests ─────────────────────────────────────────────────────────────
 
 for (const kind of ["memory", "file"] as const) {
-  describe(`tasks S3 authz on ${kind}`, () => {
+  describe(`tasks authz on ${kind}`, () => {
     test("a read-only owner cannot use owner verbs, and its refusals leave no writes", async () => {
       const fixture = makeFixture(kind);
       try {
@@ -309,6 +309,25 @@ for (const kind of ["memory", "file"] as const) {
         expect(taskOf(fixture, root)).toBeNull();
         expect(fixture.store.tasksByState().length).toBe(tasksBefore);
         expect(journalLength(fixture)).toBe(eventsBefore);
+
+        // A reply is never a task: only a thread's root can be promoted.
+        const reply = await fixture.threads.post(
+          fixture.caller,
+          { re: root, text: "a reply" },
+          signal(),
+        );
+        const eventsAfterReply = journalLength(fixture);
+        await refuses(
+          fixture.tasks.createTask(
+            fixture.caller,
+            { re: reply.message.id },
+            signal(),
+          ),
+          400,
+          "invalid_request",
+        );
+        expect(taskOf(fixture, reply.message.id)).toBeNull();
+        expect(journalLength(fixture)).toBe(eventsAfterReply);
 
         // A deleted root is refused without being adopted or writing anything.
         const gone = await postThread(fixture, "root to delete");

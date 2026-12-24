@@ -634,6 +634,28 @@ export class BoardStore {
               Number(journalRow.seq),
             );
           }
+          // A deleted root takes its open task with it: nothing can claim or
+          // wait on work whose instructions are gone. The label is not bumped,
+          // because the delete just cleared the message's labels.
+          const task = this.taskRow(tx.rows, numeric);
+          if (task) {
+            const state = String(task.state);
+            if (state !== "completed" && state !== "canceled") {
+              tx.run(
+                "UPDATE task_state SET state = 'canceled', claim_token = NULL, claim_until = NULL, claim_holder = NULL, data = ? WHERE message_id = ?",
+                JSON.stringify({
+                  ...this.taskRecordOf(task),
+                  reason: "deleted",
+                }),
+                numeric,
+              );
+              tx.journal("task.canceled", input.actor, {
+                id: numeric,
+                reason: "deleted",
+                state: "canceled",
+              });
+            }
+          }
           tx.journal("message.deleted", input.actor, {
             id: numeric,
             thread: Number(row.thread),
@@ -1260,6 +1282,14 @@ export class BoardStore {
                   row.claim_until === null ? null : String(row.claim_until),
               },
             };
+          }
+          // Taking over a claim whose lease lapsed: followers learn the previous
+          // holder's claim expired before they see the new one.
+          if (String(row.state) === "claimed") {
+            tx.journal("task.expired", null, {
+              id: numeric,
+              epoch: Number(row.epoch),
+            });
           }
           const epoch = Number(row.epoch) + 1;
           const until = this.leaseUntil(input.leaseSeconds);
@@ -2154,11 +2184,12 @@ export class BoardStore {
     }
     const out = new Map<string, { channel: string; deleted: boolean }>();
     if (numeric.length === 0) return out;
-    const placeholders = numeric.map(() => "?").join(", ");
+    // One bound parameter however many ids: a Durable Object statement binds
+    // 100 at most, and a typing snapshot can name more threads than that.
     const rows = this.storage.sql
       .exec(
-        `SELECT id, channel, deleted FROM messages WHERE id IN (${placeholders})`,
-        ...numeric,
+        "SELECT id, channel, deleted FROM messages WHERE id IN (SELECT value FROM json_each(?))",
+        JSON.stringify(numeric),
       )
       .toArray();
     for (const row of rows) {

@@ -13,7 +13,7 @@ import {
 } from "@vercel/board";
 import { FULL_ACCESS, InvalidCan, parseCan } from "@vercel/board/access";
 import type { Access } from "@vercel/board/access";
-import { WAITER_DEFAULTS } from "../events/waiters.ts";
+import { sleepUnheld, WAITER_DEFAULTS } from "../events/waiters.ts";
 import { matchesLabels, type LabelCondition } from "../model/filters.ts";
 import {
   messageRef,
@@ -44,12 +44,12 @@ const SYNC_ACTOR = "board:sync";
 const PROFILE_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 export interface InboxRoutesOptions {
-  /** Maximum concurrent held `inboxEvents` long-polls before returning 503. */
+  /** Maximum concurrent held `inboxEvents` long-polls; past it a read sleeps slotless and answers empty. */
   maxWaiters?: number;
+  /** How long a read past the cap sleeps before its empty page (ms). */
+  saturatedHoldMs?: number;
   /** Maximum per-leg wait duration before re-checking snoozes/aborts (ms). */
   cadenceMs?: number;
-  /** Retry-After header seconds on waiter saturation. */
-  retryAfterSeconds?: number;
 }
 
 export type InboxRoutes = Pick<
@@ -182,8 +182,8 @@ export function createInboxRoutes(
 ): InboxRoutes {
   const maxWaiters = options.maxWaiters ?? WAITER_DEFAULTS.maxWaiters;
   const cadenceMs = options.cadenceMs ?? WAITER_DEFAULTS.cadenceMs;
-  const retryAfterSeconds =
-    options.retryAfterSeconds ?? WAITER_DEFAULTS.retryAfterSeconds;
+  const saturatedHoldMs =
+    options.saturatedHoldMs ?? WAITER_DEFAULTS.saturatedHoldMs;
   let activeWaiters = 0;
 
   function readableMessage(identity: InboxIdentity, id: string): MessageView {
@@ -464,15 +464,14 @@ export function createInboxRoutes(
       }
 
       if (activeWaiters >= maxWaiters) {
-        throw new HttpError(
-          503,
-          "events_saturated",
-          "this board is holding as many held inbox waits as it will",
-          {
-            hint: "retry after the pause the answer names; the feed reads on from the same cursor",
-            retryAfter: retryAfterSeconds,
-          },
+        // Past the cap the read takes no slot: it sleeps a bounded while and
+        // answers an empty page at its cursor. A refusal would close a
+        // streaming client's feed and send it straight back to reconnect.
+        await sleepUnheld(
+          Math.min(deadline - Date.now(), saturatedHoldMs),
+          signal,
         );
+        return { events: [], cursor: messageRef(cursor) };
       }
 
       activeWaiters++;

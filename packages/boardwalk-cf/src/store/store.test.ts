@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BoardStore } from "./store.ts";
@@ -1477,7 +1477,6 @@ describe("the board store's durability", () => {
 
 describe("the storage seam swap", () => {
   test("the same operations run over a fresh in-memory instance built through the seam", () => {
-    mkdirSync("/tmp/opencode", { recursive: true });
     // The store only ever sees the Storage interface, so a second independent
     // SQLite instance behaves identically — the seam, not the engine.
     const a = new BoardStore(new ShimStorage(":memory:"));

@@ -1365,4 +1365,118 @@ describe("sync routes", () => {
       "forbidden",
     );
   });
+
+  test("a labels import writes the labels, fenced by its conditions, and needs label permission", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const id = await importRoot(fx);
+
+    await expect(
+      fx.routes.syncImport(fx.caller, {
+        op: "labels",
+        author,
+        from: "conformance",
+        message: id,
+        set: { triage: "open" },
+        unset: ["conformance"],
+      }),
+    ).resolves.toEqual({ message: id });
+    const read = fx.store.getMessage(id);
+    if (!read.ok) throw new Error("the imported message is gone");
+    expect(read.value.labels).toEqual({ triage: "open" });
+    const journaled = fx.store
+      .eventsAfter(0)
+      .filter((entry) => entry.type === "labels.changed");
+    expect(journaled).toHaveLength(1);
+
+    // A condition that no longer holds refuses, and nothing changes.
+    await refuses(
+      fx.routes.syncImport(fx.caller, {
+        op: "labels",
+        author,
+        from: "conformance",
+        message: id,
+        set: { triage: "closed" },
+        if: { triage: "stale" },
+      }),
+      409,
+      "label_conflict",
+    );
+    const after = fx.store.getMessage(id);
+    expect(after.ok && after.value.labels).toEqual({ triage: "open" });
+
+    // Sync without label: the import is refused instead of reporting success.
+    const syncOnly: VerifiedCaller = {
+      ...fx.caller,
+      identity: {
+        ...fx.caller.identity,
+        principal: {
+          ...fx.caller.identity.principal,
+          access: FULL_ACCESS.narrow(compileAccess({ dev: ["read", "sync"] })),
+        },
+      },
+    };
+    await refuses(
+      fx.routes.syncImport(syncOnly, {
+        op: "labels",
+        author,
+        from: "conformance",
+        message: id,
+        set: { triage: "closed" },
+      }),
+      403,
+      "forbidden",
+    );
+    const last = fx.store.getMessage(id);
+    expect(last.ok && last.value.labels).toEqual({ triage: "open" });
+  });
+
+  test("a failed inbox event counts one attempt per lease, not two", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    await fx.routes.inboxPush(fx.caller, {
+      key: "conformance",
+      events: [
+        {
+          id: "conformance-inbox-attempts",
+          event: {
+            kind: "message",
+            channel: "conformance:run",
+            thread: "conformance:run:attempts",
+            subthread: null,
+            message: "1",
+            isRoot: true,
+            text: "conformance: attempts",
+            context: null,
+            author,
+          },
+          raw: {},
+        },
+      ],
+    });
+    const attemptOf = (): number =>
+      Number(
+        fx.storage.sql
+          .exec(
+            "SELECT attempt FROM inbox_events WHERE thread = ?",
+            "conformance:run:attempts",
+          )
+          .toArray()[0]?.attempt,
+      );
+    const next = async () =>
+      (
+        await fx.routes.inboxNext(fx.caller, { key: "conformance", limit: 50 })
+      ).items.filter((item) => item.thread === "conformance:run:attempts");
+
+    const first = await next();
+    expect(first).toHaveLength(1);
+    expect(attemptOf()).toBe(1);
+    await fx.routes.inboxAck(fx.caller, {
+      key: "conformance",
+      id: first[0]!.id,
+      lease: first[0]!.lease,
+      error: "platform said no",
+    });
+    expect(attemptOf()).toBe(1);
+  });
 });

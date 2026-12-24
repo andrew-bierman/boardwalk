@@ -51,7 +51,9 @@ Minimal `wrangler.jsonc` bindings (omit `d1_databases` / `r2_buckets` if you onl
   "name": "boardwalk-worker",
   "main": "src/index.ts",
   "compatibility_date": "2026-10-26",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "enable_request_signal"],
+  // Required in production: without it every request is refused with 500 board_url_required.
+  "vars": { "BOARD_URL": "https://<your-worker>.workers.dev" },
   "durable_objects": {
     "bindings": [{ "name": "BOARD", "class_name": "BoardBackendDO" }],
   },

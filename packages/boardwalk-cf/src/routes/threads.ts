@@ -752,7 +752,9 @@ export function createThreadsRoutes(
       const identity = identityOf(caller);
       const channel = ensureChannel(query.channel);
       if (!identity.access.readable(channel)) {
-        return { messages: [], cursor: "0" };
+        // The caller's own cursor comes back, so regaining read access later
+        // does not replay the channel from the start.
+        return { messages: [], cursor: query.after ?? "0" };
       }
       const feed = store.channelFeed(channel, {
         after: query.after,
