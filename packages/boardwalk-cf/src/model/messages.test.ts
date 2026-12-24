@@ -109,13 +109,26 @@ describe("row to message view", () => {
     });
   });
 
-  test("a tombstone stays readable with its flag, text kept as stored", () => {
+  test("a tombstone stays readable with text, labels, and reactions blanked", () => {
     const view = rowToMessage(
-      messageRow({ deleted: 1, text: "gone soon", no_sync: 1 }),
+      messageRow({
+        deleted: 1,
+        text: "gone soon",
+        labels: JSON.stringify({ triage: "secret" }),
+        reactions: JSON.stringify({ "👍": ["ada"] }),
+        no_sync: 1,
+      }),
     );
     expect(view).toMatchObject({
       ok: true,
-      value: { deleted: true, text: "gone soon", noSync: true },
+      value: {
+        deleted: true,
+        text: "",
+        labels: {},
+        reactions: {},
+        blocks: [],
+        noSync: true,
+      },
     });
   });
 
