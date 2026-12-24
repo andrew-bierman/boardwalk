@@ -51,13 +51,19 @@ import {
 } from "../model/filters.ts";
 import { matchesActorFilter } from "../model/profiles.ts";
 import type {
+  BoardAuthor,
   BoardLabels,
   JournalEntry,
   JsonValue,
   TaskStateName,
 } from "../model/types.ts";
 import type { BoardStore } from "../store/store.ts";
-import { toViewPayload } from "../events/view.ts";
+import {
+  eventActor,
+  toEventPayload,
+  toViewPayload,
+  type EventActors,
+} from "../events/view.ts";
 import type { WaiterRefusal, Waiters } from "../events/waiters.ts";
 
 /** The protocol's long-poll ceiling, in seconds. */
@@ -354,36 +360,41 @@ function messageForEvent(
 
 /**
  * One journal row → one Board event view: the seq is the cursor, the row's
- * type and time carry over, and the payload reads as clients see it — ids as
- * refs, a claim's token left out, the board's own label namespace folded away.
+ * type and time carry over, the payload reads as clients see it — ids as refs,
+ * a claim's token left out, the board's own label namespace folded away — and
+ * the actor who did it is attached when the board knows them.
  */
 function toEventView(
   row: JournalEntry,
   message: MessageView | null,
+  actors: EventActors,
   asNow = false,
 ): BoardEventView {
-  const payload = toViewPayload(row.payload, message?.deleted === true);
+  const payload = toEventPayload(
+    row.type,
+    row.payload,
+    {
+      actor: row.actor,
+      thread: message?.thread ?? message?.id ?? null,
+      authors: actors.byActor,
+    },
+    message?.deleted === true,
+  );
   if (asNow && message !== null && !message.deleted) {
     if ("text" in payload) payload.text = message.text;
     if ("labels" in payload) payload.labels = message.labels;
     if ("channel" in payload) payload.channel = message.channel;
   }
-  const event: {
-    cursor: string;
-    type: string;
-    createdAt: string;
-    payload: Record<string, JsonValue>;
-    message?: MessageView;
-  } = {
+  const event = {
     cursor: String(row.seq),
     type: row.type,
     createdAt: row.createdAt,
     payload,
+    ...(message !== null ? { message } : {}),
   };
-  if (message !== null) event.message = message;
-  // The journal row is the stored truth; its view shape is the protocol's.
-  // The mapping is typed here once and pinned by the route's tests.
-  return event as unknown as BoardEventView;
+  const actor = eventActor(payload, message, actors);
+  const withActor = actor !== undefined ? { ...event, actor } : event;
+  return withActor as BoardEventView;
 }
 
 /** The message a row's payload names, as a ref; null when it names none. */
@@ -404,6 +415,19 @@ export function createEventsRoutes(
     Math.max(options.pageSize ?? DEFAULT_PAGE, 1),
     MAX_PAGE,
   );
+
+  /** Known authors by actor id, for normalizing legacy rows and attaching actors. */
+  function eventAuthors(): EventActors {
+    const byActor = new Map<string, BoardAuthor>();
+    const views = new Map<string, NonNullable<MessageView["author"]>>();
+    for (const entry of store.seenActors()) {
+      byActor.set(entry.author.by.actor, entry.author.by);
+      if (entry.author.view !== null) {
+        views.set(entry.author.by.actor, entry.author.view);
+      }
+    }
+    return { byActor, views };
+  }
 
   /** Where the feed starts: omitted reads from now, "" from the very start. */
   function anchorOf(raw: string | undefined): number {
@@ -470,6 +494,7 @@ export function createEventsRoutes(
   ): { events: BoardEventView[]; cursor: number; full: boolean } {
     const rows = store.eventsAfter(from, pageSize);
     const { knownHandles, knownActors } = actorLookups(input, access, me);
+    const authors = eventAuthors();
     const matched: BoardEventView[] = [];
     let cursor = from;
     for (const row of rows) {
@@ -499,7 +524,7 @@ export function createEventsRoutes(
           rootLabels,
         )
       ) {
-        matched.push(toEventView(row, message));
+        matched.push(toEventView(row, message, authors));
       }
     }
     return { events: matched, cursor, full: rows.length >= pageSize };
@@ -515,6 +540,7 @@ export function createEventsRoutes(
     const head = store.journalHead();
     if (head === 0) return { events: [], cursor: "0" };
     const { knownHandles, knownActors } = actorLookups(input, access, me);
+    const authors = eventAuthors();
     const messageCache = new Map<string, MessageView | null>();
     const readCached = (id: string): MessageView | null => {
       if (messageCache.has(id)) return messageCache.get(id) ?? null;
@@ -554,7 +580,7 @@ export function createEventsRoutes(
             rootLabels,
           )
         ) {
-          collected.push(toEventView(row, message, true));
+          collected.push(toEventView(row, message, authors, true));
           if (collected.length >= last) break;
         }
       }

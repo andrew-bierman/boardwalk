@@ -27,7 +27,12 @@ import { redactTombstone } from "../model/messages.ts";
 import type { JournalEntry, JsonValue } from "../model/types.ts";
 import type { BoardStore } from "../store/store.ts";
 import type { SyncStore } from "../store/sync-store.ts";
-import { toViewPayload } from "../events/view.ts";
+import {
+  eventActor,
+  toEventPayload,
+  toViewPayload,
+  type EventActors,
+} from "../events/view.ts";
 import type { WaiterRefusal, Waiters } from "../events/waiters.ts";
 
 /** The protocol's long-poll ceiling, in seconds. */
@@ -189,16 +194,30 @@ export { toViewPayload };
 export function eventView(
   row: JournalEntry,
   message: MessageView | null,
+  actors: EventActors = { byActor: new Map(), views: new Map() },
 ): BoardEventView {
   const view = message === null ? null : redactTombstone(message);
+  const payload = toEventPayload(
+    row.type,
+    row.payload,
+    {
+      actor: row.actor,
+      thread:
+        view?.thread ?? message?.thread ?? view?.id ?? message?.id ?? null,
+      authors: actors.byActor,
+    },
+    view?.deleted === true,
+  );
   const event = {
     cursor: String(row.seq),
     type: row.type,
     createdAt: row.createdAt,
-    payload: toViewPayload(row.payload, view?.deleted === true),
+    payload,
     ...(view !== null ? { message: view } : {}),
   };
-  return event as unknown as BoardEventView;
+  const actor = eventActor(payload, view ?? message, actors);
+  const withActor = actor !== undefined ? { ...event, actor } : event;
+  return withActor as BoardEventView;
 }
 
 // ---------------------------------------------------------------------------
@@ -235,11 +254,22 @@ export function createWatchersRoutes(
       payloadId === null ? null : store.getMessage(String(payloadId));
     const message =
       read !== null && read.ok ? redactTombstone(read.value) : null;
+    const actors: EventActors = {
+      byActor: new Map(),
+      views: new Map(),
+    };
+    for (const entry of store.seenActors()) {
+      actors.byActor.set(entry.author.by.actor, entry.author.by);
+      if (entry.author.view !== null) {
+        actors.views.set(entry.author.by.actor, entry.author.view);
+      }
+    }
     return {
       ...leased,
       event: eventView(
         row ?? { seq: 0, type: "", actor: null, payload: {}, createdAt: "" },
         message,
+        actors,
       ),
     };
   };

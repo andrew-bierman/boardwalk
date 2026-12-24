@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BoardStore } from "./store.ts";
 import { ShimStorage } from "../storage/shim.ts";
+import { commit, fenceless } from "./commit.ts";
 import type { AuthorBlob } from "../model/types.ts";
 
 const AUTHOR: AuthorBlob = {
@@ -1792,6 +1793,101 @@ describe("task state reporting and edit claim invalidation", () => {
         ok: true,
         value: { threads: [{}, {}] },
       });
+    } finally {
+      store.close();
+    }
+  });
+
+  test("reaction and label journal rows carry protocol payloads with the writer", () => {
+    const storage = new ShimStorage(":memory:");
+    const store = new BoardStore(storage);
+    try {
+      const posted = store.post({
+        channel: "dev",
+        text: "react and label me",
+        author: AUTHOR,
+      });
+      if (!posted.ok) throw new Error("fixture post failed");
+      const id = posted.value.id;
+      expect(
+        store.react(id, {
+          emoji: "eyes",
+          actor: "bob",
+          by: OTHER.by,
+          from: "slack:C1",
+        }),
+      ).toMatchObject({ ok: true });
+      expect(
+        store.setLabels(id, {
+          set: { triage: "urgent" },
+          unset: ["owner"],
+          actor: "bob",
+          by: OTHER.by,
+        }),
+      ).toMatchObject({ ok: true });
+
+      const rows = store.eventsAfter(0);
+      const reaction = rows.find((row) => row.type === "reaction.added");
+      expect(reaction?.payload).toEqual({
+        id: Number(id),
+        thread: id,
+        emoji: "eyes",
+        by: OTHER.by,
+        from: "slack:C1",
+      });
+      expect(Object.hasOwn(reaction?.payload as object, "actor")).toBe(false);
+      const labels = rows.find((row) => row.type === "labels.changed");
+      expect(labels?.payload).toEqual({
+        id: Number(id),
+        thread: id,
+        set: { triage: "urgent" },
+        unset: ["owner"],
+        by: OTHER.by,
+      });
+      expect(Object.hasOwn(labels?.payload as object, "actor")).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("deleting a message scrubs label deltas from its journal rows", () => {
+    const storage = new ShimStorage(":memory:");
+    const store = new BoardStore(storage);
+    try {
+      const posted = store.post({
+        channel: "dev",
+        text: "secret",
+        author: AUTHOR,
+      });
+      if (!posted.ok) throw new Error("fixture post failed");
+      const id = posted.value.id;
+      store.setLabels(id, {
+        set: { triage: "secret-label-value" },
+        unset: ["secret-label-name"],
+        actor: "ada",
+        by: AUTHOR.by,
+      });
+      commit(storage, {
+        claim: fenceless,
+        conflict: () => null,
+        apply: (tx) => {
+          tx.journal("labels.changed", "ada", {
+            id: Number(id),
+            thread: id,
+            set: { triage: "secret-inline-value" },
+            unset: ["secret-inline-name"],
+            by: AUTHOR.by,
+          });
+          return { ok: true, value: null };
+        },
+      });
+      store.deleteMessage(id, { actor: "ada" });
+      const rows = store.eventsAfter(0);
+      const serialized = JSON.stringify(rows);
+      expect(serialized).not.toContain("secret-label-value");
+      expect(serialized).not.toContain("secret-label-name");
+      expect(serialized).not.toContain("secret-inline-value");
+      expect(serialized).not.toContain("secret-inline-name");
     } finally {
       store.close();
     }

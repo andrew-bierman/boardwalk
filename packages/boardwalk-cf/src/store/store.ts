@@ -30,6 +30,7 @@ import {
 } from "../model/messages.ts";
 import type {
   AuthorBlob,
+  BoardAuthor,
   BoardLabels,
   JournalEntry,
   JsonValue,
@@ -283,12 +284,18 @@ function scrubJournalPayloadForMessage(
       changed = true;
     }
   }
-  if (Object.hasOwn(scrubbed, "labels")) {
-    const labels = scrubbed.labels;
-    if (!isRecord(labels) || Object.keys(labels).length > 0) {
-      scrubbed.labels = {};
-      changed = true;
+  for (const key of ["labels", "set"] as const) {
+    if (Object.hasOwn(scrubbed, key)) {
+      const labels = scrubbed[key];
+      if (!isRecord(labels) || Object.keys(labels).length > 0) {
+        scrubbed[key] = {};
+        changed = true;
+      }
     }
+  }
+  if (Array.isArray(scrubbed.unset) && scrubbed.unset.length > 0) {
+    scrubbed.unset = [];
+    changed = true;
   }
   for (const key of ["result", "reason", "kind", "origin"] as const) {
     if (Object.hasOwn(scrubbed, key) && scrubbed[key] !== null) {
@@ -306,6 +313,14 @@ function scrubJournalPayloadForMessage(
     }
   }
   return changed ? JSON.stringify(scrubbed) : null;
+}
+
+/** The author a label or reaction write carries: the caller's identity when given. */
+function authorOfWrite(
+  actor: string,
+  by: BoardAuthor | undefined,
+): BoardAuthor {
+  return by ?? { actor, principal: actor, profile: null };
 }
 
 /** Decodes a stored author blob; null when it isn't one. */
@@ -642,7 +657,13 @@ export class BoardStore {
 
   react(
     id: string,
-    input: { emoji: string; remove?: boolean; actor: string },
+    input: {
+      emoji: string;
+      remove?: boolean;
+      actor: string;
+      by?: BoardAuthor;
+      from?: string | null;
+    },
   ): StoreResult<MessageView> {
     const numeric = parseMessageRef(id);
     if (numeric === null) return refused(NOT_FOUND);
@@ -676,9 +697,10 @@ export class BoardStore {
             input.actor,
             {
               id: numeric,
+              thread: messageRef(thread),
               emoji: input.emoji,
-              actor: input.actor,
-              thread,
+              by: authorOfWrite(input.actor, input.by),
+              from: input.from ?? null,
             },
           );
           return this.readIn(tx, numeric);
@@ -694,6 +716,7 @@ export class BoardStore {
       unset?: readonly string[];
       if?: Record<string, string | null>;
       actor: string;
+      by?: BoardAuthor;
     },
   ): StoreResult<MessageView> {
     const numeric = parseMessageRef(id);
@@ -738,7 +761,10 @@ export class BoardStore {
           );
           tx.journal("labels.changed", input.actor, {
             id: numeric,
-            labels: labelApi.fromStoredLabels(merged),
+            thread: messageRef(this.threadOf(tx.rows, numeric)),
+            set: { ...(input.set ?? {}) },
+            unset: [...(input.unset ?? [])],
+            by: authorOfWrite(input.actor, input.by),
           });
           return this.readIn(tx, numeric);
         },

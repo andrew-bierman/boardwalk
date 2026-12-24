@@ -1176,4 +1176,132 @@ describe("the events long-poll", () => {
       fx.store.close();
     }
   });
+
+  test("label and reaction events carry protocol payloads and attach the actor", async () => {
+    const fx = makeFixture();
+    try {
+      const posted = fx.store.post({
+        channel: "dev",
+        text: "react and label me",
+        author: AUTHOR,
+      });
+      if (!posted.ok) throw new Error("fixture post failed");
+      const id = posted.value.id;
+      fx.store.setLabels(id, {
+        set: { status: "sensitive" },
+        unset: ["triage"],
+        actor: "ada",
+        by: AUTHOR.by,
+      });
+      fx.store.react(id, { emoji: "eyes", actor: "ada", by: AUTHOR.by });
+
+      const page = await fx.events(
+        CALLER,
+        { after: "0" },
+        new AbortController().signal,
+      );
+      const labels = page.events.find(
+        (event) => event.type === "labels.changed",
+      );
+      expect(labels?.payload).toEqual({
+        id,
+        thread: id,
+        set: { status: "sensitive" },
+        unset: ["triage"],
+        by: AUTHOR.by,
+      });
+      expect(labels?.actor).toMatchObject({
+        id: "ada",
+        ...AUTHOR.view,
+      });
+      expect(Object.hasOwn(labels?.payload as object, "actor")).toBe(false);
+
+      const reaction = page.events.find(
+        (event) => event.type === "reaction.added",
+      );
+      expect(reaction?.payload).toEqual({
+        id,
+        thread: id,
+        emoji: "eyes",
+        by: AUTHOR.by,
+        from: null,
+      });
+      expect(reaction?.actor).toMatchObject({
+        id: "ada",
+        ...AUTHOR.view,
+      });
+      expect(Object.hasOwn(reaction?.payload as object, "actor")).toBe(false);
+    } finally {
+      fx.store.close();
+    }
+  });
+
+  test("legacy label and reaction journal rows normalize on read and keep their actor", async () => {
+    const storage = new ShimStorage(":memory:");
+    const store = new BoardStore(storage);
+    try {
+      const posted = store.post({
+        channel: "dev",
+        text: "legacy rows",
+        author: AUTHOR,
+      });
+      if (!posted.ok) throw new Error("fixture post failed");
+      const id = posted.value.id;
+      commit(storage, {
+        claim: fenceless,
+        conflict: () => null,
+        apply: (tx) => {
+          tx.journal("labels.changed", "ada", {
+            id: Number(id),
+            labels: { triage: "old" },
+          });
+          tx.journal("reaction.added", "ada", {
+            id: Number(id),
+            emoji: "eyes",
+            actor: "ada",
+          });
+          return { ok: true, value: null };
+        },
+      });
+      const waiters = createWaiters({ cadenceMs: CADENCE_MS });
+      const { events } = createEventsRoutes(store, waiters);
+      const page = await events(
+        CALLER,
+        { after: "0" },
+        new AbortController().signal,
+      );
+      const labels = page.events.find(
+        (event) => event.type === "labels.changed",
+      );
+      expect(labels?.payload).toEqual({
+        id,
+        thread: id,
+        set: { triage: "old" },
+        unset: [],
+        by: AUTHOR.by,
+      });
+      expect(labels?.actor).toMatchObject({
+        id: "ada",
+        ...AUTHOR.view,
+      });
+      expect(Object.hasOwn(labels?.payload as object, "actor")).toBe(false);
+
+      const reaction = page.events.find(
+        (event) => event.type === "reaction.added",
+      );
+      expect(reaction?.payload).toEqual({
+        id,
+        thread: id,
+        emoji: "eyes",
+        by: AUTHOR.by,
+        from: null,
+      });
+      expect(reaction?.actor).toMatchObject({
+        id: "ada",
+        ...AUTHOR.view,
+      });
+    } finally {
+      store.close();
+    }
+  });
 });

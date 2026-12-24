@@ -675,6 +675,8 @@ export function createSyncRoutes(
           emoji: body.emoji,
           remove: body.remove ?? false,
           actor: actorId,
+          by: authorBlob.by,
+          from: body.from ?? null,
         });
         if (!written.ok) {
           if (written.refusal.code === "not_found") return { message: null };
