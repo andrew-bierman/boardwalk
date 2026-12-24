@@ -182,11 +182,11 @@ for (const kind of ["memory", "file"] as const) {
         const deleted = store.deleteMessage(id, { revision: 1, actor: "ada" });
         expect(deleted).toMatchObject({
           ok: true,
-          value: { deleted: true, text: "gone soon", version: 2, revision: 2 },
+          value: { deleted: true, text: "", version: 2, revision: 2 },
         });
         expect(store.getMessage(id)).toMatchObject({
           ok: true,
-          value: { deleted: true, text: "gone soon" },
+          value: { deleted: true, text: "" },
         });
         expect(store.edit(id, { text: "no", actor: "ada" })).toEqual({
           ok: false,

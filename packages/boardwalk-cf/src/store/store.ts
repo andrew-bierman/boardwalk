@@ -253,6 +253,56 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Rewrites one stored journal payload that targets a deleted message so no
+ * deleted body text, labels, reactions, or task result survives in the log.
+ * Answers null when the payload targets another message or is already clean.
+ */
+function scrubJournalPayloadForMessage(
+  rawPayload: string,
+  numericId: number,
+): string | null {
+  const parsed = decodeStoredJson(rawPayload);
+  if (!isRecord(parsed)) return null;
+  const targetsMessage =
+    parsed.id === numericId ||
+    parsed.id === String(numericId) ||
+    parsed.message_id === numericId ||
+    parsed.message_id === String(numericId);
+  if (!targetsMessage) return null;
+  const scrubbed: Record<string, unknown> = { ...parsed };
+  let changed = false;
+  for (const key of ["text", "emoji", "actor"] as const) {
+    if (Object.hasOwn(scrubbed, key) && scrubbed[key] !== "") {
+      scrubbed[key] = "";
+      changed = true;
+    }
+  }
+  if (Object.hasOwn(scrubbed, "labels")) {
+    const labels = scrubbed.labels;
+    if (!isRecord(labels) || Object.keys(labels).length > 0) {
+      scrubbed.labels = {};
+      changed = true;
+    }
+  }
+  for (const key of ["result", "reason", "kind", "origin"] as const) {
+    if (Object.hasOwn(scrubbed, key) && scrubbed[key] !== null) {
+      scrubbed[key] = null;
+      changed = true;
+    }
+  }
+  for (const key of ["attachments", "links"] as const) {
+    if (Object.hasOwn(scrubbed, key)) {
+      const list = scrubbed[key];
+      if (!Array.isArray(list) || list.length > 0) {
+        scrubbed[key] = [];
+        changed = true;
+      }
+    }
+  }
+  return changed ? JSON.stringify(scrubbed) : null;
+}
+
 /** Decodes a stored author blob; null when it isn't one. */
 function decodeStoredAuthor(value: SqlValue): AuthorBlob | null {
   const parsed = decodeStoredJson(value);
@@ -518,7 +568,7 @@ export class BoardStore {
           if (!row || row.deleted === 1)
             return { ok: false, conflict: NOT_FOUND };
           tx.run(
-            "UPDATE messages SET deleted = 1, version = version + 1, revision = revision + 1 WHERE id = ?",
+            "UPDATE messages SET text = '', labels = '{}', reactions = '{}', deleted = 1, version = version + 1, revision = revision + 1 WHERE id = ?",
             numeric,
           );
           tx.run("DELETE FROM messages_fts WHERE rowid = ?", numeric);
@@ -531,6 +581,23 @@ export class BoardStore {
             "DELETE FROM message_link_attachments WHERE message_id = ?",
             numeric,
           );
+          const journalRows = tx.rows(
+            "SELECT seq, payload FROM journal WHERE payload LIKE ?",
+            `%${numeric}%`,
+          );
+          for (const journalRow of journalRows) {
+            if (typeof journalRow.payload !== "string") continue;
+            const scrubbed = scrubJournalPayloadForMessage(
+              journalRow.payload,
+              numeric,
+            );
+            if (scrubbed === null) continue;
+            tx.run(
+              "UPDATE journal SET payload = ? WHERE seq = ?",
+              scrubbed,
+              Number(journalRow.seq),
+            );
+          }
           tx.journal("message.deleted", input.actor, {
             id: numeric,
             thread: Number(row.thread),
