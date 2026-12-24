@@ -152,6 +152,24 @@ function renameMentions(
   );
 }
 
+/** Platform locations an import names must start under the sync key it came through. */
+function ensureOriginKey(
+  locations: readonly (string | null | undefined)[],
+  from: string,
+): void {
+  for (const location of locations) {
+    if (
+      location !== null &&
+      location !== undefined &&
+      !location.startsWith(`${from}:`)
+    ) {
+      throw badRequest(
+        `an import's platform locations belong to its sync key: ${location} isn't ${from}'s`,
+      );
+    }
+  }
+}
+
 function limitOf(
   limit: number | undefined,
   fallback: number,
@@ -364,6 +382,15 @@ export function createSyncRoutes(
           "an import names the sync key it came through: pass `from`",
         );
       }
+      const mentioned =
+        body.op === "post" || body.op === "edit" ? (body.mentioned ?? []) : [];
+      for (const user of [body.author, ...mentioned]) {
+        if (!user.id.startsWith(`${body.from}:`)) {
+          throw forbidden(
+            `${user.id} isn't a user of ${body.from}: their ID starts with its key`,
+          );
+        }
+      }
       if (body.op === "post") {
         if ((body.channel === undefined) === (body.re === undefined)) {
           throw badRequest("an import needs `channel`; a reply needs `re`");
@@ -390,21 +417,10 @@ export function createSyncRoutes(
         }
         const origin = body.origin ?? null;
         if (origin !== null) {
-          for (const location of [
-            origin.channel,
-            origin.thread,
-            origin.subthread,
-          ]) {
-            if (
-              location !== null &&
-              location !== undefined &&
-              !location.startsWith(`${body.from}:`)
-            ) {
-              throw badRequest(
-                `an import's platform locations belong to its sync key: ${location} isn't ${body.from}'s`,
-              );
-            }
-          }
+          ensureOriginKey(
+            [origin.channel, origin.thread, origin.subthread],
+            body.from,
+          );
         }
         const clientId =
           body.id === undefined
@@ -416,6 +432,20 @@ export function createSyncRoutes(
             if (!identity.access.can("sync", replay.value.channel)) {
               throw forbidden(
                 `this token can't sync in ${replay.value.channel}`,
+              );
+            }
+            // A replay answers only the same import, in the same channel.
+            if (
+              replay.value.channel !== channel ||
+              replay.value.from !== body.from ||
+              replay.value.by.principal !== authorBlob.by.principal ||
+              replay.value.by.actor !== authorBlob.by.actor ||
+              replay.value.by.profile !== authorBlob.by.profile
+            ) {
+              throw new HttpError(
+                409,
+                "duplicate_id",
+                "that id was already used for a different write",
               );
             }
             // A retry after a crash between the message write and its records
@@ -557,6 +587,7 @@ export function createSyncRoutes(
           "a change names its message by `origin` or by `message`, one or the other",
         );
       }
+      if (origin !== null) ensureOriginKey([origin.thread], body.from);
       const id =
         origin !== null
           ? sync.locate({
@@ -566,8 +597,36 @@ export function createSyncRoutes(
           : parseMessageRef(body.message!);
       const read = id === null ? null : store.getMessage(String(id));
       if (read === null || !read.ok) return { message: null };
+      const isEditOrDelete = body.op === "edit" || body.op === "delete";
       if (!identity.access.can("sync", read.value.channel)) {
+        if (isEditOrDelete) {
+          throw forbidden(`this token can't sync in ${read.value.channel}`);
+        }
         return { message: null };
+      }
+      if (isEditOrDelete) {
+        const verb = body.op === "edit" ? "edit" : "delete";
+        const samePrincipal = read.value.by.principal === identity.principalId;
+        if (origin !== null) {
+          // A platform edit can carry a different collaborator author under
+          // the same importer, but another principal never owns its origin.
+          if (!samePrincipal || read.value.from !== body.from) {
+            throw forbidden(
+              `only this sync's principal can ${verb} a message by origin`,
+            );
+          }
+        } else {
+          const authored =
+            samePrincipal &&
+            read.value.by.actor === actorId &&
+            read.value.by.profile === body.author.id;
+          if (!authored) {
+            throw forbidden(`only the author can ${verb} a message`);
+          }
+        }
+        if (!identity.access.can("post", read.value.channel)) {
+          throw forbidden(`this token can't post in ${read.value.channel}`);
+        }
       }
       const text =
         body.op === "edit"
@@ -584,10 +643,9 @@ export function createSyncRoutes(
           ...(revision !== undefined ? { revision } : {}),
           actor: actorId,
         });
-        if (written.ok) {
-          store.refreshActor(authorBlob);
-        }
-        if (written.ok && body.mentioned && body.mentioned.length > 0) {
+        if (!written.ok) throw storeRefusalToError(written.refusal);
+        store.refreshActor(authorBlob);
+        if (body.mentioned && body.mentioned.length > 0) {
           const mentionedBlobs = body.mentioned.map((user) => ({
             by: {
               actor: `${identity.principalId}+${user.id}`,
@@ -599,7 +657,7 @@ export function createSyncRoutes(
           store.recordMentionedActors(read.value.channel, mentionedBlobs);
           for (const blob of mentionedBlobs) store.refreshActor(blob);
         }
-        return { message: written.ok ? String(id) : null };
+        return { message: String(id) };
       }
       if (body.op === "delete") {
         const written = store.deleteMessage(String(id), {
@@ -608,13 +666,9 @@ export function createSyncRoutes(
         });
         if (written.ok || written.refusal.code === "not_found") {
           store.refreshActor(authorBlob);
+          return { message: String(id) };
         }
-        return {
-          message:
-            written.ok || written.refusal.code === "not_found"
-              ? String(id)
-              : null,
-        };
+        throw storeRefusalToError(written.refusal);
       }
       if (body.op === "react") {
         const written = store.react(String(id), {
