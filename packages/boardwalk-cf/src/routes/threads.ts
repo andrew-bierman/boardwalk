@@ -384,8 +384,12 @@ function ensureText(text: string, hasAttachments = false): void {
 }
 
 /** Refuse a client id reserved for the board, another client's key, or sync imports. */
-function ensureClientId(id: string | undefined, principalId: string): void {
-  const refusal = clientIdRefusal(id, principalId);
+function ensureClientId(
+  caller: Caller,
+  id: string | undefined,
+  principalId: string,
+): void {
+  const refusal = clientIdRefusal(caller, id, principalId);
   if (refusal !== null) throw badRequest(refusal);
 }
 
@@ -964,7 +968,7 @@ export function createThreadsRoutes(
     /** The caller's own post with a client id, as it landed. */
     async posted(caller, body): Promise<Protocol["posted"]["output"]> {
       const identity = identityOf(caller);
-      ensureClientId(body.id, identity.principalId);
+      ensureClientId(caller, body.id, identity.principalId);
       const found = store.findByClient(body.id);
       if (found.ok) {
         const message = viewOf(found.value);
@@ -1034,7 +1038,7 @@ export function createThreadsRoutes(
           re: rootId,
           replyTo: input.re === rootId ? null : input.re,
         };
-        ensureClientId(input.id, identity.principalId);
+        ensureClientId(caller, input.id, identity.principalId);
         if (input.id !== undefined) {
           const replay = ownPost(identity, input.id, place);
           if (replay !== null) return { message: replay };
@@ -1067,7 +1071,7 @@ export function createThreadsRoutes(
       }
       options.validateBlocks?.(input.text);
       const place = { channel, re: null, replyTo: null };
-      ensureClientId(input.id, identity.principalId);
+      ensureClientId(caller, input.id, identity.principalId);
       if (input.id !== undefined) {
         const replay = ownPost(identity, input.id, place);
         if (replay !== null) return { message: replay };

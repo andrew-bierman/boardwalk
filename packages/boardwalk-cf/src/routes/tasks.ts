@@ -377,8 +377,12 @@ function ensureText(text: string | undefined): string {
 }
 
 /** Refuse a client id reserved for the board, another client's key, or sync imports. */
-function ensureClientId(id: string | undefined, principalId: string): void {
-  const refusal = clientIdRefusal(id, principalId);
+function ensureClientId(
+  caller: Caller,
+  id: string | undefined,
+  principalId: string,
+): void {
+  const refusal = clientIdRefusal(caller, id, principalId);
   if (refusal !== null) throw badRequest(refusal);
 }
 
@@ -906,7 +910,7 @@ export function createTasksRoutes(
         }
       }
 
-      ensureClientId(input.id, identity.principalId);
+      ensureClientId(caller, input.id, identity.principalId);
       // A retry of one that landed gets the task without it.
       if (input.id !== undefined) {
         const found = store.findByClient(input.id);
@@ -980,7 +984,7 @@ export function createTasksRoutes(
           "batch_too_large",
         );
       }
-      ensureClientId(input.id, identity.principalId);
+      ensureClientId(caller, input.id, identity.principalId);
 
       // The ids the batch's keys name, resolved against the batch's order.
       const keyOf = new Map<string, number>();

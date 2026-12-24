@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { VerifiedCaller } from "@vercel/board";
+import type { SelfCaller, VerifiedCaller } from "@vercel/board";
 import { FULL_ACCESS } from "@vercel/board/access";
 import { BoardStore } from "../src/store/store.ts";
 import { createTasksRoutes, type TasksRoutes } from "../src/routes/tasks.ts";
@@ -256,6 +256,41 @@ describe("reserved client ID prefixes", () => {
       expect(retried.tasks.map((task) => task.id)).toEqual(
         made.tasks.map((task) => task.id),
       );
+    } finally {
+      fixture.close();
+    }
+  });
+
+  test("in-process SelfCaller writes allow derived UUIDv8 client ids", async () => {
+    const fixture = makeFixture();
+    try {
+      const { messages, tasks } = fixture;
+      const selfCaller: SelfCaller = {
+        self: null,
+        origin: { via: { kind: "client", name: null } },
+      };
+      const derivedPost = "01234567-89ab-8cde-8f01-23456789abcd";
+      const derivedTask = "01234567-89ab-8cde-8f01-23456789abce";
+
+      const posted = await messages.post(
+        selfCaller,
+        { channel: "dev", text: "in-process post", id: derivedPost },
+        signal(),
+      );
+      expect(posted.message.id).toBeString();
+      const found = await messages.posted(
+        selfCaller,
+        { id: derivedPost },
+        signal(),
+      );
+      expect(found.message.id).toBe(posted.message.id);
+
+      const task = await tasks.createTask(
+        selfCaller,
+        { channel: "dev", text: "in-process task", id: derivedTask },
+        signal(),
+      );
+      expect(task.task.id).toBeString();
     } finally {
       fixture.close();
     }

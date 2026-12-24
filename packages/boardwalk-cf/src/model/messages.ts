@@ -1,4 +1,4 @@
-import type { BlockView, MessageView } from "@vercel/board";
+import type { BlockView, Caller, MessageView } from "@vercel/board";
 import { findBlocks } from "@vercel/board/schemas";
 import type {
   BoardLabels,
@@ -263,14 +263,24 @@ function isKeyIdOf(id: string, principalId: string): boolean {
 }
 
 /**
+ * A request to the board as verified from an external API caller, as opposed
+ * to a write the board's own code makes in-process (SelfCaller, schedule,
+ * watcher, or sync engine).
+ */
+function fromRequest(caller: Caller): boolean {
+  return "identity" in caller && (caller.origin.via?.kind ?? "api") === "api";
+}
+
+/**
  * Refusal message when a caller-supplied client id is reserved for the board's
  * own writes, another client's key, or sync imports; null when allowed.
  */
 export function clientIdRefusal(
+  caller: Caller,
   id: string | undefined,
   principalId: string,
 ): string | null {
-  if (id === undefined) return null;
+  if (!fromRequest(caller) || id === undefined) return null;
   if (DERIVED_ID.test(id)) {
     return "id: UUIDv8s are the board's own, for the writes it makes itself";
   }
