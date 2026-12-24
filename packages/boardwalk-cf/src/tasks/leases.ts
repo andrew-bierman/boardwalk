@@ -5,10 +5,12 @@
  *
  * A claim's lease is seconds — the protocol's default when the ask leaves it
  * out, refused as a typed 400 under the floor or past the ceiling this board
- * grants. The fencing token is the SHA-256 of the claim's secret, hex: the
- * secret itself is never stored or shown again. Expiry is derived, never
- * written: a lease whose end has passed reads as no claim at all, so a held
- * claim wait only has to re-read to see it.
+ * grants. A claim carries a raw fencing token — the caller's token when it
+ * supplied one, or a fresh random secret — which the claim answer returns.
+ * Storage keeps only its SHA-256 hex, and every fenced write hashes the
+ * incoming token before comparing, so the raw token is never written down.
+ * Expiry is derived, never written: a lease whose end has passed reads as no
+ * claim at all, so a held claim wait only has to re-read to see it.
  */
 import { createHash } from "node:crypto";
 
@@ -48,7 +50,17 @@ export function resolveLease(requested: number | undefined): LeaseResolution {
   return { ok: true, seconds: Math.floor(requested) };
 }
 
-/** The fencing token a claim carries: the SHA-256 of its secret, hex. */
+/** A claim's raw fencing token: the caller's token, or a fresh random secret. */
+export function newClaimToken(token?: string): string {
+  if (token !== undefined) return token;
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  let hex = "";
+  for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
+  return hex;
+}
+
+/** A raw claim token as storage keeps it: the SHA-256 hex of the token. */
 export function claimToken(secret?: string): string {
   const material = secret ?? crypto.getRandomValues(new Uint8Array(32));
   return createHash("sha256").update(material).digest("hex");

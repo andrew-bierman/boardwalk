@@ -16,6 +16,7 @@ import {
 } from "../model/cursors.ts";
 import { createLabels } from "../model/labels.ts";
 import { isOrUnder } from "../model/profiles.ts";
+import { claimToken, newClaimToken } from "../tasks/leases.ts";
 import {
   guardJsonBytes,
   messageRef,
@@ -752,8 +753,9 @@ export class BoardStore {
     if (tooLarge) return refused(tooLarge);
     const needs = this.parseNeeds(input.needs, null);
     if (needs === null) return refused({ code: "invalid_needs" });
-    const claim = input.claim === true && typeof input.token === "string";
-    const token = claim ? (input.token as string) : null;
+    const claim = input.claim === true;
+    const rawToken = claim ? newClaimToken(input.token) : null;
+    const tokenHash = rawToken === null ? null : claimToken(rawToken);
     const until = claim ? this.leaseUntil(input.leaseSeconds ?? 0) : null;
 
     return this.map(
@@ -827,7 +829,7 @@ export class BoardStore {
             id,
             state,
             epoch,
-            token,
+            tokenHash,
             until,
             claim ? input.author.by.actor : null,
             input.for ?? null,
@@ -869,8 +871,8 @@ export class BoardStore {
             value: {
               message: message.value,
               claim:
-                claim && token !== null && until !== null
-                  ? { epoch, token, until }
+                claim && rawToken !== null && until !== null
+                  ? { epoch, token: rawToken, until }
                   : null,
             },
           };
@@ -1184,7 +1186,24 @@ export class BoardStore {
         apply: (tx) => {
           const row = this.taskRow(tx.rows, numeric);
           if (!row) return { ok: false, conflict: NOT_FOUND };
-          if (!this.claimable(row))
+          if (!this.claimable(row)) {
+            // A retry carrying the live claim's own token is idempotent: answer
+            // the claim that is already held, without bumping its epoch.
+            if (this.holdsLiveToken(row, input.token)) {
+              const message = this.readIn(tx, numeric);
+              if (!message.ok) return message;
+              return {
+                ok: true,
+                value: {
+                  message: message.value,
+                  claim: {
+                    epoch: Number(row.epoch),
+                    token: input.token,
+                    until: String(row.claim_until),
+                  },
+                },
+              };
+            }
             return {
               ok: false,
               conflict: {
@@ -1195,12 +1214,13 @@ export class BoardStore {
                   row.claim_until === null ? null : String(row.claim_until),
               },
             };
+          }
           const epoch = Number(row.epoch) + 1;
           const until = this.leaseUntil(input.leaseSeconds);
           tx.run(
             "UPDATE task_state SET state = 'claimed', epoch = ?, claim_token = ?, claim_until = ?, claim_holder = ? WHERE message_id = ?",
             epoch,
-            input.token,
+            claimToken(input.token),
             until,
             input.actor,
             numeric,
@@ -2934,11 +2954,21 @@ export class BoardStore {
     return state === "claimed" && !this.claimLive(row);
   }
 
+  private holdsLiveToken(row: SqlRow, token: string): boolean {
+    return (
+      String(row.state) === "claimed" &&
+      typeof row.claim_token === "string" &&
+      row.claim_token === claimToken(token) &&
+      this.claimLive(row)
+    );
+  }
+
   private holdsClaim(row: SqlRow, epoch: number, token: string): boolean {
     return (
       String(row.state) === "claimed" &&
       Number(row.epoch) === epoch &&
-      row.claim_token === token &&
+      typeof row.claim_token === "string" &&
+      row.claim_token === claimToken(token) &&
       this.claimLive(row)
     );
   }
