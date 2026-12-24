@@ -127,6 +127,13 @@ async function claimTask(
   return answer.claim;
 }
 
+/** The task view on a root, read straight from the store. */
+function taskOf(fixture: Fixture, id: string) {
+  const read = fixture.store.getMessage(id);
+  if (!read.ok) throw new Error(`no message at ${id}`);
+  return read.value.task ?? null;
+}
+
 for (const kind of ["memory", "file"] as const) {
   describe(`blockTask claim proof on ${kind}`, () => {
     test("a non-owner claim holder blocks the task with its epoch and token", async () => {
@@ -221,6 +228,11 @@ for (const kind of ["memory", "file"] as const) {
         );
 
         // The refused attempts left the claim intact for the valid proof.
+        expect(taskOf(fixture, id)).toMatchObject({
+          state: "claimed",
+          epoch: claim.epoch,
+          claim: { actor: "agent:bob" },
+        });
         const blocked = await fixture.routes.blockTask(
           fixture.other,
           {
@@ -257,6 +269,10 @@ for (const kind of ["memory", "file"] as const) {
           409,
           "task_blocked",
         );
+        expect(taskOf(fixture, held)).toMatchObject({
+          state: "blocked",
+          blocked: { kind: null, reason: "first hold" },
+        });
         const unblocked = await fixture.routes.unblockTask(
           fixture.owner,
           { id: held },
@@ -286,6 +302,11 @@ for (const kind of ["memory", "file"] as const) {
           409,
           "task_finished",
         );
+        expect(taskOf(fixture, failed)).toMatchObject({
+          state: "failed",
+          reason: "broke",
+          claim: null,
+        });
 
         // And a non-owner without proof is still not the owner.
         await refuses(
