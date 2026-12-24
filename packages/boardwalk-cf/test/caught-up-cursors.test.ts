@@ -66,8 +66,9 @@ describe("caught-up polls echo the `after` cursor instead of rewinding", () => {
 
       // A message id is also a valid `after`; the caught-up page still echoes
       // exactly what was asked for, not a re-encoded boundary.
-      const newestRoot = first.threads[first.threads.length - 1]?.message.id;
-      expect(typeof newestRoot).toBe("string");
+      const newestThread = first.threads[first.threads.length - 1];
+      if (newestThread === undefined) throw new Error("expected a thread");
+      const newestRoot = newestThread.message.id;
       const afterMessage = await team.threads({
         channel: "dev",
         after: newestRoot,
