@@ -35,6 +35,7 @@ import { FULL_ACCESS, parseCan } from "@vercel/board/access";
 import type { Access, Permission } from "@vercel/board/access";
 import { createLabels } from "../model/labels.ts";
 import {
+  clientIdRefusal,
   messageRef,
   parseMessageRef,
   redactTombstone,
@@ -375,21 +376,10 @@ function ensureText(text: string | undefined): string {
   return text;
 }
 
-/** Client-ID prefixes reserved for the board's own writers, never a caller. */
-const RESERVED_CLIENT_ID_PREFIXES = ["sync:", "key:"] as const;
-
-/** Refuse a client id that uses a prefix reserved for sync imports or client keys. */
-function ensureClientId(id: string | undefined): void {
-  if (id === undefined) return;
-  for (const prefix of RESERVED_CLIENT_ID_PREFIXES) {
-    if (id.startsWith(prefix)) {
-      throw badRequest(
-        prefix === "sync:"
-          ? "id: sync:… IDs are what sync imports, under the principal that imports them"
-          : "id: key:… IDs derive from a client's key, and are reserved for that client",
-      );
-    }
-  }
+/** Refuse a client id reserved for the board, another client's key, or sync imports. */
+function ensureClientId(id: string | undefined, principalId: string): void {
+  const refusal = clientIdRefusal(id, principalId);
+  if (refusal !== null) throw badRequest(refusal);
 }
 
 /** Clamp a page size to the protocol bounds. */
@@ -916,7 +906,7 @@ export function createTasksRoutes(
         }
       }
 
-      ensureClientId(input.id);
+      ensureClientId(input.id, identity.principalId);
       // A retry of one that landed gets the task without it.
       if (input.id !== undefined) {
         const found = store.findByClient(input.id);
@@ -990,7 +980,7 @@ export function createTasksRoutes(
           "batch_too_large",
         );
       }
-      ensureClientId(input.id);
+      ensureClientId(input.id, identity.principalId);
 
       // The ids the batch's keys name, resolved against the batch's order.
       const keyOf = new Map<string, number>();

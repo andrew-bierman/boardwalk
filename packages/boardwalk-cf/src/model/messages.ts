@@ -247,3 +247,38 @@ export function redactTombstone(message: MessageView): MessageView {
       }
     : message;
 }
+
+const DERIVED_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/**
+ * Whether `id` is `key:<principal>:<32 hex>`. An exact prefix + 32-hex check
+ * prevents a principal ID that prefixes another from matching.
+ */
+function isKeyIdOf(id: string, principalId: string): boolean {
+  const prefix = `key:${principalId}:`;
+  return (
+    id.startsWith(prefix) && /^[0-9a-f]{32}$/.test(id.slice(prefix.length))
+  );
+}
+
+/**
+ * Refusal message when a caller-supplied client id is reserved for the board's
+ * own writes, another client's key, or sync imports; null when allowed.
+ */
+export function clientIdRefusal(
+  id: string | undefined,
+  principalId: string,
+): string | null {
+  if (id === undefined) return null;
+  if (DERIVED_ID.test(id)) {
+    return "id: UUIDv8s are the board's own, for the writes it makes itself";
+  }
+  if (id.startsWith("key:") && !isKeyIdOf(id, principalId)) {
+    return `id: key:… IDs derive from a client's key, and this token's are key:${principalId}:…`;
+  }
+  if (id.startsWith("sync:")) {
+    return "id: sync:… IDs are what sync imports, under the principal that imports them";
+  }
+  return null;
+}

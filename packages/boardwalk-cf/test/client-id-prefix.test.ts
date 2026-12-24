@@ -69,9 +69,14 @@ async function refuses(
   throw new Error(`expected ${status} ${code}, and the call succeeded`);
 }
 
+const OWN_KEY_ID = "key:prj_run:0123456789abcdef0123456789abcdef";
+
 const RESERVED = [
   "sync:prj_run:0123456789abcdef",
-  "key:prj_run:0123456789abcdef0123456789abcdef",
+  "key:prj_other:0123456789abcdef0123456789abcdef",
+  "key:prj_run:sub:0123456789abcdef0123456789abcdef",
+  "key:prj_run:not-hex",
+  "01234567-89ab-8cde-8f01-23456789abcd",
 ] as const;
 
 describe("reserved client ID prefixes", () => {
@@ -98,17 +103,17 @@ describe("reserved client ID prefixes", () => {
 
       const posted = await messages.post(
         caller,
-        { channel: "dev", text: "real", id: "op-1" },
+        { channel: "dev", text: "real", id: OWN_KEY_ID },
         signal(),
       );
       expect(posted.message.id).toBeString();
       const retried = await messages.post(
         caller,
-        { channel: "dev", text: "real", id: "op-1" },
+        { channel: "dev", text: "real", id: OWN_KEY_ID },
         signal(),
       );
       expect(retried.message.id).toBe(posted.message.id);
-      const found = await messages.posted(caller, { id: "op-1" }, signal());
+      const found = await messages.posted(caller, { id: OWN_KEY_ID }, signal());
       expect(found.message.id).toBe(posted.message.id);
       expect(store.journalHead()).toBe(1);
     } finally {
@@ -200,13 +205,13 @@ describe("reserved client ID prefixes", () => {
 
       const made = await tasks.createTask(
         caller,
-        { channel: "dev", text: "real task", id: "task-1" },
+        { channel: "dev", text: "real task", id: OWN_KEY_ID },
         signal(),
       );
       expect(made.task.id).toBeString();
       const retried = await tasks.createTask(
         caller,
-        { channel: "dev", text: "real task", id: "task-1" },
+        { channel: "dev", text: "real task", id: OWN_KEY_ID },
         signal(),
       );
       expect(retried.task.id).toBe(made.task.id);
@@ -239,13 +244,13 @@ describe("reserved client ID prefixes", () => {
 
       const made = await tasks.createTasks(
         caller,
-        { channel: "dev", id: "batch-1", tasks: plan },
+        { channel: "dev", id: OWN_KEY_ID, tasks: plan },
         signal(),
       );
       expect(made.tasks.map((task) => task.id)).toHaveLength(2);
       const retried = await tasks.createTasks(
         caller,
-        { channel: "dev", id: "batch-1", tasks: plan },
+        { channel: "dev", id: OWN_KEY_ID, tasks: plan },
         signal(),
       );
       expect(retried.tasks.map((task) => task.id)).toEqual(
