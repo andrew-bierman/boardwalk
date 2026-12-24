@@ -28,6 +28,7 @@ import type { JournalEntry, JsonValue } from "../model/types.ts";
 import type { BoardStore } from "../store/store.ts";
 import type { SyncStore } from "../store/sync-store.ts";
 import {
+  boardEventView,
   eventActor,
   toEventPayload,
   toViewPayload,
@@ -217,7 +218,7 @@ export function eventView(
   };
   const actor = eventActor(payload, view ?? message, actors);
   const withActor = actor !== undefined ? { ...event, actor } : event;
-  return withActor as BoardEventView;
+  return boardEventView(withActor);
 }
 
 // ---------------------------------------------------------------------------

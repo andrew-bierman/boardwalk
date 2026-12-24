@@ -9,11 +9,13 @@ import {
   type BackendAnswer,
   type BackendRequest,
 } from "../do/core.ts";
+import type { AuthorBlob } from "../model/types.ts";
 import { createBoardWorker, type BoardWorkerEnv } from "../multi-board.ts";
 import { dataKey, MemoryBlobStore } from "../storage/blob.ts";
 import { ShimD1Database } from "../storage/d1-shim.ts";
 import { ShimStorage } from "../storage/shim.ts";
 import { AttachmentsStore } from "../store/attachments-store.ts";
+import { BoardStore } from "../store/store.ts";
 import {
   ADMIN_CONTROL_BYTES_MAX,
   ADMIN_IMPORT_BYTES_MAX,
@@ -945,6 +947,89 @@ describe("admin ops surface (/admin/* and /boards/:slug/admin/*)", () => {
       });
     } finally {
       cluster.closeAll();
+    }
+  });
+
+  test("POST /admin/messages/:id/redact scrubs protocol label and reaction journal payloads", async () => {
+    const storage = new ShimStorage(":memory:");
+    const store = new BoardStore(storage);
+    const author: AuthorBlob = {
+      by: { actor: "ada", principal: "prj_1", profile: null },
+      view: { kind: "person", handle: "ada", name: "Ada", avatar: null },
+    };
+    try {
+      const posted = store.post({
+        channel: "dev",
+        text: "body text",
+        labels: { "secret-label-name": "secret-label-value" },
+        author,
+      });
+      if (!posted.ok) throw new Error("fixture post failed");
+      const id = posted.value.id;
+      expect(
+        store.setLabels(id, {
+          set: { "secret-set-name": "secret-set-value" },
+          unset: ["secret-unset-name"],
+          actor: "ada",
+          by: author.by,
+        }),
+      ).toMatchObject({ ok: true });
+      expect(
+        store.react(id, {
+          emoji: "secret-emoji",
+          actor: "ada",
+          by: author.by,
+          from: "slack:secret-source",
+        }),
+      ).toMatchObject({ ok: true });
+
+      const res = await handleAdminRequest(
+        storage,
+        new Request(`https://do.internal/__admin/messages/${id}/redact`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ reason: "gdpr" }),
+        }),
+      );
+      expect(res.status).toBe(200);
+
+      const rows = storage.sql
+        .exec("SELECT type, payload FROM journal ORDER BY seq")
+        .toArray();
+      const serialized = JSON.stringify(rows);
+      expect(serialized).not.toContain("secret-label-value");
+      expect(serialized).not.toContain("secret-label-name");
+      expect(serialized).not.toContain("secret-set-value");
+      expect(serialized).not.toContain("secret-set-name");
+      expect(serialized).not.toContain("secret-unset-name");
+      expect(serialized).not.toContain("secret-emoji");
+      expect(serialized).not.toContain("slack:secret-source");
+
+      const redactedBy = { actor: "", principal: "", profile: null };
+      const labels = rows.find((row) => row.type === "labels.changed");
+      expect(JSON.parse(String(labels?.payload))).toEqual({
+        id: Number(id),
+        thread: id,
+        set: {},
+        unset: [],
+        by: redactedBy,
+      });
+      const reaction = rows.find((row) => row.type === "reaction.added");
+      expect(JSON.parse(String(reaction?.payload))).toEqual({
+        id: Number(id),
+        thread: id,
+        emoji: "",
+        by: redactedBy,
+        from: null,
+      });
+      const postedRow = rows.find((row) => row.type === "message.posted");
+      expect(JSON.parse(String(postedRow?.payload))).toMatchObject({
+        labels: {},
+        by: redactedBy,
+        from: null,
+      });
+    } finally {
+      store.close();
     }
   });
 

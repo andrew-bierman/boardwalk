@@ -913,9 +913,25 @@ describe("the events long-poll", () => {
       const id = posted.value.id;
 
       fx.store.edit(id, { text: "secret edited text", actor: "ada" });
-      fx.store.setLabels(id, { set: { status: "sensitive" }, actor: "ada" });
-      fx.store.react(id, { emoji: "eyes", actor: "ada" });
-      fx.store.react(id, { emoji: "eyes", remove: true, actor: "ada" });
+      fx.store.setLabels(id, {
+        set: { status: "sensitive" },
+        unset: ["triage"],
+        actor: "ada",
+        by: AUTHOR.by,
+      });
+      fx.store.react(id, {
+        emoji: "eyes",
+        actor: "ada",
+        by: AUTHOR.by,
+        from: "slack:SECRET-SOURCE",
+      });
+      fx.store.react(id, {
+        emoji: "eyes",
+        remove: true,
+        actor: "ada",
+        by: AUTHOR.by,
+        from: "slack:SECRET-SOURCE",
+      });
 
       const beforeDelete = fx.head();
       fx.store.deleteMessage(id, { actor: "ada" });
@@ -951,17 +967,53 @@ describe("the events long-poll", () => {
         "reaction.removed",
         "message.deleted",
       ]);
+      const redactedBy = { actor: "", principal: "", profile: null };
       for (const event of forMessage) {
         expect(event.message?.deleted).toBe(true);
         expect(event.message?.text).toBe("");
         expect(event.message?.labels).toEqual({});
         expect(event.message?.reactions).toEqual({});
-        const payload = event.payload as Record<string, unknown>;
-        if ("text" in payload) expect(payload.text).toBe("");
-        if ("labels" in payload) expect(payload.labels).toEqual({});
-        if ("emoji" in payload) expect(payload.emoji).toBe("");
-        if ("actor" in payload) expect(payload.actor).toBe("");
+        expect(event.actor).toBeUndefined();
       }
+      const payloads = new Map(
+        forMessage.map((event) => [
+          event.type,
+          event.payload as Record<string, unknown>,
+        ]),
+      );
+      const postedPayload = payloads.get("message.posted");
+      expect(postedPayload?.text).toBe("");
+      expect(postedPayload?.labels).toEqual({});
+      expect(postedPayload?.by).toEqual(redactedBy);
+      expect(postedPayload?.from).toBeNull();
+      const editedPayload = payloads.get("message.edited");
+      expect(editedPayload?.text).toBe("");
+      expect(Object.hasOwn(editedPayload ?? {}, "actor")).toBe(false);
+      expect(payloads.get("labels.changed")).toEqual({
+        id,
+        thread: id,
+        set: {},
+        unset: [],
+        by: redactedBy,
+      });
+      expect(payloads.get("reaction.added")).toEqual({
+        id,
+        thread: id,
+        emoji: "",
+        by: redactedBy,
+        from: null,
+      });
+      expect(payloads.get("reaction.removed")).toEqual({
+        id,
+        thread: id,
+        emoji: "",
+        by: redactedBy,
+        from: null,
+      });
+      expect(payloads.get("message.deleted")).toEqual({
+        id,
+        thread: id,
+      });
 
       // Text and label filters do not match the deleted message's former content.
       const byText = await fx.events(
@@ -1159,13 +1211,34 @@ describe("the events long-poll", () => {
         expect(event.message?.text).toBe("");
         expect(event.message?.labels).toEqual({});
         expect(event.message?.reactions).toEqual({});
-        const payload = event.payload as Record<string, unknown>;
-        if ("text" in payload) expect(payload.text).toBe("");
-        if ("labels" in payload) expect(payload.labels).toEqual({});
-        if ("result" in payload) expect(payload.result).toBeNull();
-        if ("reason" in payload) expect(payload.reason).toBeNull();
-        if ("kind" in payload) expect(payload.kind).toBeNull();
+        expect(event.actor).toBeUndefined();
       }
+      const payloadsOf = (type: string): Record<string, unknown>[] =>
+        taskEvents
+          .filter((event) => event.type === type)
+          .map((event) => event.payload as Record<string, unknown>);
+      const createdPayloads = payloadsOf("task.created");
+      expect(createdPayloads.length).toBeGreaterThan(0);
+      for (const payload of createdPayloads) {
+        expect(Object.hasOwn(payload, "text")).toBe(false);
+        expect(Object.hasOwn(payload, "labels")).toBe(false);
+      }
+      const blockedPayloads = payloadsOf("task.blocked");
+      expect(blockedPayloads.length).toBeGreaterThan(0);
+      for (const payload of blockedPayloads) {
+        expect(payload.kind).toBeNull();
+        expect(payload.reason).toBeNull();
+      }
+      const failedPayloads = payloadsOf("task.failed");
+      expect(failedPayloads.length).toBeGreaterThan(0);
+      for (const payload of failedPayloads) expect(payload.reason).toBeNull();
+      const completedPayloads = payloadsOf("task.completed");
+      expect(completedPayloads.length).toBeGreaterThan(0);
+      for (const payload of completedPayloads)
+        expect(payload.result).toBeNull();
+      const canceledPayloads = payloadsOf("task.canceled");
+      expect(canceledPayloads.length).toBeGreaterThan(0);
+      for (const payload of canceledPayloads) expect(payload.reason).toBeNull();
       const serialized = JSON.stringify(taskEvents);
       expect(serialized).not.toContain("secret task prompt");
       expect(serialized).not.toContain("secret hold reason");

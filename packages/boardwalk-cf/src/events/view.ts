@@ -1,4 +1,4 @@
-import type { ActorView, MessageView } from "@vercel/board";
+import type { ActorView, BoardEventView, MessageView } from "@vercel/board";
 import { createLabels } from "../model/labels.ts";
 import { messageRef } from "../model/messages.ts";
 import type { BoardAuthor, BoardLabels, JsonValue } from "../model/types.ts";
@@ -7,6 +7,74 @@ const labelApi = createLabels();
 
 function isRecord(value: unknown): value is { [key: string]: JsonValue } {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const EVENT_REQUIRED_KEYS: Record<BoardEventView["type"], readonly string[]> = {
+  "message.posted": [],
+  "channel.created": [],
+  "channel.renamed": [],
+  "message.linked": [],
+  "message.edited": [],
+  "message.deleted": [],
+  "reaction.added": ["id", "thread", "emoji", "by", "from"],
+  "reaction.removed": ["id", "thread", "emoji", "by", "from"],
+  "labels.changed": ["id", "thread", "set", "unset", "by"],
+  "thread.synced": [],
+  "message.synced": [],
+  "message.files_synced": [],
+  "message.sync_failed": [],
+  "task.created": [],
+  "task.assigned": [],
+  "task.needs_changed": [],
+  "task.ready": [],
+  "task.claimed": [],
+  "task.renewed": [],
+  "task.released": [],
+  "task.expired": [],
+  "task.completed": [],
+  "task.failed": [],
+  "task.blocked": [],
+  "task.unblocked": [],
+  "task.canceled": [],
+  "task.reopened": [],
+  "actor.seen": [],
+};
+
+function isEventType(value: string): value is BoardEventView["type"] {
+  return Object.hasOwn(EVENT_REQUIRED_KEYS, value);
+}
+
+function isBoardEventView(value: unknown): value is BoardEventView {
+  if (!isRecord(value)) return false;
+  const { cursor, type, createdAt, payload, message, actor } = value;
+  if (
+    typeof cursor !== "string" ||
+    typeof type !== "string" ||
+    typeof createdAt !== "string" ||
+    !isEventType(type)
+  ) {
+    return false;
+  }
+  if (!isRecord(payload)) return false;
+  for (const key of EVENT_REQUIRED_KEYS[type]) {
+    if (!Object.hasOwn(payload, key)) return false;
+  }
+  if (message !== undefined && !isRecord(message)) return false;
+  if (
+    actor !== undefined &&
+    (!isRecord(actor) || typeof actor.id !== "string")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** Narrows an event to the protocol view, refusing a journal row that is not one. */
+export function boardEventView(value: unknown): BoardEventView {
+  if (!isBoardEventView(value)) {
+    throw new Error("journal event is not a protocol board event");
+  }
+  return value;
 }
 
 function isLabelMap(value: unknown): value is BoardLabels {
@@ -163,6 +231,14 @@ export function toViewPayload(
       }
       if (key === "unset") {
         view[key] = [];
+        continue;
+      }
+      if (key === "by") {
+        view[key] = { actor: "", principal: "", profile: null };
+        continue;
+      }
+      if (key === "from") {
+        view[key] = null;
         continue;
       }
       if (key === "result" || key === "reason" || key === "kind") {

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createLabels } from "../model/labels.ts";
 import { messageRef } from "../model/messages.ts";
 import type { BoardLabels, JsonValue } from "../model/types.ts";
-import { toViewPayload } from "./view.ts";
+import { boardEventView, toViewPayload } from "./view.ts";
 
 describe("toViewPayload", () => {
   test("non-object payloads collapse to an empty view", () => {
@@ -39,6 +39,10 @@ describe("toViewPayload", () => {
       emoji: ":wave:",
       actor: "ada",
       labels: { triage: "urgent", "bc.secret": "1", "board.task": "ready" },
+      set: { triage: "secret value" },
+      unset: ["secret-name"],
+      by: { actor: "ada", principal: "prj_1", profile: null },
+      from: "slack:secret-source",
       result: { ok: true },
       reason: "lease expired",
       kind: "claim",
@@ -53,6 +57,10 @@ describe("toViewPayload", () => {
       emoji: "",
       actor: "",
       labels: {},
+      set: {},
+      unset: [],
+      by: { actor: "", principal: "", profile: null },
+      from: null,
       result: null,
       reason: null,
       kind: null,
@@ -146,5 +154,45 @@ describe("toViewPayload", () => {
     const view = toViewPayload(payload);
     expect(view).toEqual(payload);
     expect(view.custom).toBe(nested);
+  });
+});
+
+describe("boardEventView", () => {
+  test("accepts a structurally valid protocol event", () => {
+    const event = {
+      cursor: "7",
+      type: "labels.changed",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      payload: {
+        id: "1",
+        thread: "1",
+        set: {},
+        unset: [],
+        by: { actor: "ada", principal: "prj_1", profile: null },
+      },
+    };
+    expect(boardEventView(event) === event).toBe(true);
+  });
+
+  test("refuses rows missing protocol structure or required payload keys", () => {
+    expect(() => boardEventView(null)).toThrow(
+      "journal event is not a protocol board event",
+    );
+    expect(() =>
+      boardEventView({
+        cursor: "7",
+        type: "not.a.type",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        payload: {},
+      }),
+    ).toThrow("journal event is not a protocol board event");
+    expect(() =>
+      boardEventView({
+        cursor: "7",
+        type: "reaction.added",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        payload: { id: "1", thread: "1", emoji: "eyes" },
+      }),
+    ).toThrow("journal event is not a protocol board event");
   });
 });

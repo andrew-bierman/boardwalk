@@ -1867,6 +1867,12 @@ describe("task state reporting and edit claim invalidation", () => {
         actor: "ada",
         by: AUTHOR.by,
       });
+      store.react(id, {
+        emoji: "secret-emoji",
+        actor: "ada",
+        by: AUTHOR.by,
+        from: "slack:secret-source",
+      });
       commit(storage, {
         claim: fenceless,
         conflict: () => null,
@@ -1888,6 +1894,25 @@ describe("task state reporting and edit claim invalidation", () => {
       expect(serialized).not.toContain("secret-label-name");
       expect(serialized).not.toContain("secret-inline-value");
       expect(serialized).not.toContain("secret-inline-name");
+      expect(serialized).not.toContain("secret-emoji");
+      expect(serialized).not.toContain("slack:secret-source");
+      const redactedBy = { actor: "", principal: "", profile: null };
+      const labels = rows.find((row) => row.type === "labels.changed");
+      expect(labels?.payload).toEqual({
+        id: Number(id),
+        thread: id,
+        set: {},
+        unset: [],
+        by: redactedBy,
+      });
+      const reaction = rows.find((row) => row.type === "reaction.added");
+      expect(reaction?.payload).toEqual({
+        id: Number(id),
+        thread: id,
+        emoji: "",
+        by: redactedBy,
+        from: null,
+      });
     } finally {
       store.close();
     }

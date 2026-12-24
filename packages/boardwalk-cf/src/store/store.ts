@@ -284,6 +284,22 @@ function scrubJournalPayloadForMessage(
       changed = true;
     }
   }
+  if (Object.hasOwn(scrubbed, "by")) {
+    const by = scrubbed.by;
+    if (
+      !isRecord(by) ||
+      by.actor !== "" ||
+      by.principal !== "" ||
+      by.profile !== null
+    ) {
+      scrubbed.by = { actor: "", principal: "", profile: null };
+      changed = true;
+    }
+  }
+  if (Object.hasOwn(scrubbed, "from") && scrubbed.from !== null) {
+    scrubbed.from = null;
+    changed = true;
+  }
   for (const key of ["labels", "set"] as const) {
     if (Object.hasOwn(scrubbed, key)) {
       const labels = scrubbed[key];
