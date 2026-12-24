@@ -921,13 +921,18 @@ export function createThreadsRoutes(
         limit,
       });
       if (!page.ok) throw refusalToError(page.refusal);
+      const threads = page.value.threads.map((summary) => ({
+        message: viewOf(summary.message),
+        replies: summary.replies,
+        last: summary.last === null ? null : viewOf(summary.last),
+      }));
+      const cursor =
+        threads.length === 0 && query.after !== undefined
+          ? query.after
+          : (page.value.cursor ?? START_BOUNDARY);
       return {
-        threads: page.value.threads.map((summary) => ({
-          message: viewOf(summary.message),
-          replies: summary.replies,
-          last: summary.last === null ? null : viewOf(summary.last),
-        })),
-        cursor: page.value.cursor ?? START_BOUNDARY,
+        threads,
+        cursor,
         ...(query.after === undefined ? { older: page.value.older } : {}),
       };
     },
@@ -958,7 +963,7 @@ export function createThreadsRoutes(
       return {
         message: root,
         replies,
-        cursor: last === undefined ? rootId : last.id,
+        cursor: last === undefined ? (query.after ?? rootId) : last.id,
         ...(pendingSchedules !== undefined
           ? { schedules: pendingSchedules }
           : {}),

@@ -1146,6 +1146,104 @@ for (const kind of ["memory", "file"] as const) {
       }
     });
 
+    test("newest-first thread pages expose the newest boundary as cursor and the oldest as older", () => {
+      const { store, close } = makeFixture(kind);
+      try {
+        const older = store.post({
+          channel: "dev",
+          text: "older",
+          author: AUTHOR,
+        });
+        const middle = store.post({
+          channel: "dev",
+          text: "middle",
+          author: AUTHOR,
+        });
+        const newer = store.post({
+          channel: "dev",
+          text: "newer",
+          author: AUTHOR,
+        });
+        const other = store.post({
+          channel: "ops",
+          text: "elsewhere",
+          author: AUTHOR,
+        });
+        if (!older.ok || !middle.ok || !newer.ok || !other.ok) {
+          throw new Error("fixture post failed");
+        }
+        const bumped = store.reply({
+          channel: "dev",
+          thread: older.value.id,
+          after: null,
+          replyTo: null,
+          text: "late reply",
+          author: OTHER,
+        });
+        if (!bumped.ok) throw new Error("fixture reply failed");
+
+        // Unfiltered: the page holds the two newest threads oldest-first.
+        // `cursor` is the newest boundary, so polling after it is caught up;
+        // `older` is the page's oldest boundary, so paging back reaches the
+        // rest.
+        const first = store.threadsPage({ limit: 2 });
+        if (!first.ok) throw new Error("threads page failed");
+        expect(first.value.threads.map((thread) => thread.message.id)).toEqual([
+          other.value.id,
+          older.value.id,
+        ]);
+        const newestCursor = first.value.cursor;
+        if (newestCursor === null) throw new Error("expected a newest cursor");
+        expect(store.threadsPage({ after: newestCursor })).toMatchObject({
+          ok: true,
+          value: { threads: [], cursor: newestCursor },
+        });
+        const olderBoundary = first.value.older;
+        if (olderBoundary === null) throw new Error("expected an older cursor");
+        const back = store.threadsPage({ boundary: olderBoundary, limit: 2 });
+        if (!back.ok) throw new Error("threads page failed");
+        expect(back.value.threads.map((thread) => thread.message.id)).toEqual([
+          middle.value.id,
+          newer.value.id,
+        ]);
+        const backCursor = back.value.cursor;
+        if (backCursor === null) throw new Error("expected a page cursor");
+        const onward = store.threadsPage({ after: backCursor, limit: 2 });
+        if (!onward.ok) throw new Error("threads page failed");
+        expect(onward.value.threads.map((thread) => thread.message.id)).toEqual(
+          [other.value.id, older.value.id],
+        );
+        expect(back.value.older).toBeNull();
+
+        // Channel-scoped newest-first pages keep the same boundary meaning.
+        const scoped = store.threadsPage({ channel: "dev", limit: 2 });
+        if (!scoped.ok) throw new Error("threads page failed");
+        expect(scoped.value.threads.map((thread) => thread.message.id)).toEqual(
+          [newer.value.id, older.value.id],
+        );
+        const scopedCursor = scoped.value.cursor;
+        if (scopedCursor === null) throw new Error("expected a scoped cursor");
+        expect(
+          store.threadsPage({ channel: "dev", after: scopedCursor }),
+        ).toMatchObject({
+          ok: true,
+          value: { threads: [], cursor: scopedCursor },
+        });
+        const scopedOlder = scoped.value.older;
+        if (scopedOlder === null) throw new Error("expected an older cursor");
+        const scopedBack = store.threadsPage({
+          channel: "dev",
+          boundary: scopedOlder,
+        });
+        if (!scopedBack.ok) throw new Error("threads page failed");
+        expect(
+          scopedBack.value.threads.map((thread) => thread.message.id),
+        ).toEqual([middle.value.id]);
+      } finally {
+        close();
+      }
+    });
+
     test("bare-label thread filters match present bare and valued labels and exclude absent ones", () => {
       const { store, close } = makeFixture(kind);
       try {
