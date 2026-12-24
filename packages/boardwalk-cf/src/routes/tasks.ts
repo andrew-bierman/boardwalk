@@ -535,7 +535,15 @@ export function createTasksRoutes(
     if (waiters.size === 0 || seqs.length === 0) return;
     const first = Math.min(...seqs);
     const rows = store.eventsAfter(first - 1, seqs.length);
-    if (rows.some((row) => row.type.startsWith("task."))) waiters.wake(seqs);
+    // A renewal never makes a task claimable, so it wakes nobody; a lapsed
+    // lease is caught by the cadence re-check.
+    if (
+      rows.some(
+        (row) => row.type.startsWith("task.") && row.type !== "task.renewed",
+      )
+    ) {
+      waiters.wake(seqs);
+    }
   });
 
   /** The message an id names, held to the caller's readability and tasks. */

@@ -537,7 +537,7 @@ describe("attachments routes: upload, download, validation, readability, and tas
       );
       expect(mbFinish.status).toBe(201);
 
-      // 8. P0 #1: Re-PUTting the ticket after uploadFinish is rejected with 409 already_uploaded
+      // 8. Re-PUTting the ticket after uploadFinish is rejected with 409 already_uploaded
       // and never overwrites the published attachment's bytes.
       const overwriteAttempt = await worker.fetch(
         new Request(ticket.url, {
@@ -837,7 +837,7 @@ describe("attachments routes: upload, download, validation, readability, and tas
     expect(directAnswer.ok).toBe(true);
     expect(getCalls).toBe(0);
 
-    // P3 #12: reject attachments on thread adoption and detect attachment mismatch on createTasks retry.
+    // Reject attachments on thread adoption and detect attachment mismatch on createTasks retry.
     const root = (
       await trackedBackend.post(alice, { channel: "dev", text: "root" }, signal)
     ).message;
@@ -875,7 +875,7 @@ describe("attachments routes: upload, download, validation, readability, and tas
       "duplicate_id",
     );
 
-    // P3 #13: principalIdOf mirrors selfIdentity across watcher, middleware, sync, and client callers.
+    // PrincipalIdOf mirrors selfIdentity across watcher, middleware, sync, and client callers.
     expect(
       principalIdOf({
         self: "triage",
@@ -895,7 +895,7 @@ describe("attachments routes: upload, download, validation, readability, and tas
       "board:client:fixer",
     );
 
-    // P3 #14: DO ticket verification transport failure returns structured 502 do_transport_error.
+    // DO ticket verification transport failure returns structured 502 do_transport_error.
     const failingWorker = createBoardWorker({
       blobsFor: () => new MemoryBlobStore(),
     });
