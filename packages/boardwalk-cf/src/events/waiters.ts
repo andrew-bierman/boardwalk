@@ -32,6 +32,8 @@ export interface WaiterConstants {
   maxWaiters: number;
   /** The pause a saturation refusal tells the client to wait (seconds). */
   retryAfterSeconds: number;
+  /** How long a feed read past the cap sleeps, slotless, before its empty page (ms). */
+  saturatedHoldMs: number;
 }
 
 export const WAITER_DEFAULTS: WaiterConstants = {
@@ -40,7 +42,26 @@ export const WAITER_DEFAULTS: WaiterConstants = {
   stallMs: 30_000,
   maxWaiters: 48,
   retryAfterSeconds: 30,
+  saturatedHoldMs: 5_000,
 };
+
+/**
+ * Sleeps without holding a waiter slot: for `ms`, or until the signal aborts.
+ * A feed read past the cap uses it to pace its empty answer, so a streaming
+ * client that reconnects at once does not spin against a saturated board.
+ */
+export function sleepUnheld(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const finish = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener("abort", finish, { once: true });
+  });
+}
 
 /** Why a registration was refused: the board holds as many waits as it will. */
 export interface WaiterRefusal {
@@ -105,6 +126,7 @@ export function createWaiters(options: WaiterOptions = {}): Waiters {
     maxWaiters: options.maxWaiters ?? WAITER_DEFAULTS.maxWaiters,
     retryAfterSeconds:
       options.retryAfterSeconds ?? WAITER_DEFAULTS.retryAfterSeconds,
+    saturatedHoldMs: options.saturatedHoldMs ?? WAITER_DEFAULTS.saturatedHoldMs,
   };
   const now = options.now ?? Date.now;
   const entries = new Set<Entry>();

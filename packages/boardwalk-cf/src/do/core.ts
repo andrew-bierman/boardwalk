@@ -30,6 +30,7 @@ import {
   type BlobStore,
 } from "../storage/blob.ts";
 import {
+  assertSynchronous,
   createSqlCursor,
   type AlarmScheduler,
   type SqlRow,
@@ -627,6 +628,21 @@ export async function handleBackendRequest(
       if (error.retryAfter !== undefined) answer.retryAfter = error.retryAfter;
       return answer;
     }
+    if (isStorageFull(error)) {
+      return {
+        ok: false,
+        status: 507,
+        code: "storage_full",
+        message: "the board's database is at its storage ceiling",
+        hint: "reads and deletes still work: export the board, then delete or garbage-collect to free space",
+      };
+    }
+    // The client gets a fixed message; the detail stays in the Worker's logs.
+    console.error(
+      "[boardwalk-cf] backend method failed",
+      request.method,
+      error,
+    );
     return {
       ok: false,
       status: 500,
@@ -634,6 +650,35 @@ export async function handleBackendRequest(
       message: "internal backend error",
     };
   }
+}
+
+/** How far down an error's `cause` chain the storage-ceiling check looks. */
+const CAUSE_DEPTH = 5;
+
+/**
+ * True when a write failed because the SQLite database is at its size ceiling.
+ * The engine reports it by code or by message depending on the runtime, and
+ * query layers wrap it, so the `cause` chain is walked too.
+ */
+export function isStorageFull(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < CAUSE_DEPTH; depth++) {
+    if (typeof current !== "object" || current === null) return false;
+    const record = current as {
+      code?: unknown;
+      message?: unknown;
+      cause?: unknown;
+    };
+    if (record.code === "SQLITE_FULL") return true;
+    if (
+      typeof record.message === "string" &&
+      /SQLITE_FULL|database or disk is full/i.test(record.message)
+    ) {
+      return true;
+    }
+    current = record.cause;
+  }
+  return false;
 }
 
 /**
@@ -742,7 +787,7 @@ export function storageFromContext(context: DoStorageContext): Storage {
           : {}),
     },
     transactionSync: <T>(callback: () => T): T =>
-      context.storage.transactionSync(callback),
+      context.storage.transactionSync(() => assertSynchronous(callback())),
   };
 }
 

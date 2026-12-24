@@ -334,7 +334,7 @@ describe("handleBackendRequest", () => {
     });
   });
 
-  test("serializes HttpError hint and retryAfter in ErrorAnswer on events saturation and releases slots on abort", async () => {
+  test("serializes HttpError hint and retryAfter in ErrorAnswer on claim-wait saturation and releases slots on abort", async () => {
     const backend = createBackend();
     const controllers: AbortController[] = [];
     const held: Promise<unknown>[] = [];
@@ -346,16 +346,20 @@ describe("handleBackendRequest", () => {
         held.push(
           handleBackendRequest(
             backend,
-            { method: "events", caller: SELF_CALLER, input: { wait: 30 } },
+            {
+              method: "claimReadyTask",
+              caller: SELF_CALLER,
+              input: { channel: "dev", wait: 30 },
+            },
             ac.signal,
           ),
         );
       }
 
       const saturated = await handleBackendRequest(backend, {
-        method: "events",
+        method: "claimReadyTask",
         caller: SELF_CALLER,
-        input: { wait: 30 },
+        input: { channel: "dev", wait: 30 },
       });
 
       expect(saturated.ok).toBe(false);
@@ -380,7 +384,11 @@ describe("handleBackendRequest", () => {
         refilled.push(
           handleBackendRequest(
             backend,
-            { method: "events", caller: SELF_CALLER, input: { wait: 30 } },
+            {
+              method: "claimReadyTask",
+              caller: SELF_CALLER,
+              input: { channel: "dev", wait: 30 },
+            },
             ac.signal,
           ),
         );
@@ -390,7 +398,7 @@ describe("handleBackendRequest", () => {
       for (const answer of answers) {
         expect(answer).toEqual({
           ok: true,
-          output: { events: [], cursor: "0" },
+          output: { task: null },
         });
       }
     } finally {

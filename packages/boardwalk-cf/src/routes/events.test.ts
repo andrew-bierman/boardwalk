@@ -30,12 +30,16 @@ interface Fixture {
   rewire(registry: Waiters): void;
 }
 
+/** The slotless sleep a read past the cap takes, kept short for the tests. */
+const SATURATED_HOLD_MS = 60;
+
 function makeFixture(
   overrides: { maxWaiters?: number; pageSize?: number } = {},
 ): Fixture {
   const store = new BoardStore(new ShimStorage(":memory:"));
   const waiters = createWaiters({
     cadenceMs: CADENCE_MS,
+    saturatedHoldMs: SATURATED_HOLD_MS,
     ...(overrides.maxWaiters !== undefined
       ? { maxWaiters: overrides.maxWaiters }
       : {}),
@@ -373,7 +377,7 @@ describe("the events long-poll", () => {
     }
   });
 
-  test("saturation answers the overflow a typed refusal with retry guidance, and the first hold still resolves on write", async () => {
+  test("saturation paces the overflow to an empty page without a slot, and the first hold still resolves on write", async () => {
     const fx = makeFixture({ maxWaiters: 1 });
     try {
       post(fx.store, "one");
@@ -384,17 +388,26 @@ describe("the events long-poll", () => {
         new AbortController().signal,
       );
       await sleep(40);
-      await expect(
-        fx.events(
-          CALLER,
-          { after: head, wait: 5 },
-          new AbortController().signal,
-        ),
-      ).rejects.toMatchObject({
-        status: 503,
-        code: "events_saturated",
-        retryAfter: 30,
-      });
+      // Past the cap the read holds no slot: it paces, then answers an empty
+      // page at the cursor it was given, so a streaming client stays open.
+      const started = Date.now();
+      const overflow = await fx.events(
+        CALLER,
+        { after: head, wait: 5 },
+        new AbortController().signal,
+      );
+      expect(overflow).toEqual({ events: [], cursor: head });
+      expect(Date.now() - started).toBeGreaterThanOrEqual(
+        SATURATED_HOLD_MS - 5,
+      );
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(fx.waiters.size).toBe(1);
+
+      // An abort ends the slotless sleep at once.
+      const gone = new AbortController();
+      const leaving = fx.events(CALLER, { after: head, wait: 5 }, gone.signal);
+      gone.abort();
+      expect(await leaving).toEqual({ events: [], cursor: head });
 
       const later = post(fx.store, "two"); // releases the held waiter
       const page = await first;

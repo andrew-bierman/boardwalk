@@ -83,11 +83,17 @@ describe("cf() reconstitutes a serialized HttpError exactly", () => {
       for (let i = 0; i < WAITER_DEFAULTS.maxWaiters; i++) {
         const ac = new AbortController();
         controllers.push(ac);
-        held.push(proxy.events(caller, { wait: 30 }, ac.signal));
+        held.push(
+          proxy.claimReadyTask(caller, { channel: "dev", wait: 30 }, ac.signal),
+        );
       }
 
       try {
-        await proxy.events(caller, { wait: 30 }, new AbortController().signal);
+        await proxy.claimReadyTask(
+          caller,
+          { channel: "dev", wait: 30 },
+          new AbortController().signal,
+        );
         throw new Error("expected 503 events_saturated");
       } catch (error) {
         expect(error).toBeInstanceOf(HttpError);
@@ -207,14 +213,14 @@ describe("cf() default fetchTransport", () => {
           new Response("Durable Object reset because its code was updated.", {
             status: 500,
           }),
-        expectedStatus: 500,
+        expectedStatus: 503,
         expectedMessage: "Durable Object returned a non-JSON response",
         mustNotContain: "code was updated",
       },
       {
-        name: "200 non-JSON response maps to 502",
+        name: "200 non-JSON response maps to 503",
         response: () => new Response("internal-not-json", { status: 200 }),
-        expectedStatus: 502,
+        expectedStatus: 503,
         expectedMessage: "Durable Object returned a non-JSON response",
         mustNotContain: "internal-not-json",
       },
@@ -305,7 +311,7 @@ describe("cf() default fetchTransport", () => {
     }
   });
 
-  test("wraps rejected stub.fetch and response.text into 502 do_transport_error while propagating caller aborts", async () => {
+  test("wraps rejected stub.fetch and response.text into 503 do_transport_error while propagating caller aborts", async () => {
     const caller = { self: null, origin: {} };
 
     const fetchRejectBinding: CfBinding = {
@@ -323,11 +329,12 @@ describe("cf() default fetchTransport", () => {
         {},
         new AbortController().signal,
       );
-      throw new Error("expected 502 do_transport_error");
+      throw new Error("expected 503 do_transport_error");
     } catch (error) {
       expect(error).toBeInstanceOf(HttpError);
       const http = error as HttpError;
-      expect(http.status).toBe(502);
+      expect(http.status).toBe(503);
+      expect(http.retryAfter).toBe(1);
       expect(http.code).toBe("do_transport_error");
       expect(http.message).toBe("Durable Object transport request failed");
       expect(http.message).not.toContain("evicted");
@@ -349,11 +356,12 @@ describe("cf() default fetchTransport", () => {
     const textRejectProxy = cf(textRejectBinding, { name: "dev" });
     try {
       await textRejectProxy.discovery(caller, {}, new AbortController().signal);
-      throw new Error("expected 502 do_transport_error");
+      throw new Error("expected 503 do_transport_error");
     } catch (error) {
       expect(error).toBeInstanceOf(HttpError);
       const http = error as HttpError;
-      expect(http.status).toBe(502);
+      expect(http.status).toBe(503);
+      expect(http.retryAfter).toBe(1);
       expect(http.code).toBe("do_transport_error");
       expect(http.message).toBe("Durable Object transport request failed");
     }

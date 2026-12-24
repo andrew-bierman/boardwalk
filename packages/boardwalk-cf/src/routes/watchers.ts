@@ -34,7 +34,7 @@ import {
   toViewPayload,
   type EventActors,
 } from "../events/view.ts";
-import type { WaiterRefusal, Waiters } from "../events/waiters.ts";
+import { sleepUnheld, type Waiters } from "../events/waiters.ts";
 
 /** The protocol's long-poll ceiling, in seconds. */
 const WAIT_CAP_SECONDS = 300;
@@ -160,15 +160,6 @@ export function authorCardOf(caller: Caller): {
 
 // ---------------------------------------------------------------------------
 
-function saturated(refusal: WaiterRefusal): HttpError {
-  return new HttpError(
-    503,
-    refusal.code,
-    "this board is holding as many held event waits as it will",
-    { retryAfter: refusal.retryAfter },
-  );
-}
-
 function waitMilliseconds(requested: unknown): number {
   const seconds =
     typeof requested === "number" && Number.isFinite(requested) ? requested : 0;
@@ -275,18 +266,29 @@ export function createWatchersRoutes(
     };
   };
 
-  /** Holds one loop leg: until a commit wakes it, the cadence fires, or it lapses. */
+  /**
+   * Holds one loop leg: until a commit wakes it, the cadence fires, or it
+   * lapses. Past the cap it takes no slot: it sleeps a bounded while and
+   * answers false, and the poll returns no matches.
+   */
   async function holdLeg(
     ms: number,
+    remaining: number,
     cursor: number,
     signal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<boolean> {
     let settle!: () => void;
     const gate = new Promise<void>((resolve) => {
       settle = resolve;
     });
     const slot = waiters.register(cursor, settle);
-    if (!slot.ok) throw saturated(slot.refusal);
+    if (!slot.ok) {
+      await sleepUnheld(
+        Math.min(remaining, waiters.constants.saturatedHoldMs),
+        signal,
+      );
+      return false;
+    }
     const finish = (): void => {
       settle();
     };
@@ -299,6 +301,7 @@ export function createWatchersRoutes(
       signal.removeEventListener("abort", finish);
       slot.handle.release();
     }
+    return true;
   }
 
   return {
@@ -418,11 +421,13 @@ export function createWatchersRoutes(
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0 || signal.aborted) return { matches: [] };
-        await holdLeg(
+        const held = await holdLeg(
           Math.min(remaining, waiters.constants.cadenceMs),
+          remaining,
           store.journalHead(),
           signal,
         );
+        if (!held) return { matches: [] };
       }
     },
 

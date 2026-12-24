@@ -451,7 +451,7 @@ describe("inbox routes over ShimStorage", () => {
     }
   });
 
-  test("enforces inboxEvents waiter saturation, follow channel validation, and positive limits", async () => {
+  test("paces inboxEvents waiter saturation, follow channel validation, and positive limits", async () => {
     const storage = new ShimStorage(":memory:");
     try {
       const store = new BoardStore(storage);
@@ -469,7 +469,7 @@ describe("inbox routes over ShimStorage", () => {
       const routes = createInboxRoutes(store, inboxStore, {
         maxWaiters: 1,
         cadenceMs: 50,
-        retryAfterSeconds: 12,
+        saturatedHoldMs: 60,
       });
 
       // Invalid follow/unfollow channels and non-positive limits return 400
@@ -488,16 +488,15 @@ describe("inbox routes over ShimStorage", () => {
         routes.follows(bob, { limit: -5 }, SIGNAL),
       ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
 
-      // Waiter saturation: 1 held wait fills cap=1; 2nd fails immediately with 503 events_saturated
+      // Waiter saturation: 1 held wait fills cap=1; the 2nd takes no slot,
+      // paces briefly, and answers an empty page instead of a refusal.
       const ac = new AbortController();
       const held = routes.inboxEvents(bob, { wait: 5 }, ac.signal);
-      await expect(
-        routes.inboxEvents(alice, { wait: 5 }, SIGNAL),
-      ).rejects.toMatchObject({
-        status: 503,
-        code: "events_saturated",
-        retryAfter: 12,
-      });
+      const started = Date.now();
+      const overflow = await routes.inboxEvents(alice, { wait: 5 }, SIGNAL);
+      expect(overflow.events).toEqual([]);
+      expect(Date.now() - started).toBeGreaterThanOrEqual(55);
+      expect(Date.now() - started).toBeLessThan(2_000);
       ac.abort();
       await held;
 

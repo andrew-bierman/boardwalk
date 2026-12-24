@@ -107,10 +107,18 @@ const isBackendAnswer = (value: unknown): value is BackendAnswer => {
   );
 };
 
-const isAbortError = (error: unknown, signal: AbortSignal): boolean =>
-  signal.aborted ||
-  (signal.reason !== undefined && error === signal.reason) ||
-  (error instanceof Error && error.name === "AbortError");
+/** Seconds a caller should wait before retrying a transient transport failure. */
+const TRANSPORT_RETRY_AFTER_SECONDS = 1;
+
+/**
+ * A transient transport failure: the Durable Object was unreachable or answered
+ * outside the envelope (a reset during a deploy, an overloaded object). It is
+ * never retried here, because a write without a client id may already have landed.
+ */
+const transportUnavailable = (message: string): HttpError =>
+  new HttpError(503, "do_transport_error", message, {
+    retryAfter: TRANSPORT_RETRY_AFTER_SECONDS,
+  });
 
 const transportError = (response: Response, message: string): HttpError => {
   const status =
@@ -137,22 +145,17 @@ const fetchTransport =
         signal,
       });
       text = await response.text();
-    } catch (error) {
-      if (isAbortError(error, signal)) throw error;
-      throw new HttpError(
-        502,
-        "do_transport_error",
-        "Durable Object transport request failed",
-      );
+    } catch {
+      // The caller's own abort reason goes back unchanged so the protocol layer
+      // recognizes the disconnect; anything else is a transport failure.
+      if (signal.aborted) throw signal.reason;
+      throw transportUnavailable("Durable Object transport request failed");
     }
     let decoded: unknown;
     try {
       decoded = JSON.parse(text);
     } catch {
-      throw transportError(
-        response,
-        "Durable Object returned a non-JSON response",
-      );
+      throw transportUnavailable("Durable Object returned a non-JSON response");
     }
     if (!isBackendAnswer(decoded) || (decoded.ok && !response.ok)) {
       throw transportError(
@@ -176,6 +179,116 @@ const reconstitute = (answer: BackendAnswer): unknown => {
     Object.keys(options).length > 0 ? options : undefined,
   );
 };
+
+/**
+ * The longest one Durable Object request holds a long poll (seconds). A
+ * client's disconnect reaches the object only best-effort, so a longer wait
+ * is cut into legs this side of the boundary: a leg nobody is waiting on
+ * ends on its own soon after.
+ */
+export const DO_HOLD_SECONDS = 25;
+
+interface HeldMethod {
+  /** True when the leg's answer is the final one: it carries something. */
+  settled(
+    output: Record<string, unknown>,
+    input: Record<string, unknown>,
+  ): boolean;
+  /** The next leg's input, read on from where this leg's answer stopped. */
+  carry(
+    input: Record<string, unknown>,
+    output: Record<string, unknown>,
+  ): Record<string, unknown>;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const nonEmptyList = (value: unknown): boolean =>
+  Array.isArray(value) && value.length > 0;
+
+/**
+ * A feed. A page with events is final, and so is an empty page whose cursor
+ * moved: the caller gets its progress at once instead of losing it to a later
+ * leg's failure. An empty page at the same cursor reads on from there.
+ */
+const FEED: HeldMethod = {
+  settled: (output, input) =>
+    nonEmptyList(output.events) ||
+    (input.after !== undefined && output.cursor !== input.after),
+  carry: (input, output) =>
+    typeof output.cursor === "string"
+      ? { ...input, after: output.cursor }
+      : input,
+};
+
+/** The long polls a leg cap applies to, and how each continues. */
+const HELD_METHODS: Readonly<Record<string, HeldMethod>> = {
+  events: FEED,
+  inboxEvents: FEED,
+  matches: {
+    settled: (output) => nonEmptyList(output.matches),
+    carry: (input) => input,
+  },
+  claimReadyTask: {
+    settled: (output) => output.task !== null && output.task !== undefined,
+    carry: (input) => input,
+  },
+  listTyping: {
+    settled: (output, input) => output.cursor !== input.after,
+    carry: (input) => input,
+  },
+};
+
+/** The longest wait the protocol's long polls honor (seconds). */
+const WAIT_MAX_SECONDS = 300;
+
+/**
+ * One protocol call, with a long poll's wait cut into legs of at most
+ * `DO_HOLD_SECONDS`. Every other call, and a wait within the cap, crosses once.
+ */
+async function callHeld(
+  transport: CfTransport,
+  method: Parameters<CfTransport>[0],
+  caller: Caller,
+  input: unknown,
+  signal: AbortSignal,
+): Promise<unknown> {
+  const held = Object.hasOwn(HELD_METHODS, method)
+    ? HELD_METHODS[method]
+    : undefined;
+  if (
+    held === undefined ||
+    !isRecord(input) ||
+    typeof input.wait !== "number" ||
+    !Number.isFinite(input.wait) ||
+    !(input.wait > DO_HOLD_SECONDS)
+  ) {
+    return reconstitute(await transport(method, caller, input, signal));
+  }
+  const deadline = Date.now() + Math.min(input.wait, WAIT_MAX_SECONDS) * 1000;
+  let legInput: Record<string, unknown> = input;
+  for (;;) {
+    const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    const output = reconstitute(
+      await transport(
+        method,
+        caller,
+        { ...legInput, wait: Math.min(remaining, DO_HOLD_SECONDS) },
+        signal,
+      ),
+    );
+    if (
+      !isRecord(output) ||
+      held.settled(output, legInput) ||
+      signal.aborted ||
+      Date.now() >= deadline
+    ) {
+      return output;
+    }
+    legInput = held.carry(legInput, output);
+  }
+}
 
 /** Internal self caller used by `cf().trust.grants()` to read live grants for Board's policy. */
 const TRUST_CALLER: SelfCaller = {
@@ -210,8 +323,12 @@ export function cf(binding: CfBinding, options: CfOptions): Backend {
         const wireInput = serializeInput(method, input, {
           streamDirect: options.blobs !== undefined,
         });
-        const rawOutput = reconstitute(
-          await transport(method, caller, wireInput, signal),
+        const rawOutput = await callHeld(
+          transport,
+          method,
+          caller,
+          wireInput,
+          signal,
         );
         const output = await rehydrateOutput(method, rawOutput, options.blobs);
         if (

@@ -65,7 +65,7 @@ import {
   toViewPayload,
   type EventActors,
 } from "../events/view.ts";
-import type { WaiterRefusal, Waiters } from "../events/waiters.ts";
+import { sleepUnheld, type Waiters } from "../events/waiters.ts";
 
 /** The protocol's long-poll ceiling, in seconds. */
 const WAIT_CAP_SECONDS = 300;
@@ -104,18 +104,6 @@ function invalidAfter(raw: string): HttpError {
     `after: ${JSON.stringify(raw)} is not an events cursor`,
     {
       hint: "pass a cursor a previous events page answered, or re-baseline: read the feed without `after` and continue from the cursor it answers",
-    },
-  );
-}
-
-function saturated(refusal: WaiterRefusal): HttpError {
-  return new HttpError(
-    503,
-    refusal.code,
-    "this board is holding as many held event waits as it will",
-    {
-      hint: "retry after the pause the answer names; the feed reads on from the same cursor",
-      retryAfter: refusal.retryAfter,
     },
   );
 }
@@ -596,20 +584,29 @@ export function createEventsRoutes(
   /**
    * Holds one loop leg: until a commit wakes the cursor, the cadence re-check
    * fires, the leg's slice of the wait lapses, or the signal aborts. The hold
-   * is a nudge — the loop re-reads the journal either way. Saturated, it
-   * answers the typed refusal with its `Retry-After` guidance.
+   * is a nudge — the loop re-reads the journal either way. Past the cap it
+   * takes no slot: it sleeps a bounded while and answers false, and the read
+   * returns an empty page at its cursor. A refusal here would close a
+   * streaming client's feed and send it straight back to reconnect.
    */
   async function holdLeg(
     from: number,
     ms: number,
+    remaining: number,
     signal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<boolean> {
     let settle!: () => void;
     const gate = new Promise<void>((resolve) => {
       settle = resolve;
     });
     const slot = waiters.register(from, settle);
-    if (!slot.ok) throw saturated(slot.refusal);
+    if (!slot.ok) {
+      await sleepUnheld(
+        Math.min(remaining, waiters.constants.saturatedHoldMs),
+        signal,
+      );
+      return false;
+    }
     const finish = (): void => {
       settle();
     };
@@ -622,6 +619,7 @@ export function createEventsRoutes(
       signal.removeEventListener("abort", finish);
       slot.handle.release();
     }
+    return true;
   }
 
   const events: EventsMethod = async (caller, input, signal) => {
@@ -667,11 +665,13 @@ export function createEventsRoutes(
       if (page.full) return { events: [], cursor: String(cursor) };
       const remaining = deadline - Date.now();
       if (remaining <= 0) return { events: [], cursor: String(cursor) };
-      await holdLeg(
+      const held = await holdLeg(
         cursor,
         Math.min(remaining, waiters.constants.cadenceMs),
+        remaining,
         signal,
       );
+      if (!held) return { events: [], cursor: String(cursor) };
     }
   };
 
