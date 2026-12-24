@@ -184,7 +184,13 @@ describe("claim tokens through cf() routes over the bun:sqlite shim", () => {
       const raw = "create-task-claim-token-2ab9";
       const made = await fixture.proxy.createTask(
         caller(),
-        { channel: "dev", text: "born held", claim: true, lease: 60, token: raw },
+        {
+          channel: "dev",
+          text: "born held",
+          claim: true,
+          lease: 60,
+          token: raw,
+        },
         signal(),
       );
       if (made.claim === undefined) throw new Error("expected a claim");
