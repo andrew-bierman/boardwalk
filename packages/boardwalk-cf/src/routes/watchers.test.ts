@@ -80,9 +80,25 @@ const narrowedCaller = (): VerifiedCaller => ({
 
 // ── fixture ───────────────────────────────────────────────────────────────
 
+/** A real ShimStorage that also counts write transactions and SQLite row changes. */
+class CountingStorage extends ShimStorage {
+  transactions = 0;
+
+  override transactionSync<T>(callback: () => T): T {
+    this.transactions += 1;
+    return super.transactionSync(callback);
+  }
+
+  changes(): number {
+    const row = this.sql.exec("SELECT total_changes() AS n").toArray()[0];
+    return Number(row?.n ?? 0);
+  }
+}
+
 interface Fixture {
   store: BoardStore;
   sync: SyncStore;
+  storage: CountingStorage;
   routes: {
     watchers(caller: VerifiedCaller): ReturnType<WatchersRoutes["watchers"]>;
     register(
@@ -120,8 +136,12 @@ function boundRoutes(routes: WatchersRoutes): Fixture["routes"] {
   };
 }
 
-function open(path: string): { store: BoardStore; sync: SyncStore } {
-  const storage = new ShimStorage(path);
+function open(path: string): {
+  store: BoardStore;
+  sync: SyncStore;
+  storage: CountingStorage;
+} {
+  const storage = new CountingStorage(path);
   const store = new BoardStore(storage, { now: clock });
   const sync = new SyncStore(storage, {
     now: clock,
@@ -134,7 +154,7 @@ function open(path: string): { store: BoardStore; sync: SyncStore } {
       },
     },
   });
-  return { store, sync };
+  return { store, sync, storage };
 }
 
 function wire(store: BoardStore, sync: SyncStore, waiters: Waiters): void {
@@ -155,6 +175,9 @@ function makeFixture(path = ":memory:"): Fixture {
     },
     get sync() {
       return current.sync;
+    },
+    get storage() {
+      return current.storage;
     },
     get routes() {
       return routes;
@@ -189,6 +212,23 @@ async function post(
   });
   if (!written.ok) throw new Error(`post refused: ${written.refusal.code}`);
   return written.value.id;
+}
+
+/** The stored cursor of the first watch watcher row for the fixture's owner. */
+function watcherCursor(fx: Fixture): number {
+  const rows = fx.storage.sql
+    .exec("SELECT tail FROM watchers WHERE actor = ?", "prj_run")
+    .toArray();
+  for (const row of rows) {
+    if (typeof row.tail !== "string") continue;
+    const spec = JSON.parse(row.tail) as {
+      kind?: unknown;
+      cursor?: unknown;
+    };
+    if (spec.kind === "watch" && typeof spec.cursor === "number")
+      return spec.cursor;
+  }
+  throw new Error("no watch watcher row found");
 }
 
 /** The failure a refused promise settled with, as its HttpError carries it. */
@@ -273,9 +313,56 @@ describe("watchers routes", () => {
     await fx.routes.register(fx.caller, {
       watch: { conformance: { tail: "other" } },
     });
+    const before = watcherCursor(fx);
     await post(fx, "dev", "conformance: not for this watcher");
     const pulled = await fx.routes.matches(fx.caller, { wait: 0 });
     expect(pulled.matches).toEqual([]);
+    // The cursor still advances over the non-matching event.
+    expect(watcherCursor(fx)).toBeGreaterThan(before);
+    expect(watcherCursor(fx)).toBe(fx.store.journalHead());
+  });
+
+  test("an idle matches poll opens no write transaction and writes no rows", async () => {
+    const fx = makeFixture();
+    await fx.routes.register(fx.caller, {
+      watch: { conformance: { tail: "dev --label conformance=idle" } },
+    });
+    const transactions = fx.storage.transactions;
+    const changes = fx.storage.changes();
+
+    const first = await fx.routes.matches(fx.caller, { wait: 0 });
+    const second = await fx.routes.matches(fx.caller, { wait: 0 });
+
+    expect(first.matches).toEqual([]);
+    expect(second.matches).toEqual([]);
+    expect(fx.storage.transactions).toBe(transactions);
+    expect(fx.storage.changes()).toBe(changes);
+    expect(watcherCursor(fx)).toBe(fx.store.journalHead());
+  });
+
+  test("an event poll advances the watcher cursor and returns the match", async () => {
+    const fx = makeFixture();
+    await fx.routes.register(fx.caller, {
+      watch: { conformance: { tail: "dev --label conformance=advance" } },
+    });
+    const start = watcherCursor(fx);
+    const id = await post(fx, "dev", "conformance: cursor advances", {
+      labels: { conformance: "advance" },
+    });
+    const head = fx.store.journalHead();
+    const transactions = fx.storage.transactions;
+    const changes = fx.storage.changes();
+
+    const pulled = await fx.routes.matches(fx.caller, { wait: 0 });
+
+    expect(pulled.matches).toHaveLength(1);
+    expect(
+      (pulled.matches[0]!.event.message as { id: string } | undefined)?.id,
+    ).toBe(id);
+    expect(watcherCursor(fx)).toBe(head);
+    expect(watcherCursor(fx)).toBeGreaterThan(start);
+    expect(fx.storage.transactions).toBeGreaterThan(transactions);
+    expect(fx.storage.changes()).toBeGreaterThan(changes);
   });
 
   test("label filters ignore Object.prototype keys like constructor", async () => {

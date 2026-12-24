@@ -592,33 +592,59 @@ export class SyncStore {
           entry.spec !== null && entry.spec.kind !== "reg",
       );
     if (rows.length === 0) return;
+
+    const advances: {
+      watcher: string;
+      spec: Consumable["spec"];
+      cursor: number;
+      matches: JournalEntry[];
+    }[] = [];
+    for (const { row, spec } of rows) {
+      let cursor = spec.cursor;
+      const matches: JournalEntry[] = [];
+      for (;;) {
+        const batch = this.reads.eventsAfter(cursor, CONSUME_PAGE);
+        if (batch.length === 0) break;
+        for (const entry of batch) {
+          cursor = entry.seq;
+          if (this.tailMatches(spec, entry)) matches.push(entry);
+        }
+        if (batch.length < CONSUME_PAGE) break;
+      }
+      if (cursor !== spec.cursor) {
+        advances.push({
+          watcher: String(row.id),
+          spec,
+          cursor,
+          matches,
+        });
+      }
+    }
+    // An idle poll saw no events past any cursor, so nothing changed: do not
+    // open a write transaction or rewrite unchanged watcher rows.
+    if (advances.length === 0) return;
+
     commit(this.storage, {
       claim: fenceless,
       conflict: () => ({ code: "not_found" }) as SyncRefusal,
       apply: (tx) => {
-        for (const { row, spec } of rows) {
-          let cursor = spec.cursor;
-          for (;;) {
-            const batch = this.reads.eventsAfter(cursor, CONSUME_PAGE);
-            if (batch.length === 0) break;
-            for (const entry of batch) {
-              cursor = entry.seq;
-              if (this.tailMatches(spec, entry)) {
-                tx.run(
-                  "INSERT OR IGNORE INTO watcher_matches (watcher, seq, lease_until, acked, created_at) VALUES (?, ?, NULL, 0, ?)",
-                  String(row.id),
-                  entry.seq,
-                  this.now(),
-                );
-              }
-            }
-            if (batch.length < CONSUME_PAGE) break;
+        for (const advance of advances) {
+          for (const entry of advance.matches) {
+            tx.run(
+              "INSERT OR IGNORE INTO watcher_matches (watcher, seq, lease_until, acked, created_at) VALUES (?, ?, NULL, 0, ?)",
+              advance.watcher,
+              entry.seq,
+              this.now(),
+            );
           }
-          const next: WatcherSpec = { ...spec, cursor };
+          const next: WatcherSpec = {
+            ...advance.spec,
+            cursor: advance.cursor,
+          };
           tx.run(
             "UPDATE watchers SET tail = ? WHERE id = ?",
             JSON.stringify(next),
-            String(row.id),
+            advance.watcher,
           );
         }
         return { ok: true as const, value: null };
@@ -711,6 +737,16 @@ export class SyncStore {
     },
   ): LeasedMatch[] {
     const iso = (ms: number): string => new Date(ms).toISOString();
+    const anyPending = this.storage.sql
+      .exec(
+        `SELECT 1 AS ok FROM watcher_matches wm
+         JOIN watchers w ON w.id = wm.watcher
+         WHERE w.actor = ? AND wm.acked = 0 LIMIT 1`,
+        owner,
+      )
+      .toArray();
+    // An idle pull has nothing to lease or drop, so it opens no write transaction.
+    if (anyPending.length === 0) return [];
     return this.storage.transactionSync(() => {
       const pending = this.pendingOf(owner, options.now);
       const lanes = new Map<
