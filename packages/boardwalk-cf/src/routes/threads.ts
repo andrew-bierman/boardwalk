@@ -49,7 +49,11 @@ import {
   nameUnderOwner,
   wroteAsActor,
 } from "../model/profiles.ts";
-import { parseMessageRef, redactTombstone } from "../model/messages.ts";
+import {
+  clientIdRefusal,
+  parseMessageRef,
+  redactTombstone,
+} from "../model/messages.ts";
 import type { AuthorBlob, LabelRefusal, StoreRefusal } from "../model/types.ts";
 import type { Tx } from "../store/commit.ts";
 import type { BoardStore } from "../store/store.ts";
@@ -377,6 +381,16 @@ function ensureText(text: string, hasAttachments = false): void {
   if (!hasAttachments && text.trim().length === 0) {
     throw badRequest("a message needs text");
   }
+}
+
+/** Refuse a client id reserved for the board, another client's key, or sync imports. */
+function ensureClientId(
+  caller: Caller,
+  id: string | undefined,
+  principalId: string,
+): void {
+  const refusal = clientIdRefusal(caller, id, principalId);
+  if (refusal !== null) throw badRequest(refusal);
 }
 
 /** Clamp a page size to the protocol bounds. */
@@ -954,6 +968,7 @@ export function createThreadsRoutes(
     /** The caller's own post with a client id, as it landed. */
     async posted(caller, body): Promise<Protocol["posted"]["output"]> {
       const identity = identityOf(caller);
+      ensureClientId(caller, body.id, identity.principalId);
       const found = store.findByClient(body.id);
       if (found.ok) {
         const message = viewOf(found.value);
@@ -1023,6 +1038,7 @@ export function createThreadsRoutes(
           re: rootId,
           replyTo: input.re === rootId ? null : input.re,
         };
+        ensureClientId(caller, input.id, identity.principalId);
         if (input.id !== undefined) {
           const replay = ownPost(identity, input.id, place);
           if (replay !== null) return { message: replay };
@@ -1055,6 +1071,7 @@ export function createThreadsRoutes(
       }
       options.validateBlocks?.(input.text);
       const place = { channel, re: null, replyTo: null };
+      ensureClientId(caller, input.id, identity.principalId);
       if (input.id !== undefined) {
         const replay = ownPost(identity, input.id, place);
         if (replay !== null) return { message: replay };
