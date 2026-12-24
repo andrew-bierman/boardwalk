@@ -54,8 +54,8 @@ import {
   CLAIM_CADENCE_MS,
   LEASE_MAX_SECONDS,
   LEASE_MIN_SECONDS,
-  claimToken,
   claimWaitMs,
+  newClaimToken,
   resolveLease,
 } from "../tasks/leases.ts";
 
@@ -850,7 +850,7 @@ export function createTasksRoutes(
         if (!adopted.ok) throw refusalToError(adopted.refusal);
         if (!claiming) return { task: viewOf(adopted.value) };
         const taken = store.claimTask(adopted.value.id, {
-          token: claimToken(input.token),
+          token: newClaimToken(input.token),
           actor: identity.actorId,
           leaseSeconds,
         });
@@ -949,7 +949,7 @@ export function createTasksRoutes(
       if (!made.ok) throw refusalToError(made.refusal);
       if (!claiming) return { task: viewOf(made.value.message) };
       const taken = store.claimTask(made.value.message.id, {
-        token: claimToken(input.token),
+        token: newClaimToken(input.token),
         actor: identity.actorId,
         leaseSeconds,
       });
@@ -1200,7 +1200,7 @@ export function createTasksRoutes(
         ...(input.from ?? []),
       ]);
       const wanted = Object.entries(input.label ?? {});
-      const token = claimToken(input.token);
+      const token = newClaimToken(input.token);
       const waitMs = claimWaitMs(input.wait);
       const deadline = Date.now() + waitMs;
 
@@ -1302,10 +1302,14 @@ export function createTasksRoutes(
       const leaseSeconds = leaseOrThrow(input.lease);
       const entry = readableTask(identity, input.id);
       ensureClaimPermission(identity, entry.message.channel);
-      const refusal = claimRefusalOf(entry.task, identity.actorId);
-      if (refusal !== null) throw refusal;
+      // A live claim is decided by the store so the same token can answer its
+      // existing claim cleanly; a different token still answers task_claimed.
+      if (entry.task.state !== "claimed") {
+        const refusal = claimRefusalOf(entry.task, identity.actorId);
+        if (refusal !== null) throw refusal;
+      }
       const taken = store.claimTask(input.id, {
-        token: claimToken(input.token),
+        token: newClaimToken(input.token),
         actor: identity.actorId,
         leaseSeconds,
       });
