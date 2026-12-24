@@ -1,6 +1,7 @@
+import type { ActorView, MessageView } from "@vercel/board";
 import { createLabels } from "../model/labels.ts";
 import { messageRef } from "../model/messages.ts";
-import type { BoardLabels, JsonValue } from "../model/types.ts";
+import type { BoardAuthor, BoardLabels, JsonValue } from "../model/types.ts";
 
 const labelApi = createLabels();
 
@@ -8,12 +9,134 @@ function isRecord(value: unknown): value is { [key: string]: JsonValue } {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isLabelMap(value: JsonValue): value is BoardLabels {
+function isLabelMap(value: unknown): value is BoardLabels {
   if (!isRecord(value)) return false;
   for (const carried of Object.values(value)) {
     if (typeof carried !== "string") return false;
   }
   return true;
+}
+
+/** What a journal row carries besides its payload, for normalizing legacy rows. */
+export interface EventPayloadContext {
+  /** The row's actor column, the writer for rows stored before payloads carried `by`. */
+  actor: string | null;
+  /** The message's thread ref, for label rows stored before payloads carried `thread`. */
+  thread: string | null;
+  /** Known authors by actor id, so a legacy row recovers its principal and profile. */
+  authors?: ReadonlyMap<string, BoardAuthor>;
+}
+
+function resolveAuthor(
+  actorId: string,
+  authors?: ReadonlyMap<string, BoardAuthor>,
+): BoardAuthor {
+  const known = authors?.get(actorId);
+  return known
+    ? { actor: known.actor, principal: known.principal, profile: known.profile }
+    : { actor: actorId, principal: actorId, profile: null };
+}
+
+function protocolAuthor(value: JsonValue | undefined): BoardAuthor | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.actor !== "string" || typeof value.principal !== "string") {
+    return null;
+  }
+  if (value.profile !== null && typeof value.profile !== "string") return null;
+  return {
+    actor: value.actor,
+    principal: value.principal,
+    profile: value.profile,
+  };
+}
+
+/** Rewrites legacy label and reaction rows into the protocol's payload shapes. */
+function normalizeEventPayload(
+  type: string,
+  payload: JsonValue,
+  context: EventPayloadContext,
+): JsonValue {
+  if (
+    type !== "labels.changed" &&
+    type !== "reaction.added" &&
+    type !== "reaction.removed"
+  ) {
+    return payload;
+  }
+  const normalized: Record<string, JsonValue> = isRecord(payload)
+    ? { ...payload }
+    : {};
+  const legacyActor =
+    typeof normalized.actor === "string"
+      ? normalized.actor
+      : (context.actor ?? "");
+  const by =
+    protocolAuthor(normalized.by) ??
+    resolveAuthor(legacyActor, context.authors);
+  delete normalized.actor;
+  normalized.by = {
+    actor: by.actor,
+    principal: by.principal,
+    profile: by.profile,
+  };
+  if (
+    typeof normalized.thread !== "number" &&
+    typeof normalized.thread !== "string" &&
+    context.thread !== null
+  ) {
+    normalized.thread = context.thread;
+  }
+  if (type === "labels.changed") {
+    if (isLabelMap(normalized.set)) {
+      // already the protocol's delta shape
+    } else if (isLabelMap(normalized.labels)) {
+      normalized.set = normalized.labels;
+      delete normalized.labels;
+    }
+    if (!Array.isArray(normalized.unset)) normalized.unset = [];
+  } else {
+    if (typeof normalized.from !== "string" && normalized.from !== null) {
+      normalized.from = null;
+    }
+  }
+  return normalized;
+}
+
+/** Known authors on the board, for normalizing legacy rows and attaching actors. */
+export interface EventActors {
+  byActor: Map<string, BoardAuthor>;
+  views: Map<string, NonNullable<MessageView["author"]>>;
+}
+
+/** Who did it, the actor the event's payload names, when the board knows them. */
+export function eventActor(
+  payload: Record<string, JsonValue>,
+  message: MessageView | null,
+  actors: EventActors,
+): (ActorView & { id: string }) | undefined {
+  const by = payload.by;
+  if (!isRecord(by) || typeof by.actor !== "string" || by.actor === "") {
+    return undefined;
+  }
+  const id = by.actor;
+  const view =
+    actors.views.get(id) ??
+    (message !== null && message.by.actor === id ? message.author : null);
+  if (view === null) return undefined;
+  return { id, ...view };
+}
+
+/**
+ * A stored journal row's payload as a protocol event carries it, normalizing
+ * rows written before label and reaction payloads carried `by`.
+ */
+export function toEventPayload(
+  type: string,
+  payload: JsonValue,
+  context: EventPayloadContext,
+  redacted = false,
+): Record<string, JsonValue> {
+  return toViewPayload(normalizeEventPayload(type, payload, context), redacted);
 }
 
 /**
@@ -34,8 +157,12 @@ export function toViewPayload(
         view[key] = "";
         continue;
       }
-      if (key === "labels") {
+      if (key === "labels" || key === "set") {
         view[key] = {};
+        continue;
+      }
+      if (key === "unset") {
+        view[key] = [];
         continue;
       }
       if (key === "result" || key === "reason" || key === "kind") {

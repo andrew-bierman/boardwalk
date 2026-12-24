@@ -1149,6 +1149,7 @@ export function createThreadsRoutes(
         emoji: input.emoji,
         remove: input.remove ?? false,
         actor: identity.actorId,
+        by: authorOf(identity, caller).by,
       });
       if (!written.ok) throw refusalToError(written.refusal);
       return { ok: true };
@@ -1181,6 +1182,7 @@ export function createThreadsRoutes(
         unset: input.unset,
         if: input.if,
         actor: identity.actorId,
+        by: authorOf(identity, caller).by,
       });
       if (!written.ok) throw refusalToError(written.refusal);
       return { ok: true };
