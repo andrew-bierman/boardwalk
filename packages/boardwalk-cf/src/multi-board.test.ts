@@ -13,7 +13,7 @@ import {
   type BackendRequest,
 } from "./do/core.ts";
 import { createBoardWorker, type BoardWorkerEnv } from "./multi-board.ts";
-import { dataKey, MemoryBlobStore } from "./storage/blob.ts";
+import { dataKey, MemoryBlobStore, readAllBytes } from "./storage/blob.ts";
 import { ShimD1Database } from "./storage/d1-shim.ts";
 import { ShimStorage } from "./storage/shim.ts";
 
@@ -1355,6 +1355,149 @@ describe("multi-board router (DO SQLite + thin D1 directory)", () => {
       expect((await blobs.head(dataKey(ticket.id)))?.size).toBe(
         payload.byteLength,
       );
+    } finally {
+      d1.close();
+      cluster.closeAll();
+    }
+  });
+
+  test("a direct upload never replaces or deletes the bytes another PUT stored on its ticket", async () => {
+    const d1 = new ShimD1Database(":memory:");
+    const cluster = createStorageCluster();
+    try {
+      await applyDirectoryMigrations(d1);
+      const worker = createBoardWorker({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        verifyUploadTicket: async (name, id, token) =>
+          handleUploadTicketRequest(cluster.getBoard(name).storage, {
+            id,
+            token,
+          }),
+      });
+      const env: BoardWorkerEnv = {
+        BOARD: cluster.binding,
+        BOARDS_DB: d1,
+        BOARD_TOKEN: "multi-secret",
+        BOARD_URL: "https://boards.example",
+      };
+      const post = async (path: string, body: unknown): Promise<unknown> => {
+        const response = await worker.fetch(
+          new Request(`https://boards.example${path}`, {
+            method: "POST",
+            headers: {
+              authorization: "Bearer multi-secret",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify(body),
+          }),
+          env,
+        );
+        expect(`${path} ${response.ok}`).toBe(`${path} true`);
+        return response.json();
+      };
+      const blobs = cluster.getBoard("general").blobs;
+      const stored = async (id: string): Promise<string | null> => {
+        const found = await blobs.get(dataKey(id));
+        return found === null
+          ? null
+          : new TextDecoder().decode(await readAllBytes(found.data));
+      };
+      const encode = (text: string) => new TextEncoder().encode(text);
+
+      // How the slow PUT ends, before and after the upload is finished.
+      const endings: Array<{
+        how: string;
+        end: (body: ReadableStreamDefaultController<Uint8Array>) => void;
+        status: number | "throws";
+      }> = [
+        { how: "short", end: (body) => body.close(), status: 400 },
+        {
+          how: "other bytes",
+          end: (body) => {
+            body.enqueue(encode("low!"));
+            body.close();
+          },
+          status: 409,
+        },
+        {
+          how: "dropped",
+          end: (body) => body.error(new Error("connection lost")),
+          status: "throws",
+        },
+      ];
+      for (const finishedFirst of [true, false]) {
+        for (const { how, end, status } of endings) {
+          const label = `${how}, ${finishedFirst ? "after" : "before"} finish`;
+          const ticket = (await post("/attachments/uploads", {
+            name: "notes.txt",
+            type: "text/plain",
+            size: 5,
+          })) as { id: string; url: string; headers: Record<string, string> };
+          const put = (body: BodyInit): Promise<Response> =>
+            worker.fetch(
+              new Request(ticket.url, {
+                method: "PUT",
+                headers: { ...ticket.headers, "content-length": "5" },
+                body,
+              }),
+              env,
+            );
+          const reading = Promise.withResolvers<void>();
+          let slowBody!: ReadableStreamDefaultController<Uint8Array>;
+          const slow = put(
+            new ReadableStream<Uint8Array>(
+              {
+                start(controller) {
+                  slowBody = controller;
+                },
+                // Pulled only once the store reads, so the ticket has been checked.
+                pull() {
+                  reading.resolve();
+                },
+              },
+              { highWaterMark: 0 },
+            ),
+          ).then(
+            (response) => response.status,
+            () => "throws" as const,
+          );
+          await reading.promise;
+          slowBody.enqueue(encode("s"));
+
+          expect((await put("quick")).status).toBe(200);
+          const finish = () => post(`/attachments/uploads/${ticket.id}`, {});
+          if (finishedFirst) await finish();
+          end(slowBody);
+          expect(`${label}: ${await slow}`).toBe(`${label}: ${status}`);
+          expect(`${label}: ${await stored(ticket.id)}`).toBe(
+            `${label}: quick`,
+          );
+          if (!finishedFirst) await finish();
+        }
+      }
+
+      // A PUT that failed leaves nothing in the way of the next one.
+      const ticket = (await post("/attachments/uploads", {
+        name: "notes.txt",
+        type: "text/plain",
+        size: 5,
+      })) as { id: string; url: string; headers: Record<string, string> };
+      for (const [body, status] of [
+        ["bad", 400],
+        ["right", 200],
+      ] as const) {
+        const response = await worker.fetch(
+          new Request(ticket.url, {
+            method: "PUT",
+            headers: { ...ticket.headers, "content-length": "5" },
+            body,
+          }),
+          env,
+        );
+        expect(`${body} ${response.status}`).toBe(`${body} ${status}`);
+      }
+      expect(await stored(ticket.id)).toBe("right");
     } finally {
       d1.close();
       cluster.closeAll();

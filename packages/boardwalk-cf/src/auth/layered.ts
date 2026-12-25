@@ -257,9 +257,10 @@ async function resolveSigningKey(
     ) {
       return null;
     }
-    // Stamp cooldown before fetching so failed forced refreshes still respect cooldown.
-    existing.lastForcedRefreshAt = nowMs;
+    // The cooldown starts once the refresh settles, failed or not. Started any earlier,
+    // it would turn away the sessions a just-rotated key signed while the keys are in flight.
     const refreshed = await fetchJwksKeys(teamDomain, fetchFn);
+    existing.lastForcedRefreshAt = nowMs;
     if (!refreshed) return null;
     cache.set(teamDomain, {
       keys: refreshed,

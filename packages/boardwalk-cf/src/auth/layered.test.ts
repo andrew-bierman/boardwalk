@@ -355,6 +355,67 @@ describe("layered Cloudflare authentication (BOARD_TOKEN + CF Access JWT)", () =
     ).toMatchObject({ id: "cf-access:user:user-99" });
   });
 
+  test("a session signed with a just-rotated key gets in while another request's key refresh is still in flight", async () => {
+    const oldKey = await generateRsaPair("kid-old");
+    const newKey = await generateRsaPair("kid-new");
+    const nowMs = 1_750_000_000_000;
+    let published = [oldKey.publicJwk];
+    let fetches = 0;
+    const secondRefresh = Promise.withResolvers<void>();
+    let answer = Promise.resolve();
+    const auth = createLayeredAuthenticator({
+      cfAccessTeamDomain: "acme.cloudflareaccess.com",
+      cfAccessAud: "aud-board-prod",
+      now: () => nowMs,
+      fetch: (async () => {
+        fetches += 1;
+        if (fetches === 3) secondRefresh.resolve();
+        await answer;
+        return Response.json({ keys: published });
+      }) as unknown as typeof globalThis.fetch,
+    });
+    const present = async (key: typeof oldKey) => {
+      const jwt = await signJwt(
+        key.privateKey,
+        { alg: "RS256", kid: key.publicJwk.kid },
+        {
+          iss: "https://acme.cloudflareaccess.com",
+          aud: ["aud-board-prod"],
+          sub: "user-42",
+          exp: nowMs / 1000 + 600,
+        },
+      );
+      return () =>
+        auth({
+          audience: "https://board.example",
+          headers: new Headers({ "cf-access-jwt-assertion": jwt }),
+        });
+    };
+    const withOld = await present(oldKey);
+    const withNew = await present(newKey);
+    expect(await withOld()).toMatchObject({ id: "cf-access:user:user-42" });
+    expect(fetches).toBe(1);
+
+    published = [oldKey.publicJwk, newKey.publicJwk];
+    const release = Promise.withResolvers<void>();
+    answer = release.promise;
+    const first = withNew();
+    while (fetches < 2) await Bun.sleep(0);
+    const second = withNew();
+    // Either it was turned away already, or it is waiting on the keys too.
+    await Promise.race([second, secondRefresh.promise]);
+    release.resolve();
+    for (const result of await Promise.all([first, second])) {
+      expect(result).toMatchObject({ id: "cf-access:user:user-42" });
+    }
+
+    // Settled, the refresh starts the cooldown: an unknown key asks no more.
+    const settled = fetches;
+    const unknown = await present(await generateRsaPair("kid-unknown"));
+    expect(((await unknown()) as Response).status).toBe(401);
+    expect(fetches).toBe(settled);
+  });
+
   test("rejects non-HTTPS, IPv4, internal team domains and non-finite clockSkewSeconds", async () => {
     const key = await generateRsaPair("kid-1");
     let fetches = 0;

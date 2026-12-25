@@ -76,6 +76,7 @@ export type {
 } from "./multi-board.ts";
 export {
   BlobChecksumError,
+  BlobExistsError,
   blobPrefixForId,
   BlobSizeError,
   dataKey,
