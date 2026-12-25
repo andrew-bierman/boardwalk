@@ -140,6 +140,33 @@ describe("decodeUtf8JsonObject", () => {
       }
     },
   );
+
+  test("accepts a body that opens with a UTF-8 byte order mark", () => {
+    const body = encoder.encode('{"ok":true}');
+    const bytes = new Uint8Array(3 + body.byteLength);
+    bytes.set([0xef, 0xbb, 0xbf], 0);
+    bytes.set(body, 3);
+
+    const result = decodeUtf8JsonObject(bytes);
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value).toEqual({ ok: true });
+    }
+  });
+
+  test("keeps a key named for the object prototype as plain data", () => {
+    const result = decodeUtf8JsonObject(
+      encoder.encode('{"__proto__":{"polluted":true},"constructor":1}'),
+    );
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(Object.hasOwn(result.value, "__proto__")).toBe(true);
+      expect(Object.getPrototypeOf(result.value)).toBe(Object.prototype);
+    }
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
 });
 
 describe("readBoundedBody", () => {
@@ -308,5 +335,47 @@ describe("readBoundedBody", () => {
       });
     }
     expect(cancelled).toBe(true);
+  });
+
+  test("reads a chunked body with no Content-Length up to exactly the limit", async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2]));
+        controller.enqueue(new Uint8Array(0));
+        controller.enqueue(new Uint8Array([3, 4, 5]));
+        controller.close();
+      },
+    });
+    const request = new Request("https://example.com/webhook", {
+      method: "POST",
+      body: stream,
+      duplex: "half",
+    });
+    expect(request.headers.get("content-length")).toBeNull();
+
+    const result = await readBoundedBody(request, 5);
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(Array.from(result.bytes)).toEqual([1, 2, 3, 4, 5]);
+    }
+  });
+
+  test("falls back to the default limit when given one that is not a byte count", async () => {
+    for (const limit of [Number.NaN, -1, 1.5, Number.POSITIVE_INFINITY]) {
+      const within = await readBoundedBody(textRequest("small"), limit);
+      expect(within.ok).toBe(true);
+
+      const over = await readBoundedBody(
+        textRequest("x", {
+          "content-length": String(DEFAULT_WEBHOOK_BODY_MAX_BYTES + 1),
+        }),
+        limit,
+      );
+      expect(over.ok).toBe(false);
+      if (!over.ok) {
+        expect(over.response.status).toBe(413);
+      }
+    }
   });
 });
