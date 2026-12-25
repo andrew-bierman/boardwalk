@@ -19,7 +19,11 @@ import {
   type LabelCondition,
 } from "../model/filters.ts";
 import { LABELS_MAX, createLabels } from "../model/labels.ts";
-import { isOrUnder } from "../model/profiles.ts";
+import {
+  extractMentionedActors,
+  isOrUnder,
+  wroteAsActor,
+} from "../model/profiles.ts";
 import { claimToken, newClaimToken } from "../tasks/leases.ts";
 import {
   REACTION_EMOJI_MAX,
@@ -329,7 +333,7 @@ function scrubJournalPayloadForMessage(
     scrubbed.from = null;
     changed = true;
   }
-  for (const key of ["labels", "set"] as const) {
+  for (const key of ["labels", "set", "was"] as const) {
     if (Object.hasOwn(scrubbed, key)) {
       const labels = scrubbed[key];
       if (!isRecord(labels) || Object.keys(labels).length > 0) {
@@ -337,6 +341,10 @@ function scrubJournalPayloadForMessage(
         changed = true;
       }
     }
+  }
+  if (Array.isArray(scrubbed.mentions) && scrubbed.mentions.length > 0) {
+    scrubbed.mentions = [];
+    changed = true;
   }
   if (Array.isArray(scrubbed.unset) && scrubbed.unset.length > 0) {
     scrubbed.unset = [];
@@ -399,6 +407,8 @@ export class BoardStore {
   private readonly now: () => string;
   private readonly db: BoardDrizzleDb;
   private readonly commitListeners = new Set<CommitListener>();
+  /** Journal rows whose wakes wait for the writes grouped around them to land. */
+  private heldWakes: number[] | null = null;
 
   constructor(
     private readonly storage: Storage,
@@ -474,13 +484,12 @@ export class BoardStore {
     return this.map(
       this.run({
         claim: {
-          query: "SELECT id, deleted FROM messages WHERE id = ?",
+          query: "SELECT id FROM messages WHERE id = ?",
           args: [threadId],
         },
         conflict: () => NOT_FOUND,
-        apply: (tx, claimed) => {
-          if (claimed[0]?.deleted === 1)
-            return { ok: false, conflict: NOT_FOUND };
+        // A deleted root keeps its thread: what was said there stays, and more can be.
+        apply: (tx) => {
           const holder = tx
             .rows(
               "SELECT id FROM messages WHERE thread = ? AND after IS ? AND id != thread LIMIT 1",
@@ -584,7 +593,13 @@ export class BoardStore {
               input.actor === input.principal &&
               input.principal === record.owner;
             const isCreatorProfile = isOrUnder(input.actor, record.by);
-            if (!finished && !isOwner && !isCreatorProfile) {
+            // One that is held already keeps the hold it has, and its reason.
+            if (
+              !finished &&
+              state !== "blocked" &&
+              !isOwner &&
+              !isCreatorProfile
+            ) {
               const reason = "root message edited";
               tx.run(
                 "UPDATE task_state SET state = 'blocked', epoch = epoch + 1, claim_token = NULL, claim_until = NULL, claim_holder = NULL, data = ? WHERE message_id = ?",
@@ -674,6 +689,7 @@ export class BoardStore {
                 "UPDATE task_state SET state = 'canceled', claim_token = NULL, claim_until = NULL, claim_holder = NULL, data = ? WHERE message_id = ?",
                 JSON.stringify({
                   ...this.taskRecordOf(task),
+                  blocked: null,
                   reason: "deleted",
                 }),
                 numeric,
@@ -875,6 +891,18 @@ export class BoardStore {
             thread: messageRef(this.threadOf(tx.rows, numeric)),
             set: { ...(input.set ?? {}) },
             unset: [...(input.unset ?? [])],
+            // What the touched labels were, so a filter that matched before
+            // the change still hears of it. No view shows it.
+            was: Object.fromEntries(
+              [
+                ...new Set([
+                  ...Object.keys(input.set ?? {}),
+                  ...(input.unset ?? []),
+                ]),
+              ]
+                .filter((name) => Object.hasOwn(stored, name))
+                .map((name) => [name, stored[name] ?? ""]),
+            ),
             by: authorOfWrite(input.actor, input.by),
           });
           return this.readIn(tx, numeric);
@@ -994,6 +1022,7 @@ export class BoardStore {
             id,
             channel: input.channel,
             thread: id,
+            mentions: extractMentionedActors(input.text),
             state: initialState,
             needs,
             for: input.for ?? null,
@@ -1062,11 +1091,20 @@ export class BoardStore {
           const clientId = input.clientId ?? null;
           if (clientId !== null) {
             const existingBatch = tx.rows(
-              "SELECT principal, request, task_ids FROM task_batches WHERE id = ?",
+              "SELECT principal, actor, request, task_ids FROM task_batches WHERE id = ?",
               clientId,
             )[0];
             if (existingBatch !== undefined) {
-              if (String(existingBatch.principal) !== input.owner) {
+              const maker = {
+                actor: String(existingBatch.actor ?? existingBatch.principal),
+                principal: String(existingBatch.principal),
+              };
+              if (
+                !wroteAsActor(
+                  { actorId: input.author.by.actor, principalId: input.owner },
+                  maker,
+                )
+              ) {
                 return { ok: false, conflict: { code: "duplicate_id" } };
               }
               if (
@@ -1187,6 +1225,7 @@ export class BoardStore {
               id,
               channel: input.channel,
               thread: id,
+              mentions: extractMentionedActors(item.text),
               state: initialState,
               needs,
               for: item.for ?? null,
@@ -1758,7 +1797,20 @@ export class BoardStore {
             JSON.stringify(nextNeedsRecord),
             numeric,
           );
-          const current = this.taskStateName(tx.rows, numeric);
+          let current = this.taskStateName(tx.rows, numeric);
+          if (current === "claimed" && !this.claimLive(row)) {
+            // The lease ran out: the claim is over, so the new needs decide.
+            tx.run(
+              "UPDATE task_state SET state = 'ready', claim_token = NULL, claim_until = NULL, claim_holder = NULL WHERE message_id = ?",
+              numeric,
+            );
+            this.bumpTaskLabel(tx, numeric, "ready");
+            tx.journal("task.expired", null, {
+              id: numeric,
+              epoch: Number(row.epoch),
+            });
+            current = "ready";
+          }
           const met = this.needsMet(tx.rows, numeric);
           const byActor = input.by?.actor ?? null;
           const byField: Record<string, JsonValue> =
@@ -1821,15 +1873,16 @@ export class BoardStore {
           const row = this.taskRow(tx.rows, numeric);
           if (!row) return { ok: false, conflict: NOT_FOUND };
           const state = String(row.state);
-          const open =
-            state === "waiting" ||
-            state === "ready" ||
-            state === "claimed" ||
-            state === "blocked";
-          if (!open) return this.readIn(tx, numeric);
+          if (state === "completed" || state === "canceled") {
+            return this.readIn(tx, numeric);
+          }
           tx.run(
             "UPDATE task_state SET state = 'canceled', claim_token = NULL, claim_until = NULL, claim_holder = NULL, data = ? WHERE message_id = ?",
-            JSON.stringify({ ...this.taskRecordOf(row), reason: input.reason }),
+            JSON.stringify({
+              ...this.taskRecordOf(row),
+              blocked: null,
+              reason: input.reason,
+            }),
             numeric,
           );
           this.bumpTaskLabel(tx, numeric, "canceled");
@@ -2087,7 +2140,7 @@ export class BoardStore {
 
   getReplies(
     threadId: string,
-    options: { after?: string; limit?: number } = {},
+    options: { after?: string; limit?: number | "all" } = {},
   ): MessageView[] {
     const thread = parseMessageRef(threadId);
     if (thread === null) return [];
@@ -2103,17 +2156,17 @@ export class BoardStore {
         after: row.after === null ? null : Number(row.after),
       })),
     );
+    const limit =
+      options.limit === "all" ? ordered.length : clampLimit(options.limit);
     if (options.after !== undefined) {
       const index = ordered.findIndex(
         (reply) => String(reply.id) === options.after,
       );
       const start = index === -1 ? 0 : index + 1;
-      const limit = clampLimit(options.limit);
       return this.readReplies(ordered.slice(start, start + limit));
     }
     // Without an `after`, the read answers the thread's newest replies.
-    const limit = clampLimit(options.limit);
-    return this.readReplies(ordered.slice(-limit));
+    return this.readReplies(ordered.slice(Math.max(0, ordered.length - limit)));
   }
 
   /** Reads one page of replies in order, skipping rows that don't decode. */
@@ -2792,9 +2845,29 @@ export class BoardStore {
       now: this.now,
       db: this.db,
     });
-    if (outcome.ok && outcome.journal.length > 0)
-      this.wakeListeners(outcome.journal);
+    if (outcome.ok && outcome.journal.length > 0) {
+      if (this.heldWakes !== null) this.heldWakes.push(...outcome.journal);
+      else this.wakeListeners(outcome.journal);
+    }
     return outcome;
+  }
+
+  /**
+   * Several writes as one: all of them land, or a throw from `writes` undoes
+   * every one. Their wakes fire once they have all committed.
+   */
+  together<T>(writes: () => T): T {
+    if (this.heldWakes !== null) return writes();
+    const held: number[] = [];
+    this.heldWakes = held;
+    let value: T;
+    try {
+      value = this.storage.transactionSync(writes);
+    } finally {
+      this.heldWakes = null;
+    }
+    if (held.length > 0) this.wakeListeners(held);
+    return value;
   }
 
   /**

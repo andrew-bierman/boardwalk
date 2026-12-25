@@ -234,7 +234,8 @@ export function createTypingTracker(
       const trimmedStatus = body.status?.trim();
       const status =
         trimmedStatus !== undefined && trimmedStatus.length > 0
-          ? trimmedStatus.slice(0, TYPING_STATUS_MAX)
+          ? // By code point, as the protocol counts it: never half a character.
+            [...trimmedStatus].slice(0, TYPING_STATUS_MAX).join("")
           : undefined;
       const thread = read.value.re ?? read.value.id;
       const now = Date.now();

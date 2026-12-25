@@ -219,7 +219,9 @@ export function toViewPayload(
   if (!isRecord(payload)) return {};
   const view: Record<string, JsonValue> = {};
   for (const [key, value] of Object.entries(payload)) {
-    if (key === "token") continue; // a claim's token never reaches a view
+    // A claim's token never reaches a view, nor what the board notes for
+    // itself: a label change's old values, and who a task's text named.
+    if (key === "token" || key === "was" || key === "mentions") continue;
     if (redacted) {
       if (key === "text" || key === "emoji" || key === "actor") {
         view[key] = "";

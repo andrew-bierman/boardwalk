@@ -1844,6 +1844,7 @@ describe("task state reporting and edit claim invalidation", () => {
         thread: id,
         set: { triage: "urgent" },
         unset: ["owner"],
+        was: {},
         by: OTHER.by,
       });
       expect(Object.hasOwn(labels?.payload as object, "actor")).toBe(false);
@@ -1905,6 +1906,7 @@ describe("task state reporting and edit claim invalidation", () => {
         thread: id,
         set: {},
         unset: [],
+        was: {},
         by: redactedBy,
       });
       const reaction = rows.find((row) => row.type === "reaction.added");

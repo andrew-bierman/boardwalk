@@ -2,6 +2,7 @@ import { and, asc, eq } from "drizzle-orm";
 import type { MessageView } from "@vercel/board";
 import { guardJsonBytes, messageRef } from "../model/messages.ts";
 import {
+  labelsBefore,
   matchesLabelsWithRoot,
   matchesMention,
   parseLabelCondition,
@@ -623,7 +624,9 @@ export class SyncStore {
         if (batch.length === 0) break;
         for (const entry of batch) {
           cursor = entry.seq;
-          if (this.tailMatches(spec, entry)) matches.push(entry);
+          if (this.tailMatches(owner, String(row.id), spec, entry)) {
+            matches.push(entry);
+          }
         }
         if (batch.length < CONSUME_PAGE) break;
       }
@@ -668,9 +671,24 @@ export class SyncStore {
     });
   }
 
-  /** Whether one journal row is a message change the spec's tail matches. */
-  private tailMatches(spec: WatcherSpec, entry: JournalEntry): boolean {
-    if (!MATCHED_TYPES.has(entry.type)) return false;
+  /**
+   * Whether one journal row is a message change the spec's tail matches. A
+   * tail that filters on labels also sees them change, into its view or out of
+   * it, but for the changes its own watcher made: those would wake it forever.
+   */
+  private tailMatches(
+    owner: string,
+    watcher: string,
+    spec: WatcherSpec,
+    entry: JournalEntry,
+  ): boolean {
+    const relabeled =
+      entry.type === "labels.changed" &&
+      spec.kind === "watch" &&
+      spec.filters.label.length > 0 &&
+      entry.actor !==
+        `${owner}+${watcher.slice(watcher.indexOf("\u001f") + 1)}`;
+    if (!relabeled && !MATCHED_TYPES.has(entry.type)) return false;
     const payload = entry.payload;
     const id =
       isRecord(payload) && typeof payload.id === "number" ? payload.id : null;
@@ -679,7 +697,12 @@ export class SyncStore {
     if (message === null) return false;
     if (spec.kind === "sync") return true;
     if (spec.kind !== "watch") return false;
-    return this.filtersMatch(message, spec.filters);
+    if (this.filtersMatch(message, spec.filters)) return true;
+    const before = labelsBefore(entry, message);
+    return (
+      before !== null &&
+      this.filtersMatch({ ...message, labels: before }, spec.filters)
+    );
   }
 
   /** The tail's filters against one message view; labels fall back to the root. */
@@ -893,8 +916,10 @@ export class SyncStore {
       const messageId =
         isRecord(payload) && typeof payload.id === "number" ? payload.id : null;
       const threadRef =
-        isRecord(payload) && typeof payload.thread === "number"
-          ? messageRef(payload.thread)
+        isRecord(payload) &&
+        (typeof payload.thread === "number" ||
+          typeof payload.thread === "string")
+          ? String(payload.thread)
           : messageId === null
             ? null
             : messageRef(messageId);

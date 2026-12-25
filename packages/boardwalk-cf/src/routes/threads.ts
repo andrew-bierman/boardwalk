@@ -963,7 +963,11 @@ export function createThreadsRoutes(
       const replies = store
         .getReplies(rootId, {
           after: query.after,
-          limit: pageLimit(query.limit, THREADS_LIMIT_DEFAULT, PAGE_LIMIT_MAX),
+          // Without a limit the thread reads whole.
+          limit:
+            query.limit === undefined
+              ? "all"
+              : pageLimit(query.limit, THREADS_LIMIT_DEFAULT, PAGE_LIMIT_MAX),
         })
         .map(viewOf);
       const last = replies[replies.length - 1];
