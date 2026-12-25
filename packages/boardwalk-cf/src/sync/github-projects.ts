@@ -35,6 +35,11 @@ const HEADER_CONTROL_CHARS = /[\r\n]/;
 export const DEFAULT_OUTBOUND_ITEM_ID_LABEL = "github.project_item_id";
 export const DEFAULT_INBOUND_ITEM_ID_LABEL = "gh_project_item";
 export const DEFAULT_PROJECT_STATUS_LABEL = "github.project_status";
+/**
+ * Where a task keeps the `updated_at` of the last project item webhook applied
+ * to it, so an older or repeated delivery can't undo what came after.
+ */
+export const PROJECT_ITEM_UPDATED_LABEL = "github.project_item_updated_at";
 
 /** Boardwalk task states mapped to GitHub Projects v2 Status options. */
 export type BoardwalkTaskState =
@@ -701,6 +706,8 @@ export interface GitHubProjectsV2ItemPayload {
   content_node_id?: string | null;
   content_type?: string | null;
   archived_at?: string | null;
+  /** When GitHub says the item last changed, as the webhook carried it. */
+  updated_at?: string | null;
 }
 
 export interface GitHubProjectsFieldValueChange {
@@ -830,6 +837,8 @@ function parseProjectsV2ItemPayload(
       typeof itemRaw.content_type === "string" ? itemRaw.content_type : null,
     archived_at:
       typeof itemRaw.archived_at === "string" ? itemRaw.archived_at : null,
+    updated_at:
+      typeof itemRaw.updated_at === "string" ? itemRaw.updated_at : null,
   };
 
   let changes: GitHubProjectsV2ItemWebhookPayload["changes"];
@@ -1295,6 +1304,37 @@ export function createGitHubProjectsWebhookHandler(
       });
     }
 
+    // A webhook is ordered by its item's `updated_at`: one older than the last
+    // applied is dropped before it can move the task. The time has one-second
+    // precision, so one from the same second is a repeat only when the status
+    // label already shows its target; any other is applied again, which
+    // changes nothing when the task is already there. A payload without a
+    // usable time applies as it arrives.
+    const updatedAt =
+      typeof item.updated_at === "string" &&
+      Number.isFinite(Date.parse(item.updated_at))
+        ? item.updated_at
+        : null;
+    if (updatedAt !== null) {
+      const applied = Date.parse(
+        taskRoot.labels[PROJECT_ITEM_UPDATED_LABEL] ?? "",
+      );
+      const incoming = Date.parse(updatedAt);
+      const repeat =
+        incoming === applied &&
+        statusLabel !== null &&
+        taskRoot.labels[statusLabel] === toStatus;
+      if (Number.isFinite(applied) && (incoming < applied || repeat)) {
+        return jsonResponse({
+          ok: true,
+          ignored: true,
+          reason: "stale_event",
+          itemId: item.node_id,
+          taskId: taskRoot.id,
+        });
+      }
+    }
+
     const { transition, note } = await applyTaskStateTransition(
       options.board,
       taskRoot,
@@ -1307,13 +1347,39 @@ export function createGitHubProjectsWebhookHandler(
       statusLabel === null || taskRoot.labels[statusLabel] === toStatus;
     const isNoOpEcho = transition === "none" && statusAlreadySynced;
 
-    if (!isNoOpEcho) {
-      if (statusLabel !== null && taskRoot.labels[statusLabel] !== toStatus) {
+    if (
+      !isNoOpEcho &&
+      statusLabel !== null &&
+      taskRoot.labels[statusLabel] !== toStatus
+    ) {
+      await options.board.label(taskRoot.id, {
+        set: { [statusLabel]: toStatus },
+      });
+    }
+    // The applied-webhook mark is written on its own, and an echo that changes
+    // nothing still advances it. A mark the board refuses (a task already at
+    // its label cap, say) leaves the applied transition standing; later
+    // webhooks for the task then apply unordered.
+    if (
+      updatedAt !== null &&
+      taskRoot.labels[PROJECT_ITEM_UPDATED_LABEL] !== updatedAt
+    ) {
+      try {
         await options.board.label(taskRoot.id, {
-          set: { [statusLabel]: toStatus },
+          set: { [PROJECT_ITEM_UPDATED_LABEL]: updatedAt },
         });
+      } catch (error) {
+        const status =
+          typeof error === "object" && error !== null && "status" in error
+            ? error.status
+            : null;
+        if (typeof status !== "number" || status < 400 || status >= 500) {
+          throw error;
+        }
       }
+    }
 
+    if (!isNoOpEcho) {
       if (postTransitionComment) {
         const actor = senderLogin ? ` by @${senderLogin}` : "";
         const fromPart = fromStatus ? `"${fromStatus}" -> ` : "";

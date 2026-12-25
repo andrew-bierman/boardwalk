@@ -1004,3 +1004,120 @@ describe("CloudflareSandboxRunner (@cloudflare/sandbox binding integration)", ()
     expect((await freshIsolateRunner.status(res.runId)).status).toBe("stopped");
   });
 });
+
+describe("local runner Boardwalk HTTP timeouts", () => {
+  test("a board that never answers fails the claim after the request timeout instead of hanging the pull loop", async () => {
+    const worktreesDir = await makeTempCacheDir("pull-timeout-claim");
+    const paths: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(request) {
+        paths.push(new URL(request.url).pathname);
+        return new Promise<Response>(() => {});
+      },
+    });
+    try {
+      const startedAt = Date.now();
+      let failure: unknown = null;
+      try {
+        await runLocalPullOnce({
+          boardUrl: `http://127.0.0.1:${server.port}`,
+          boardToken: "tok",
+          worktreesDir,
+          channel: "swarm/",
+          command: ["bun", "-e", "console.log('unused')"],
+          waitSeconds: 0,
+          requestTimeoutMs: 150,
+        });
+      } catch (error) {
+        failure = error;
+      }
+      const elapsedMs = Date.now() - startedAt;
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).name).toBe("TimeoutError");
+      expect(paths).toEqual(["/tasks/claim"]);
+      expect(elapsedMs).toBeGreaterThanOrEqual(100);
+      expect(elapsedMs).toBeLessThan(5_000);
+
+      // A caller abort still ends the request before the timeout does.
+      const abort = new AbortController();
+      setTimeout(() => abort.abort(), 50);
+      const abortStartedAt = Date.now();
+      let abortFailure: unknown = null;
+      try {
+        await runLocalPullOnce(
+          {
+            boardUrl: `http://127.0.0.1:${server.port}`,
+            boardToken: "tok",
+            worktreesDir,
+            channel: "swarm/",
+            command: ["bun", "-e", "console.log('unused')"],
+            waitSeconds: 0,
+            requestTimeoutMs: 30_000,
+          },
+          abort.signal,
+        );
+      } catch (error) {
+        abortFailure = error;
+      }
+      expect(abortFailure).toBeInstanceOf(Error);
+      expect((abortFailure as Error).name).toBe("AbortError");
+      expect(Date.now() - abortStartedAt).toBeLessThan(5_000);
+    } finally {
+      await server.stop(true);
+      await rm(worktreesDir, { recursive: true, force: true });
+    }
+  });
+
+  test("stalled reply and settle calls time out so a finished job still returns", async () => {
+    const worktreesDir = await makeTempCacheDir("pull-timeout-settle");
+    const paths: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(request) {
+        const pathname = new URL(request.url).pathname;
+        paths.push(pathname);
+        if (pathname === "/tasks/claim") {
+          return Response.json({
+            task: { id: "t1", channel: "swarm/r1", text: "do the thing" },
+            claim: {
+              epoch: 1,
+              token: "claim-tok",
+              until: "2099-01-01T00:00:00Z",
+            },
+          });
+        }
+        return new Promise<Response>(() => {});
+      },
+    });
+    try {
+      const startedAt = Date.now();
+      const result = await runLocalPullOnce({
+        boardUrl: `http://127.0.0.1:${server.port}`,
+        boardToken: "tok",
+        worktreesDir,
+        channel: "swarm/",
+        command: ["bun", "-e", "console.log('unused')"],
+        waitSeconds: 0,
+        requestTimeoutMs: 150,
+        executor: async () => ({ exitCode: 0, stdout: "done", stderr: "" }),
+      });
+      expect(Date.now() - startedAt).toBeLessThan(10_000);
+      expect(result.claimed).toBe(true);
+      // The completion never landed, so the job is reported as not settled ok.
+      expect(result.ok).toBe(false);
+      expect(paths).toEqual([
+        "/tasks/claim",
+        "/messages",
+        "/tasks/t1/complete",
+        "/messages",
+        "/tasks/t1/fail",
+      ]);
+    } finally {
+      await server.stop(true);
+      await rm(worktreesDir, { recursive: true, force: true });
+    }
+  });
+});

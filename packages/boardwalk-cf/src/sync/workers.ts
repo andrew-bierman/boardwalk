@@ -14,6 +14,7 @@ import {
   type Board,
   type LeasedSourceEvent,
   type ManagedSyncView,
+  type MessageView,
 } from "@vercel/board";
 import {
   hasValidGitHubSignatureFormat,
@@ -49,6 +50,13 @@ type NormalizedAuthor = {
 };
 
 const INBOX_EVENT_ID_MAX = 300;
+/** How many hex characters of an over-long event id's digest its bounded form keeps. */
+const EVENT_ID_DIGEST_HEX = 32;
+/** How many replies one page of a thread scan reads, and how many pages past the newest it goes. */
+const THREAD_SCAN_PAGE = 200;
+const THREAD_SCAN_PAGES_MAX = 10;
+/** How long a sender is asked to wait when its inbox is full. */
+const INBOX_FULL_RETRY_AFTER_SECONDS = 60;
 const DEFAULT_ROUTER_BASE_PATH = "/webhooks";
 const DEFAULT_LINEAR_TOLERANCE_SECONDS = 300;
 
@@ -69,8 +77,87 @@ function asNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function truncateEventId(id: string): string {
-  return id.length <= INBOX_EVENT_ID_MAX ? id : id.slice(0, INBOX_EVENT_ID_MAX);
+/**
+ * Fits an event id to the board's limit. An id within it passes through
+ * unchanged; a longer one keeps a prefix and ends in a digest of the whole id,
+ * so two long ids that differ only past the limit stay two ids.
+ */
+async function boundEventId(id: string): Promise<string> {
+  if (id.length <= INBOX_EVENT_ID_MAX) return id;
+  const digest = (await sha256Hex(id)).slice(0, EVENT_ID_DIGEST_HEX);
+  const prefix = id.slice(0, INBOX_EVENT_ID_MAX - EVENT_ID_DIGEST_HEX - 1);
+  return `${prefix}~${digest}`;
+}
+
+/** A provider's update time in milliseconds: ISO-8601, or Slack's epoch seconds. */
+function providerTimeMs(value: string): number | null {
+  if (/^\d+(\.\d+)?$/.test(value)) return Number(value) * 1000;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** An update time the ordering guard can use, or null when the event carries none. */
+function usableStamp(value: string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  return providerTimeMs(value) === null ? null : value;
+}
+
+/** Where an incoming update stands against the last one applied. */
+function orderAgainst(
+  stamp: string,
+  applied: string | undefined,
+): "newer" | "same" | "older" {
+  const incoming = providerTimeMs(stamp);
+  const last = applied === undefined ? null : providerTimeMs(applied);
+  if (incoming === null || last === null || incoming > last) return "newer";
+  return incoming === last ? "same" : "older";
+}
+
+/**
+ * One message of a thread, by its id: the root, or a reply found by reading
+ * the thread a bounded number of pages. Null when it isn't within reach, and
+ * the caller then goes on without an ordering guard.
+ */
+async function readThreadMessage(
+  board: Board,
+  id: string,
+): Promise<MessageView | null> {
+  const newest = await board.thread(id, { limit: THREAD_SCAN_PAGE });
+  if (newest.message.id === id) return newest.message;
+  const recent = newest.replies.find((reply) => reply.id === id);
+  if (recent !== undefined) return recent;
+  if (newest.replies.length < THREAD_SCAN_PAGE) return null;
+  let after = newest.message.id;
+  for (let page = 0; page < THREAD_SCAN_PAGES_MAX; page++) {
+    const next = await board.thread(id, { after, limit: THREAD_SCAN_PAGE });
+    const found = next.replies.find((reply) => reply.id === id);
+    if (found !== undefined) return found;
+    if (next.replies.length < THREAD_SCAN_PAGE) return null;
+    after = next.cursor;
+  }
+  return null;
+}
+
+function errorStatus(error: unknown): number | null {
+  if (typeof error !== "object" || error === null) return null;
+  const status = (error as { status?: unknown }).status;
+  return typeof status === "number" ? status : null;
+}
+
+/**
+ * Whether the board refused a request (a 4xx) rather than failing at it. A
+ * refusal is the same on every retry; anything else is worth retrying.
+ */
+function isRefusal(error: unknown): boolean {
+  const status = errorStatus(error);
+  return status !== null && status >= 400 && status < 500;
+}
+
+function isInboxFullError(error: unknown): boolean {
+  return (
+    errorStatus(error) === 429 &&
+    (error as { code?: unknown }).code === "inbox_full"
+  );
 }
 
 function isAlreadySyncedError(error: unknown): boolean {
@@ -203,6 +290,12 @@ interface DeliveryInput {
   importLabels?: Record<string, string>;
   /** Optional `syncFind({ post })` key to locate a reaction target even on threaded replies. */
   reactionTargetPostId?: string;
+  /**
+   * When the provider says the edited subject last changed. With it, an edit
+   * older than the last one applied is skipped; without it, edits apply as
+   * they arrive.
+   */
+  updatedAt?: string | null;
 }
 
 interface DeliveryResult {
@@ -212,8 +305,26 @@ interface DeliveryResult {
   channel: string;
 }
 
+/**
+ * Delivers one event, answering a full inbox with a retryable refusal instead
+ * of a delivery: the sender keeps the event and sends it again later.
+ */
+async function deliverOrRefuse(
+  input: DeliveryInput,
+): Promise<DeliveryResult | Response> {
+  try {
+    return await deliverSyncEvent(input);
+  } catch (error) {
+    if (!isInboxFullError(error)) throw error;
+    return jsonResponse({ ok: false, error: "inbox_full" }, 503, {
+      "retry-after": String(INBOX_FULL_RETRY_AFTER_SECONDS),
+    });
+  }
+}
+
 async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
-  const eventId = truncateEventId(input.eventId);
+  const eventId = await boundEventId(input.eventId);
+  const stamp = usableStamp(input.updatedAt);
 
   if (input.mode === "inbox") {
     await input.board.inboxPush(input.syncKey, [
@@ -354,6 +465,51 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
     }
 
     case "edited": {
+      if (stamp !== null) {
+        // The guard is best-effort. Only a finding that this event is stale
+        // skips the edit; a guard the board refuses (no read or label
+        // permission, a message already at its label cap) leaves the edit to
+        // apply unguarded, as it would without an update time.
+        const markLabel = `${input.platform}.updated_at`;
+        let staleId: string | null = null;
+        try {
+          const target = await input.board.syncFind({
+            thread: ev.thread,
+            message: ev.message,
+          });
+          const current =
+            target.message === null
+              ? null
+              : await readThreadMessage(input.board, target.message);
+          if (current !== null && !current.deleted) {
+            const order = orderAgainst(stamp, current.labels[markLabel]);
+            // A redelivered older edit must not undo a newer one; one from the
+            // same instant applies unless it would change nothing.
+            if (
+              order === "older" ||
+              (order === "same" && current.text === ev.text)
+            ) {
+              staleId = current.id;
+            } else {
+              // The mark lands before the text: a retry of this same event
+              // after a failed edit is from the same instant and still applies.
+              await input.board.label(current.id, {
+                set: { [markLabel]: stamp },
+              });
+            }
+          }
+        } catch (error) {
+          if (!isRefusal(error)) throw error;
+        }
+        if (staleId !== null) {
+          return {
+            mode: "import",
+            eventId,
+            messageId: staleId,
+            channel: input.boardChannel ?? ev.channel,
+          };
+        }
+      }
       const imported = await input.board.syncImport({
         op: "edit",
         from: input.syncKey,
@@ -401,7 +557,7 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
       let targetMessageId: string | null = null;
       if (input.reactionTargetPostId) {
         const byPost = await input.board.syncFind({
-          post: truncateEventId(input.reactionTargetPostId),
+          post: await boundEventId(input.reactionTargetPostId),
         });
         targetMessageId = byPost.message;
       }
@@ -459,9 +615,50 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
         .trim();
       const rootOriginMessage = `root:${ev.thread}`;
 
+      const markLabel = `${input.platform}.lifecycle_updated_at`;
+      const marked: Record<string, string> =
+        stamp === null ? labels : { ...labels, [markLabel]: stamp };
+
       if (existing.thread !== null) {
-        if (Object.keys(labels).length > 0) {
-          await input.board.label(existing.thread, { set: labels });
+        // A lifecycle event older than the last one applied keeps its place
+        // in the thread's history but no longer sets labels or retitles.
+        let stale = false;
+        let unchanged = false;
+        if (stamp !== null) {
+          // A read the board refuses leaves the event to apply unguarded.
+          try {
+            const root = (
+              await input.board.thread(existing.thread, { limit: 1 })
+            ).message;
+            const order = orderAgainst(stamp, root.labels[markLabel]);
+            stale = order === "older";
+            unchanged =
+              order === "same" &&
+              Object.entries(labels).every(
+                ([name, value]) => root.labels[name] === value,
+              );
+          } catch (error) {
+            if (!isRefusal(error)) throw error;
+          }
+        }
+        if (!stale && !unchanged) {
+          // A mark the board refuses (a root at its label cap, say) must not
+          // cost the event its labels: they are then written on their own.
+          let markRefused = false;
+          if (stamp !== null) {
+            try {
+              await input.board.label(existing.thread, { set: marked });
+            } catch (error) {
+              if (!isRefusal(error)) throw error;
+              markRefused = true;
+            }
+          }
+          if (
+            (stamp === null || markRefused) &&
+            Object.keys(labels).length > 0
+          ) {
+            await input.board.label(existing.thread, { set: labels });
+          }
         }
 
         const rootCheck = await input.board.syncFind({
@@ -510,14 +707,19 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
 
         if (ev.retitled === true || ev.reply === null) {
           if (hasLifecycleRoot) {
-            const edited = await input.board.syncImport({
-              op: "edit",
-              from: input.syncKey,
-              author: ev.author,
-              origin: { thread: ev.thread },
-              text: rootText,
-            });
-            lastMessageId = edited.message ?? lastMessageId;
+            // The lifecycle root is named by its own origin message: when a
+            // comment arrived first it is a reply, and the thread's root is
+            // that comment, which a retitle must never overwrite.
+            if (!stale) {
+              const edited = await input.board.syncImport({
+                op: "edit",
+                from: input.syncKey,
+                author: ev.author,
+                origin: { thread: ev.thread, message: rootOriginMessage },
+                text: rootText,
+              });
+              lastMessageId = edited.message ?? lastMessageId;
+            }
           } else if (ev.reply === null) {
             const posted = await input.board.syncImport({
               op: "post",
@@ -585,7 +787,7 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
           author: ev.author,
           channel: input.boardChannel,
           text: initialText,
-          labels,
+          labels: marked,
           origin: {
             channel: ev.channel,
             thread: ev.thread,
@@ -796,6 +998,7 @@ export function createGitHubWebhookHandler(
     let eventId: string;
     let actorMeta: { author: NormalizedAuthor; userId: number | null };
     let importLabels: Record<string, string>;
+    let updatedAt: string | null;
 
     if (eventName === "issues" || eventName === "pull_request") {
       const subjectKey = eventName === "issues" ? "issue" : "pull_request";
@@ -859,6 +1062,7 @@ export function createGitHubWebhookHandler(
       };
       eventId = `${options.syncKey}:github:${eventName}:${action}:${bodyHash}`;
       importLabels = lifecycleLabels;
+      updatedAt = asNonEmptyString(subject.updated_at);
     } else {
       // issue_comment or pull_request_review_comment
       const isReview = eventName === "pull_request_review_comment";
@@ -943,9 +1147,10 @@ export function createGitHubWebhookHandler(
         "github.number": String(parentNumber),
         "github.comment_id": String(commentId),
       };
+      updatedAt = asNonEmptyString(comment.updated_at);
     }
 
-    const delivered = await deliverSyncEvent({
+    const delivered = await deliverOrRefuse({
       board: options.board,
       syncKey: options.syncKey,
       platform: "github",
@@ -956,7 +1161,9 @@ export function createGitHubWebhookHandler(
       event,
       raw: parsed,
       importLabels,
+      updatedAt,
     });
+    if (delivered instanceof Response) return delivered;
 
     return jsonResponse({
       ok: true,
@@ -1158,6 +1365,7 @@ export function createSlackWebhookHandler(
     let eventId: string;
     let importLabels: Record<string, string>;
     let reactionTargetPostId: string | undefined;
+    let updatedAt: string | null = null;
 
     if (eventType === "message" || eventType === "app_mention") {
       slackChannelId = asNonEmptyString(rawEvent.channel);
@@ -1180,6 +1388,11 @@ export function createSlackWebhookHandler(
           asNonEmptyString(edited.bot_id) ??
           "unknown";
         const isBot = asNonEmptyString(edited.bot_id) !== null;
+        // Slack stamps an edit with `edited.ts`; a change without one (an
+        // unfurl, say) carries no ordering and applies as it arrives.
+        updatedAt = isRecord(edited.edited)
+          ? asNonEmptyString(edited.edited.ts)
+          : null;
         normalized = {
           channel: externalChannel,
           thread: `${options.syncKey}:${slackChannelId}:${threadTs}`,
@@ -1336,7 +1549,7 @@ export function createSlackWebhookHandler(
       });
     }
 
-    const delivered = await deliverSyncEvent({
+    const delivered = await deliverOrRefuse({
       board: options.board,
       syncKey: options.syncKey,
       platform: "slack",
@@ -1348,7 +1561,9 @@ export function createSlackWebhookHandler(
       raw: parsed,
       importLabels,
       reactionTargetPostId,
+      updatedAt,
     });
+    if (delivered instanceof Response) return delivered;
 
     return jsonResponse({
       ok: true,
@@ -1730,7 +1945,7 @@ export function createLinearWebhookHandler(
       }
     }
 
-    const delivered = await deliverSyncEvent({
+    const delivered = await deliverOrRefuse({
       board: options.board,
       syncKey: options.syncKey,
       platform: "linear",
@@ -1741,7 +1956,9 @@ export function createLinearWebhookHandler(
       event: normalized,
       raw: parsed,
       importLabels,
+      updatedAt: asNonEmptyString(data.updatedAt),
     });
+    if (delivered instanceof Response) return delivered;
 
     return jsonResponse({
       ok: true,

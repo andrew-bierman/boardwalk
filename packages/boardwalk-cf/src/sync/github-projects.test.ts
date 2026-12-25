@@ -654,6 +654,194 @@ describe("createGitHubProjectsWebhookHandler", () => {
     );
   });
 
+  test("drops a redelivered older status webhook, and a repeat of the last one, before it moves the task", async () => {
+    const team = makeBoard();
+    const handler = createGitHubProjectsWebhookHandler({
+      secret,
+      board: team,
+      projectId: "PVT_main",
+    });
+    const { task } = await team.tasks.create("eng", {
+      text: "Ordered by updated_at",
+      labels: { gh_project_item: "PVTI_ord" },
+    });
+    const move = (from: string, to: string, updated_at: string) => ({
+      action: "edited",
+      projects_v2_item: {
+        node_id: "PVTI_ord",
+        project_node_id: "PVT_main",
+        updated_at,
+      },
+      changes: {
+        field_value: {
+          field_name: "Status",
+          field_type: "single_select",
+          from: { name: from },
+          to: { name: to },
+        },
+      },
+      sender: { login: "alice" },
+    });
+    const send = async (payload: unknown): Promise<Record<string, unknown>> =>
+      (await (
+        await handler(
+          await signedGitHubRequest(secret, "projects_v2_item", payload),
+        )
+      ).json()) as Record<string, unknown>;
+    const state = async (): Promise<string | undefined> =>
+      (await team.thread(task.id)).message.task?.state;
+
+    const toBlocked = move("Todo", "Blocked", "2026-03-01T10:00:00Z");
+    expect(await send(toBlocked)).toMatchObject({ transition: "blockTask" });
+    expect(await state()).toBe("blocked");
+    const toTodo = move("Blocked", "Todo", "2026-03-01T10:05:00Z");
+    expect(await send(toTodo)).toMatchObject({ transition: "unblockTask" });
+    expect(await state()).not.toBe("blocked");
+    const repliesBefore = (await team.thread(task.id)).replies.length;
+
+    // The older signed body, redelivered, no longer blocks the task again.
+    expect(await send(toBlocked)).toMatchObject({
+      ok: true,
+      ignored: true,
+      reason: "stale_event",
+      taskId: task.id,
+    });
+    expect(await state()).not.toBe("blocked");
+
+    // The board blocks the task on its own; a repeat of the last webhook must not undo that.
+    await team.tasks.block(task.id, "waiting on review");
+    expect(await send(toTodo)).toMatchObject({
+      ignored: true,
+      reason: "stale_event",
+    });
+    expect(await state()).toBe("blocked");
+
+    const after = await team.thread(task.id);
+    expect(after.replies).toHaveLength(repliesBefore);
+    expect(after.message.labels["github.project_status"]).toBe("Todo");
+    expect(after.message.labels["github.project_item_updated_at"]).toBe(
+      "2026-03-01T10:05:00Z",
+    );
+
+    // A newer webhook still applies.
+    expect(
+      await send(move("Todo", "Blocked", "2026-03-01T10:06:00Z")),
+    ).toMatchObject({ transition: "none" });
+    expect(
+      (await team.thread(task.id)).message.labels[
+        "github.project_item_updated_at"
+      ],
+    ).toBe("2026-03-01T10:06:00Z");
+  });
+
+  test("applies two status changes from the same second when no status label is kept, and a transition on a task at its label cap", async () => {
+    const team = makeBoard();
+    const move = (
+      item: string,
+      from: string,
+      to: string,
+      updated_at: string,
+    ) => ({
+      action: "edited",
+      projects_v2_item: {
+        node_id: item,
+        project_node_id: "PVT_main",
+        updated_at,
+      },
+      changes: {
+        field_value: {
+          field_name: "Status",
+          field_type: "single_select",
+          from: { name: from },
+          to: { name: to },
+        },
+      },
+      sender: { login: "alice" },
+    });
+    const state = async (id: string): Promise<string | undefined> =>
+      (await team.thread(id)).message.task?.state;
+
+    // Without a status label nothing tells a repeat from a second change in
+    // the same second, so both apply.
+    const unlabeled = createGitHubProjectsWebhookHandler({
+      secret,
+      board: team,
+      projectId: "PVT_main",
+      statusLabel: null,
+    });
+    const { task: quick } = await team.tasks.create("eng", {
+      text: "Moved twice in one second",
+      labels: { gh_project_item: "PVTI_quick" },
+    });
+    const sameSecond = "2026-03-01T10:00:00Z";
+    for (const [from, to, transition] of [
+      ["Todo", "Blocked", "blockTask"],
+      ["Blocked", "Done", "completeTask"],
+    ] as const) {
+      const res = await unlabeled(
+        await signedGitHubRequest(
+          secret,
+          "projects_v2_item",
+          move("PVTI_quick", from, to, sameSecond),
+        ),
+      );
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ transition });
+    }
+    expect(await state(quick.id)).toBe("completed");
+    // A strictly older one is still dropped.
+    const older = await unlabeled(
+      await signedGitHubRequest(
+        secret,
+        "projects_v2_item",
+        move("PVTI_quick", "Done", "Blocked", "2026-03-01T09:59:59Z"),
+      ),
+    );
+    expect(await older.json()).toMatchObject({
+      ignored: true,
+      reason: "stale_event",
+    });
+    expect(await state(quick.id)).toBe("completed");
+
+    // A task whose labels are full has no room for the applied-webhook mark:
+    // the transition and its status label still land, and the answer is 2xx.
+    const labeled = createGitHubProjectsWebhookHandler({
+      secret,
+      board: team,
+      projectId: "PVT_main",
+    });
+    const full: Record<string, string> = {
+      gh_project_item: "PVTI_full",
+      "github.project_status": "Todo",
+    };
+    for (let i = 0; Object.keys(full).length < 64; i++) full[`fill${i}`] = "x";
+    const { task: capped } = await team.tasks.create("eng", {
+      text: "At the label cap",
+      labels: full,
+    });
+    await expect(
+      team.label(capped.id, { set: { "one.more": "x" } }),
+    ).rejects.toMatchObject({ status: 400, code: "too_many_labels" });
+    const res = await labeled(
+      await signedGitHubRequest(
+        secret,
+        "projects_v2_item",
+        move("PVTI_full", "Todo", "Blocked", "2026-03-01T10:00:00Z"),
+      ),
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ transition: "blockTask" });
+    const after = await team.thread(capped.id);
+    expect(after.message.task?.state).toBe("blocked");
+    expect(after.message.labels["github.project_status"]).toBe("Blocked");
+    expect(
+      after.message.labels["github.project_item_updated_at"],
+    ).toBeUndefined();
+    expect(
+      after.replies.some((r) => r.text.includes("GitHub Project status moved")),
+    ).toBe(true);
+  });
+
   test("logs item created and archived lifecycle events into configured logChannel and filters other projects", async () => {
     const team = makeBoard();
     const handler = createGitHubProjectsWebhookHandler({
