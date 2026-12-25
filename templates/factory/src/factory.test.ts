@@ -41,7 +41,9 @@ async function createAccessFixture(aud: string) {
     for (const b of bytes) bin += String.fromCharCode(b);
     return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   };
-  const signJwt = async (claims: { sub: string; email: string }) => {
+  const signJwt = async (
+    claims: { sub: string; email: string } | { common_name: string },
+  ) => {
     const header = b64url(
       JSON.stringify({ alg: "RS256", kid: "authz-k1", typ: "JWT" }),
     );
@@ -1271,6 +1273,161 @@ describe("@boardwalk/template-factory", () => {
       };
       expect(syncBody.error.code).toBe("sync_failed");
       expect(syncBody.error.message).not.toContain("syncTaskToGitHubProject");
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("an Access service token launches work without an Origin, while a person's session still needs one", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const access = await createAccessFixture("factory-aud");
+      const worker = createFactoryWorker({
+        transportFor: cluster.transportFor,
+        jwksFetch: access.jwksFetch,
+      });
+      const env: FactoryEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "factory-operator-token",
+        CF_ACCESS_TEAM_DOMAIN: "team.cloudflareaccess.com",
+        CF_ACCESS_AUD: "factory-aud",
+      };
+      const post = async (jwt: string) =>
+        (
+          await worker.fetch(
+            new Request("https://factory.example/api/dispatch", {
+              method: "POST",
+              headers: {
+                "cf-access-jwt-assertion": jwt,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({ text: "fix the build" }),
+            }),
+            env,
+          )
+        ).status;
+      expect(
+        await post(await access.signJwt({ common_name: "ci.access" })),
+      ).toBe(201);
+      expect(
+        await post(
+          await access.signJwt({ sub: "user-ada", email: "ada@example.com" }),
+        ),
+      ).toBe(403);
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("imports from a repository with a dot in its name into a channel the board accepts", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const factory = createFactoryWorker({
+        transportFor: cluster.transportFor,
+      });
+      const payload = JSON.stringify({
+        action: "opened",
+        repository: { full_name: "acme/Next.js" },
+        issue: {
+          number: 7,
+          title: "Dotted repository",
+          body: "It happens a lot.",
+          html_url: "https://github.com/acme/Next.js/issues/7",
+          state: "open",
+          user: { id: 101, login: "octocat" },
+        },
+        sender: { id: 101, login: "octocat" },
+      });
+      const res = await factory.fetch(
+        new Request("https://factory.example/webhooks/github", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-github-event": "issues",
+            "x-github-delivery": "dotted-7",
+            "x-hub-signature-256": `sha256=${await computeHmacSha256Hex("gh-hook-secret", payload)}`,
+          },
+          body: payload,
+        }),
+        {
+          BOARD: cluster.binding,
+          BOARD_TOKEN: "factory-secret",
+          GITHUB_WEBHOOK_SECRET: "gh-hook-secret",
+        },
+      );
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        ok: true,
+        channel: "factory/next-js",
+      });
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("dispatches a task once: not again from a cron that runs meanwhile, not when it is over, and again after a failure", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const pushed: string[] = [];
+      let duringPush: (() => Promise<unknown>) | null = null;
+      let answer = 200;
+      const factory = createFactoryWorker({
+        transportFor: cluster.transportFor,
+        adminFor: cluster.adminFor,
+        fetch: async (_input, init) => {
+          pushed.push(
+            (JSON.parse(String(init?.body)) as { taskId: string }).taskId,
+          );
+          const hook = duringPush;
+          duringPush = null;
+          await hook?.();
+          return new Response(null, { status: answer });
+        },
+      });
+      const env: FactoryEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "factory-secret",
+        RUNNER_MODE: "push",
+        RUNNER_PUSH_URL: "https://runner.example.com/hook",
+        RUNNER_PUSH_SECRET: "push-secret",
+      };
+      const cron = () =>
+        factory.scheduled({ cron: "*/15 * * * *", scheduledTime: 0 }, env);
+      const post = (path: string, body: unknown) =>
+        factory.fetch(
+          new Request(`https://factory.example${path}`, {
+            method: "POST",
+            headers: {
+              authorization: "Bearer factory-secret",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify(body),
+          }),
+          env,
+        );
+
+      duringPush = cron;
+      const first = await post("/api/dispatch", { text: "one push only" });
+      expect(first.status).toBe(201);
+      const { taskId } = (await first.json()) as { taskId: string };
+      expect(pushed).toEqual([taskId]);
+
+      const canceled = await post(`/board/tasks/${taskId}/cancel`, {
+        reason: "called off",
+      });
+      expect(canceled.status).toBe(200);
+      const over = await post("/api/dispatch", { taskId });
+      expect(over.status).toBe(409);
+      expect(pushed).toEqual([taskId]);
+
+      pushed.length = 0;
+      answer = 503;
+      const failed = await post("/api/dispatch", { text: "runner is down" });
+      const failedId = ((await failed.json()) as { taskId: string }).taskId;
+      answer = 200;
+      expect((await cron()).dispatchedTaskIds).toEqual([failedId]);
+      expect(pushed).toEqual([failedId, failedId]);
+      expect((await cron()).dispatchedTaskIds).toEqual([]);
     } finally {
       cluster.closeAll();
     }

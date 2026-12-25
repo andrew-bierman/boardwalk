@@ -158,6 +158,13 @@ const STALE_DISPATCH_TTL_MS = 5 * 60_000;
 const MAX_PAGINATION_PAGES = 20;
 const PAGE_LIMIT = 100;
 
+const OPEN_TASK_STATES: ReadonlySet<string> = new Set([
+  "ready",
+  "claimed",
+  "waiting",
+  "blocked",
+]);
+
 const IPV4_LITERAL = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 const INTERNAL_HOST_SUFFIX =
   /\.(?:localhost|local|internal|home|lan|corp|intranet)$/;
@@ -223,9 +230,10 @@ function boardErrorResponse(error: unknown): Response {
 }
 
 /**
- * Enforces same-origin CSRF on non-GET/HEAD mutations for any caller that did
- * not authenticate via verified `BOARD_TOKEN` Bearer credentials (i.e. browser
- * Cloudflare Access cookies). Never inspects raw `Authorization` headers.
+ * Enforces same-origin CSRF on non-GET/HEAD mutations for browser sessions
+ * (Cloudflare Access cookies). The verified `BOARD_TOKEN` bearer and Access
+ * service tokens are credentials a client adds to the request itself, so a
+ * cross-site page cannot ride on them. Never inspects raw `Authorization` headers.
  */
 function checkCookieCsrf(
   request: Request,
@@ -233,7 +241,10 @@ function checkCookieCsrf(
 ): Response | null {
   const reading = request.method === "GET" || request.method === "HEAD";
   if (reading) return null;
-  if (principal.id === "vercel:user:operator") {
+  if (
+    principal.id === "vercel:user:operator" ||
+    principal.id.startsWith("cf-access:service:")
+  ) {
     return null;
   }
   const fetchSite = request.headers.get("sec-fetch-site");
@@ -573,8 +584,8 @@ function sanitizeChannelSegment(value: string): string {
   const cleaned = value
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/^[-._]+|[-._]+$/g, "");
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^[-_]+|[-_]+$/g, "");
   return cleaned.length > 0 ? cleaned.slice(0, 64) : "repo";
 }
 
@@ -1413,6 +1424,43 @@ function renderLauncherHtml(options: {
 </html>`;
 }
 
+/**
+ * Labels a task as dispatched before its runner hears of it, so a cron that
+ * runs while the dispatch is in flight does not send it again. The labels come
+ * off when no runner took it.
+ */
+async function stampAndDispatchTask(
+  team: Board,
+  env: FactoryEnv,
+  payload: Parameters<typeof dispatchFactoryTask>[1],
+  options: Parameters<typeof dispatchFactoryTask>[2],
+): Promise<RunnerDispatchResult> {
+  const { kind, mode } = resolveRunnerConfig(env);
+  if (kind === "local" && mode === "pull") {
+    return dispatchFactoryTask(env, payload, options);
+  }
+  await team.label(payload.taskId, {
+    set: {
+      "factory.dispatched": "true",
+      "factory.dispatched_at": new Date(options.now()).toISOString(),
+    },
+  });
+  let taken = false;
+  try {
+    const result = await dispatchFactoryTask(env, payload, options);
+    taken = result.dispatched;
+    return result;
+  } finally {
+    if (!taken) {
+      await team
+        .label(payload.taskId, {
+          unset: ["factory.dispatched", "factory.dispatched_at"],
+        })
+        .catch(() => {});
+    }
+  }
+}
+
 function prefersHtml(request: Request): boolean {
   const accept = request.headers.get("accept") ?? "";
   return accept.includes("text/html");
@@ -1818,6 +1866,13 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
             const thread = await team.thread(existingId);
             if (thread.message.task) {
               taskMessage = thread.message;
+              if (!OPEN_TASK_STATES.has(thread.message.task.state)) {
+                return jsonError(
+                  409,
+                  "task_not_open",
+                  `task ${existingId} is ${thread.message.task.state} and cannot be dispatched`,
+                );
+              }
             } else {
               const promoted = await team.tasks.create({
                 re: thread.message.id,
@@ -1864,7 +1919,8 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
 
         let dispatch: RunnerDispatchResult;
         try {
-          dispatch = await dispatchFactoryTask(
+          dispatch = await stampAndDispatchTask(
+            team,
             env,
             {
               taskId: taskMessage.id,
@@ -1880,6 +1936,9 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
             { fetchFn, now, signal: request.signal },
           );
         } catch (error) {
+          if (error instanceof HttpError || error instanceof BoardError) {
+            return boardErrorResponse(error);
+          }
           return jsonError(
             502,
             "runner_dispatch_failed",
@@ -1887,15 +1946,6 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
               ? error.message
               : "failed to dispatch task to runner",
           );
-        }
-
-        if (dispatch.dispatched) {
-          await team.label(taskMessage.id, {
-            set: {
-              "factory.dispatched": "true",
-              "factory.dispatched_at": new Date(now()).toISOString(),
-            },
-          });
         }
 
         return Response.json(
@@ -2090,7 +2140,8 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
       if (runner.kind === "sandbox" || runner.mode === "push") {
         for (const msg of readyMessages) {
           if (!isDispatchStale(msg, nowMs)) continue;
-          const result = await dispatchFactoryTask(
+          const result = await stampAndDispatchTask(
+            team,
             env,
             {
               taskId: msg.id,
@@ -2104,14 +2155,6 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
           ).catch(() => null);
           if (result?.dispatched) {
             dispatchedTaskIds.push(msg.id);
-            await team
-              .label(msg.id, {
-                set: {
-                  "factory.dispatched": "true",
-                  "factory.dispatched_at": new Date(now()).toISOString(),
-                },
-              })
-              .catch(() => {});
           }
         }
       }

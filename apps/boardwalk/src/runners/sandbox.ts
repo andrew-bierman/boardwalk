@@ -321,7 +321,10 @@ export class CloudflareSandboxRunner implements Runner {
         const raw = await sandbox.readFile(this.statusPath());
         const parsed = parsePersistedStatus(raw);
         if (parsed) {
-          this.runStates.set(runId, parsed);
+          // A run still under way elsewhere moves on without telling this runner.
+          if (parsed.status !== "queued" && parsed.status !== "running") {
+            this.runStates.set(runId, parsed);
+          }
           return {
             runId,
             status: parsed.status,

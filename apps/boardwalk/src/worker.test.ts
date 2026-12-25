@@ -1018,4 +1018,285 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
       cluster.closeAll();
     }
   });
+
+  test("stopping a finished run changes nothing, and a task that settled before the stop is not reported canceled", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      let beforeCancel: (() => Promise<void>) | null = null;
+      const app = createBoardwalkApp({
+        transportFor: (name) => {
+          const transport = cluster.transportFor(name);
+          return async (method, caller, input, signal) => {
+            if (method === "cancelTask" && beforeCancel !== null) {
+              const hook = beforeCancel;
+              beforeCancel = null;
+              await hook();
+            }
+            return transport(method, caller, input, signal);
+          };
+        },
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+      });
+      const env: BoardwalkAppEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "stop-secret",
+        BOARD_URL: "https://boardwalk.example",
+      };
+      const call = async <T>(path: string, body?: unknown): Promise<T> => {
+        const res = await app.fetch(
+          new Request(`https://boardwalk.example${path}`, {
+            method: body === undefined ? "GET" : "POST",
+            headers: {
+              authorization: "Bearer stop-secret",
+              "content-type": "application/json",
+            },
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          }),
+          env,
+        );
+        expect(res.ok).toBe(true);
+        return (await res.json()) as T;
+      };
+      const launch = () =>
+        call<{ run: { slug: string }; tasks: Array<{ id: string }> }>(
+          "/swarm/api/runs",
+          { repo: "acme/core", goal: "Ship it", runnerMode: "pull" },
+        );
+      const complete = async (id: string) => {
+        const { claim } = await call<{
+          claim: { epoch: number; token: string };
+        }>(`/tasks/${id}/claim`, {});
+        await call(`/tasks/${id}/complete`, {
+          epoch: claim.epoch,
+          token: claim.token,
+        });
+      };
+      const statusOf = async (slug: string) =>
+        (
+          await call<{ runs: Array<{ slug: string; status: string }> }>(
+            "/swarm/api/runs",
+          )
+        ).runs.find((run) => run.slug === slug)?.status;
+
+      const finished = await launch();
+      await complete(finished.tasks[0]!.id);
+      await app.scheduled({ cron: "*/5 * * * *" }, env);
+      expect(await statusOf(finished.run.slug)).toBe("completed");
+      const late = await call(`/swarm/api/runs/${finished.run.slug}/stop`, {});
+      expect(late).toEqual({
+        ok: true,
+        slug: finished.run.slug,
+        status: "completed",
+        canceledTasks: [],
+      });
+      expect(await statusOf(finished.run.slug)).toBe("completed");
+
+      const racing = await launch();
+      beforeCancel = () => complete(racing.tasks[0]!.id);
+      const raced = await call<{ canceledTasks: string[] }>(
+        `/swarm/api/runs/${racing.run.slug}/stop`,
+        {},
+      );
+      expect(raced.canceledTasks).toEqual([]);
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("a stop or a time limit that cannot cancel a task leaves the run running, so the next try finishes it", async () => {
+    const cluster = createInProcessCluster();
+    let clockMs = 1_760_000_000_000;
+    let boardDown = false;
+    try {
+      const app = createBoardwalkApp({
+        transportFor: (name) => {
+          const transport = cluster.transportFor(name);
+          return async (method, caller, input, signal) => {
+            if (boardDown && method === "cancelTask") {
+              throw new Error("Durable Object reset");
+            }
+            return transport(method, caller, input, signal);
+          };
+        },
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+        now: () => clockMs,
+      });
+      const env: BoardwalkAppEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "stop-secret",
+        BOARD_URL: "https://boardwalk.example",
+      };
+      const call = (path: string, body?: unknown) =>
+        app.fetch(
+          new Request(`https://boardwalk.example${path}`, {
+            method: body === undefined ? "GET" : "POST",
+            headers: {
+              authorization: "Bearer stop-secret",
+              "content-type": "application/json",
+            },
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          }),
+          env,
+        );
+      const theRun = async (slug: string) =>
+        (
+          (await (await call("/swarm/api/runs")).json()) as {
+            runs: Array<{
+              slug: string;
+              status: string;
+              tasks: { ready: number; canceled: number };
+            }>;
+          }
+        ).runs.find((run) => run.slug === slug);
+
+      for (const how of ["stop", "time limit"]) {
+        const launched = (await (
+          await call("/swarm/api/runs", {
+            repo: "acme/core",
+            goal: "Ship it",
+            runnerMode: "pull",
+            timeLimitMinutes: 10,
+          })
+        ).json()) as { run: { slug: string } };
+        const slug = launched.run.slug;
+        if (how === "time limit") clockMs += 11 * 60_000;
+        const end = async (): Promise<void> => {
+          if (how === "stop") await call(`/swarm/api/runs/${slug}/stop`, {});
+          else await app.scheduled({ cron: "*/5 * * * *" }, env);
+        };
+
+        boardDown = true;
+        await end();
+        expect(await theRun(slug)).toMatchObject({
+          status: "running",
+          tasks: { ready: 1 },
+        });
+        boardDown = false;
+        await end();
+        expect(await theRun(slug)).toMatchObject({
+          status: "stopped",
+          tasks: { ready: 0, canceled: 1 },
+        });
+      }
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("a goal the board cannot hold is refused before a run is recorded", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const app = createBoardwalkApp({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+      });
+      const env: BoardwalkAppEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "goal-secret",
+        BOARD_URL: "https://boardwalk.example",
+      };
+      const headers = {
+        authorization: "Bearer goal-secret",
+        "content-type": "application/json",
+      };
+      for (const goal of ["nul \0 inside", "lone \ud83d surrogate"]) {
+        const res = await app.fetch(
+          new Request("https://boardwalk.example/swarm/api/runs", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ repo: "acme/core", goal }),
+          }),
+          env,
+        );
+        expect(res.status).toBe(400);
+      }
+      const list = await app.fetch(
+        new Request("https://boardwalk.example/swarm/api/runs", { headers }),
+        env,
+      );
+      expect(await list.json()).toEqual({ runs: [] });
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("the live dashboard's script names each event it shows, from the snapshot and from the stream", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const app = createBoardwalkApp({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+      });
+      const env: BoardwalkAppEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "live-secret",
+        BOARD_URL: "https://boardwalk.example",
+      };
+      const headers = {
+        authorization: "Bearer live-secret",
+        "content-type": "application/json",
+      };
+      const posted = await app.fetch(
+        new Request("https://boardwalk.example/messages", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ channel: "swarm/r1", text: "hello" }),
+        }),
+        env,
+      );
+      expect(posted.status).toBe(201);
+      const stream = await (
+        await app.fetch(
+          new Request("https://boardwalk.example/swarm/api/live?once=1", {
+            headers,
+          }),
+          env,
+        )
+      ).text();
+      const snapshot = stream.slice(stream.indexOf("data: ") + 6).trim();
+      const event = (
+        JSON.parse(snapshot) as {
+          recentEvents: Array<{ type: string; createdAt: string }>;
+        }
+      ).recentEvents.at(-1)!;
+      const script = await (
+        await app.fetch(
+          new Request("https://boardwalk.example/swarm/live.js", { headers }),
+          env,
+        )
+      ).text();
+
+      // Just enough page for the script to run in: one feed, one event source.
+      const shown: string[] = [];
+      const listeners = new Map<string, (ev: { data: string }) => void>();
+      const feed = {
+        innerHTML: "",
+        children: [],
+        prepend: (item: { textContent: string }) =>
+          void shown.push(item.textContent),
+      };
+      const page = {
+        getElementById: (id: string) => (id === "event-feed" ? feed : null),
+        createElement: () => ({ className: "", textContent: "" }),
+      };
+      class Source {
+        addEventListener(name: string, run: (ev: { data: string }) => void) {
+          listeners.set(name, run);
+        }
+      }
+      new Function("document", "EventSource", script)(page, Source);
+      listeners.get("snapshot")!({ data: snapshot });
+      listeners.get("board")!({ data: JSON.stringify(event) });
+
+      const line = `${event.type} · swarm/r1 · ${event.createdAt}`;
+      expect(feed.innerHTML).toContain(line);
+      expect(shown).toEqual([line]);
+    } finally {
+      cluster.closeAll();
+    }
+  });
 });

@@ -268,6 +268,15 @@ function combineTimeoutSignal(
   return requestSignal;
 }
 
+function boardErrorResponse(error: unknown): Response {
+  if (error instanceof HttpError || error instanceof BoardError) {
+    return jsonError(error.status, error.code, error.message);
+  }
+  // Unknown failures may carry upstream URLs, tokens, or storage detail in
+  // their message; never echo them to the caller.
+  return jsonError(500, "internal", "internal error");
+}
+
 function isConflictError(error: unknown): boolean {
   if (error instanceof HttpError || error instanceof BoardError) {
     return error.status === 409;
@@ -281,9 +290,10 @@ function isConflictError(error: unknown): boolean {
 }
 
 /**
- * Enforces same-origin CSRF on non-GET/HEAD mutations for any caller that did
- * not authenticate via verified `BOARD_TOKEN` Bearer credentials (i.e. browser
- * Cloudflare Access cookies). Never inspects raw `Authorization` headers.
+ * Enforces same-origin CSRF on non-GET/HEAD mutations for browser sessions
+ * (Cloudflare Access cookies). The verified `BOARD_TOKEN` bearer and Access
+ * service tokens are credentials a client adds to the request itself, so a
+ * cross-site page cannot ride on them. Never inspects raw `Authorization` headers.
  */
 function checkCookieCsrf(
   request: Request,
@@ -291,7 +301,10 @@ function checkCookieCsrf(
 ): Response | null {
   const reading = request.method === "GET" || request.method === "HEAD";
   if (reading) return null;
-  if (principal.id === "vercel:user:operator") {
+  if (
+    principal.id === "vercel:user:operator" ||
+    principal.id.startsWith("cf-access:service:")
+  ) {
     return null;
   }
   const fetchSite = request.headers.get("sec-fetch-site");
@@ -1382,7 +1395,7 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
     return summary;
   };
 
-  return {
+  const worker = {
     async fetch(request: Request, env: SwarmEnv): Promise<Response> {
       const refused = boardUrlRequired(env.BOARD_URL);
       if (refused) return refused;
@@ -1527,6 +1540,14 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
               "goal must be a non-empty string up to 4000 characters",
             );
           }
+          // The run's thread holds the goal escaped, but its tasks hold it as it is.
+          if (goal.includes("\0") || !goal.isWellFormed()) {
+            return jsonError(
+              400,
+              "invalid_goal",
+              "goal must not contain a NUL character or a lone surrogate",
+            );
+          }
           if (rawScenario !== "pipeline" && rawScenario !== "review") {
             return jsonError(
               400,
@@ -1583,6 +1604,18 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
               400,
               "invalid_areas",
               `each review area must be at most ${MAX_AREA_LENGTH} characters`,
+            );
+          }
+          // An area is also a label value, which holds no control character.
+          if (
+            rawAreas.some(
+              (area) => /\p{Cc}/u.test(area) || !area.isWellFormed(),
+            )
+          ) {
+            return jsonError(
+              400,
+              "invalid_areas",
+              "review areas must not contain control characters or lone surrogates",
             );
           }
           const areas =
@@ -1940,6 +1973,17 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
       const origin =
         env.BOARD_URL?.trim() || "https://boardwalk-swarm.internal";
       return reconcile(env, origin);
+    },
+  };
+
+  return {
+    ...worker,
+    async fetch(request: Request, env: SwarmEnv): Promise<Response> {
+      try {
+        return await worker.fetch(request, env);
+      } catch (error) {
+        return boardErrorResponse(error);
+      }
     },
   };
 }

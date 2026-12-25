@@ -298,10 +298,14 @@ export function buildWorktreePath(
   return candidate;
 }
 
+/**
+ * Fits text to a board limit. The board refuses a NUL or a lone surrogate, and
+ * a cut can split a pair, so both are cleaned rather than failing the write.
+ */
 function truncateText(text: string, maxChars: number): string {
-  const trimmed = text.trim();
-  if (trimmed.length <= maxChars) return trimmed;
-  return `${trimmed.slice(0, Math.max(0, maxChars - 3))}...`;
+  const trimmed = text.replaceAll("\0", "").trim();
+  if (trimmed.length <= maxChars) return trimmed.toWellFormed();
+  return `${trimmed.slice(0, Math.max(0, maxChars - 3)).toWellFormed()}...`;
 }
 
 function buildSanitizedChildEnv(
@@ -498,14 +502,18 @@ function createBoardClient(config: LocalRunnerBaseConfig) {
 /**
  * Reads up to `maxBytes` from a stream while continuing to drain any remaining
  * chunks so a noisy child process cannot OOM the host daemon or deadlock on a
- * full pipe buffer.
+ * full pipe buffer. `giveUp` ends the read with what was captured so far.
  */
 async function readBoundedStream(
   stream: ReadableStream<Uint8Array> | number | null | undefined,
   maxBytes: number,
+  giveUp: AbortSignal,
 ): Promise<string> {
   if (!stream || typeof stream === "number") return "";
   const reader = stream.getReader();
+  giveUp.addEventListener("abort", () => void reader.cancel().catch(() => {}), {
+    once: true,
+  });
   const chunks: Uint8Array[] = [];
   let captured = 0;
   let truncated = false;
@@ -560,29 +568,27 @@ async function runSubprocessArgv(
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
 
+  // Its own process group, so a signal reaches everything the command started
+  // and not only the command itself.
   const proc = Bun.spawn([...argv], {
     cwd: options.cwd,
     env: options.env,
     stdout: "pipe",
     stderr: "pipe",
+    detached: true,
   });
+  const signalGroup = (signal: "SIGTERM" | "SIGKILL"): void => {
+    try {
+      process.kill(-proc.pid, signal);
+    } catch {
+      // Nobody is left in the group.
+    }
+  };
 
   let killTimer: ReturnType<typeof setTimeout> | null = null;
   const onAbort = () => {
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      return;
-    }
-    if (killTimer === null) {
-      killTimer = setTimeout(() => {
-        try {
-          proc.kill("SIGKILL");
-        } catch {
-          // Already exited.
-        }
-      }, killGraceMs);
-    }
+    signalGroup("SIGTERM");
+    killTimer ??= setTimeout(() => signalGroup("SIGKILL"), killGraceMs);
   };
 
   if (options.signal) {
@@ -593,17 +599,32 @@ async function runSubprocessArgv(
     }
   }
 
+  // The run is over when its command exits. A process it left behind may still
+  // hold the output pipes, so the group is ended and the pipes get one grace
+  // period to close, which a process outside the group never would.
+  const giveUp = new AbortController();
+  let drainTimer: ReturnType<typeof setTimeout> | null = null;
+  const exited = proc.exited.then((exitCode) => {
+    signalGroup("SIGTERM");
+    drainTimer = setTimeout(() => giveUp.abort(), killGraceMs);
+    return exitCode;
+  });
+
   try {
     const [stdout, stderr, exitCode] = await Promise.all([
-      readBoundedStream(proc.stdout, maxOutputBytes),
-      readBoundedStream(proc.stderr, maxOutputBytes),
-      proc.exited,
+      readBoundedStream(proc.stdout, maxOutputBytes, giveUp.signal),
+      readBoundedStream(proc.stderr, maxOutputBytes, giveUp.signal),
+      exited,
     ]);
     return { exitCode, stdout, stderr };
   } finally {
     if (killTimer !== null) {
       clearTimeout(killTimer);
     }
+    if (drainTimer !== null) {
+      clearTimeout(drainTimer);
+    }
+    signalGroup("SIGKILL");
     options.signal?.removeEventListener("abort", onAbort);
   }
 }
@@ -612,6 +633,7 @@ async function prepareWorktree(
   worktreesDir: string,
   worktreePath: string,
   repoDir: string | undefined,
+  keepsWorktrees: boolean,
 ): Promise<{ usedGitWorktree: boolean }> {
   const realBase = resolveNearestRealpath(worktreesDir);
   if (isInsideTmpfs(realBase)) {
@@ -628,6 +650,12 @@ async function prepareWorktree(
 
   const parentDir = resolve(worktreePath, "..");
   await mkdir(parentDir, { recursive: true });
+  // A daemon that died mid-run leaves its checkout, and a job keeps its id when
+  // it is dispatched again: every run starts from a fresh directory. One kept on
+  // purpose may hold work nobody has collected, so it is never removed here.
+  if (!keepsWorktrees) {
+    await rm(worktreePath, { recursive: true, force: true });
+  }
 
   if (repoDir && repoDir.trim().length > 0) {
     const resolvedRepo = resolve(repoDir.trim());
@@ -638,6 +666,8 @@ async function prepareWorktree(
         resolvedRepo,
         "worktree",
         "add",
+        // Git may still have the removed checkout on record.
+        "--force",
         "--detach",
         worktreePath,
         "HEAD",
@@ -718,6 +748,7 @@ async function executeLocalJob(
       config.worktreesDir,
       worktreePath,
       config.repoDir,
+      config.cleanupWorktree === false,
     );
     usedGitWorktree = prepared.usedGitWorktree;
 
@@ -1007,6 +1038,8 @@ function decodeRouteSegment(raw: string): string | null {
 export interface LocalPushHandler {
   (request: Request): Promise<Response>;
   abortAll(): void;
+  /** Resolves once every run started so far has ended, settled, and cleaned up. */
+  idle(): Promise<void>;
 }
 
 /**
@@ -1027,6 +1060,8 @@ export function createLocalPushHandler(
   const maxTrackedRuns = config.maxTrackedRuns ?? DEFAULT_MAX_TRACKED_RUNS;
   const now = config.now ?? Date.now;
   const runs = new Map<string, LocalTrackedRun>();
+  // Runs whose process or worktree may still be there, a stopped one included.
+  const active = new Map<string, Promise<void>>();
   const seenSignatures = new Map<string, number>();
   const client = createBoardClient(config);
 
@@ -1048,7 +1083,7 @@ export function createLocalPushHandler(
     if (runs.size <= maxTrackedRuns) return;
     for (const [id, entry] of runs) {
       if (runs.size <= maxTrackedRuns) break;
-      if (entry.status !== "running") {
+      if (entry.status !== "running" && !active.has(id)) {
         runs.delete(id);
       }
     }
@@ -1161,6 +1196,14 @@ export function createLocalPushHandler(
       if (!tracked) {
         return Response.json({ ok: true, runId, stopped: false });
       }
+      if (tracked.status !== "running" && tracked.status !== "stopped") {
+        return Response.json({
+          ok: true,
+          runId,
+          stopped: false,
+          detail: `run already ${tracked.status}`,
+        });
+      }
       tracked.controller.abort();
       tracked.status = "stopped";
       tracked.detail = "stopped by Worker request";
@@ -1204,8 +1247,7 @@ export function createLocalPushHandler(
     }
 
     // Reject duplicate active run ID so we never overwrite an active AbortController or delete its worktree.
-    const existingRun = runs.get(rawJob.id);
-    if (existingRun?.status === "running") {
+    if (active.has(rawJob.id)) {
       return Response.json(
         {
           ok: false,
@@ -1271,12 +1313,16 @@ export function createLocalPushHandler(
             error instanceof Error ? error.message : "push job failed";
         }
       } finally {
+        active.delete(rawJob.id);
         pruneFinishedRuns();
       }
     };
 
+    const pipeline = runPipeline();
+    active.set(rawJob.id, pipeline);
+
     if (config.awaitCompletion) {
-      await runPipeline();
+      await pipeline;
       return Response.json({
         ok: record.status === "completed",
         runId: record.runId,
@@ -1285,7 +1331,6 @@ export function createLocalPushHandler(
       });
     }
 
-    void runPipeline();
     return Response.json(
       {
         ok: true,
@@ -1307,17 +1352,22 @@ export function createLocalPushHandler(
         }
       }
     },
+    async idle(): Promise<void> {
+      await Promise.all(active.values());
+    },
   });
 }
 
 /**
  * Starts a loopback (`127.0.0.1`) Bun HTTP server for `"push"` mode, intended
  * to sit behind a `cloudflared` tunnel + Cloudflare Access Service Token.
+ * `stop()` aborts what is running and resolves once those runs have ended,
+ * settled their tasks, and removed their worktrees.
  */
 export function createLocalPushServer(config: LocalPushConfig): {
   server: ReturnType<typeof Bun.serve>;
   url: string;
-  stop: () => void;
+  stop: () => Promise<void>;
 } {
   const hostname = config.hostname ?? "127.0.0.1";
   const port = config.port ?? 8788;
@@ -1330,9 +1380,10 @@ export function createLocalPushServer(config: LocalPushConfig): {
   return {
     server,
     url: `http://${server.hostname}:${server.port}`,
-    stop: () => {
+    stop: async () => {
       handler.abortAll();
-      server.stop(true);
+      await server.stop(true);
+      await handler.idle();
     },
   };
 }
