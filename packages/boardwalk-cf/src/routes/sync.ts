@@ -55,6 +55,8 @@ const INBOX_LIMIT_DEFAULT = 10;
 /** The page the debug read answers without a limit. */
 const INBOX_LIST_DEFAULT = 50;
 const PAGE_LIMIT_MAX = 500;
+/** The longest text a message holds, per the protocol. */
+const MESSAGE_TEXT_MAX = 10_000;
 
 /** Where a sync's own copy of a platform id lives in the client-id space. */
 function importId(principalId: string, id: string): string {
@@ -144,17 +146,22 @@ function externalCard(
   };
 }
 
-/** `@[<key>:…], named under its key, becomes `@[<principal>+<key>:…]` on the board. */
+/**
+ * `@[<key>:…], named under its key, becomes `@[<principal>+<key>:…]` on the
+ * board. Mentions stay as they came where the longer ids would take the text
+ * past what a message holds.
+ */
 function renameMentions(
   text: string,
   keys: readonly string[],
   principalId: string,
 ): string {
-  return text.replace(/@\[([^\]\n]+)\]/g, (whole, token: string) =>
+  const named = text.replace(/@\[([^\]\n]+)\]/g, (whole, token: string) =>
     keys.some((key) => token.startsWith(`${key}:`))
       ? `@[${principalId}+${token}]`
       : whole,
   );
+  return named.length > MESSAGE_TEXT_MAX ? text : named;
 }
 
 /** Platform locations an import names must start under the sync key it came through. */
@@ -690,6 +697,9 @@ export function createSyncRoutes(
         if (!identity.access.can("post", read.value.channel)) {
           throw forbidden(`this token can't post in ${read.value.channel}`);
         }
+      }
+      if (body.op === "edit" && read.value.deleted) {
+        throw badRequest("message was deleted", "message_deleted");
       }
       const text =
         body.op === "edit"
