@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import type { VerifiedCaller } from "@vercel/board";
+import type { SelfCaller, VerifiedCaller } from "@vercel/board";
 import { FULL_ACCESS } from "@vercel/board/access";
+import { createBackend } from "../backend.ts";
 import { ShimStorage } from "../storage/shim.ts";
 import { BoardStore } from "../store/store.ts";
 import { createTypingTracker } from "./typing.ts";
@@ -106,6 +107,55 @@ describe("typing indicator routes", () => {
       ).rejects.toMatchObject({ status: 404, code: "message_not_found" });
     } finally {
       storage.close();
+    }
+  });
+
+  test("the deployment's own callers type under the id their posts record, so a post clears it", async () => {
+    const callers: Array<{ caller: SelfCaller; id: string }> = [
+      {
+        caller: {
+          self: "triage",
+          origin: { via: { kind: "watcher", id: "triage" } },
+        },
+        id: "board:watch:triage",
+      },
+      {
+        caller: { self: "middleware", origin: { via: { kind: "middleware" } } },
+        id: "board:middleware",
+      },
+      {
+        caller: { self: null, origin: { via: { kind: "engine" } } },
+        id: "board:sync",
+      },
+      { caller: { self: "fixer", origin: {} }, id: "board:client:fixer" },
+      { caller: { self: null, origin: {} }, id: "board:client" },
+    ];
+    for (const { caller, id } of callers) {
+      const storage = new ShimStorage(":memory:");
+      try {
+        const backend = createBackend({ storage });
+        const signal = new AbortController().signal;
+        const { message: root } = await backend.post(
+          makeCaller("vercel:user:1", "ada"),
+          { channel: "dev", text: "hello" },
+          signal,
+        );
+
+        await backend.typing(caller, { id: root.id }, signal);
+        const typing = await backend.listTyping(caller, {}, signal);
+        expect(typing.typing.map((one) => one.actor.id)).toEqual([id]);
+
+        const { message: reply } = await backend.post(
+          caller,
+          { re: root.id, text: "on it" },
+          signal,
+        );
+        expect(reply.by.actor).toBe(id);
+        const after = await backend.listTyping(caller, {}, signal);
+        expect(after.typing).toEqual([]);
+      } finally {
+        storage.close();
+      }
     }
   });
 });

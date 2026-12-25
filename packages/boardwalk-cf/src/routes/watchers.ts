@@ -227,13 +227,28 @@ export function createWatchersRoutes(
     seq <= 0 ? null : (store.eventsAfter(seq - 1, 1)[0] ?? null);
 
   /** Builds the match view a lease hands out, with its message attached. */
-  const buildMatch = (leased: {
-    id: string;
-    watcher: string;
-    thread: string;
-    lease: string;
-    attempt: number;
-  }): MatchView => {
+  /** Known authors by actor id, read once for every match a pull hands out. */
+  const knownActors = (): EventActors => {
+    const actors: EventActors = { byActor: new Map(), views: new Map() };
+    for (const entry of store.seenActors()) {
+      actors.byActor.set(entry.author.by.actor, entry.author.by);
+      if (entry.author.view !== null) {
+        actors.views.set(entry.author.by.actor, entry.author.view);
+      }
+    }
+    return actors;
+  };
+
+  const buildMatch = (
+    leased: {
+      id: string;
+      watcher: string;
+      thread: string;
+      lease: string;
+      attempt: number;
+    },
+    actors: EventActors,
+  ): MatchView => {
     const seq = Number(leased.id.split("-")[0] ?? "0");
     const row = journalRow(seq);
     const payloadId =
@@ -246,16 +261,6 @@ export function createWatchersRoutes(
       payloadId === null ? null : store.getMessage(String(payloadId));
     const message =
       read !== null && read.ok ? redactTombstone(read.value) : null;
-    const actors: EventActors = {
-      byActor: new Map(),
-      views: new Map(),
-    };
-    for (const entry of store.seenActors()) {
-      actors.byActor.set(entry.author.by.actor, entry.author.by);
-      if (entry.author.view !== null) {
-        actors.views.set(entry.author.by.actor, entry.author.view);
-      }
-    }
     return {
       ...leased,
       event: eventView(
@@ -417,7 +422,8 @@ export function createWatchersRoutes(
           now: Date.now(),
         });
         if (leased.length > 0) {
-          return { matches: leased.map((one) => buildMatch(one)) };
+          const actors = knownActors();
+          return { matches: leased.map((one) => buildMatch(one, actors)) };
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0 || signal.aborted) return { matches: [] };

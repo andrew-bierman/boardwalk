@@ -247,8 +247,18 @@ export function toViewPayload(
         view[key] = value;
         continue;
       }
-      if (key === "result" || key === "reason" || key === "kind") {
+      if (
+        key === "result" ||
+        key === "reason" ||
+        key === "kind" ||
+        key === "origin"
+      ) {
         view[key] = null;
+        continue;
+      }
+      // Rows journaled before deletes scrubbed them still carry these.
+      if (key === "attachments" || key === "links") {
+        view[key] = [];
         continue;
       }
     }

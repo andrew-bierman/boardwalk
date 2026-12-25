@@ -83,6 +83,17 @@ const narrowedCaller = (): VerifiedCaller => ({
 /** A real ShimStorage that also counts write transactions and SQLite row changes. */
 class CountingStorage extends ShimStorage {
   transactions = 0;
+  /** Board-wide known-actors scans issued so far. */
+  actorScans = 0;
+
+  constructor(path: string) {
+    super(path);
+    const exec = this.sql.exec.bind(this.sql);
+    this.sql.exec = (query, ...bindings) => {
+      if (query.includes("FROM mentioned_actors")) this.actorScans += 1;
+      return exec(query, ...bindings);
+    };
+  }
 
   override transactionSync<T>(callback: () => T): T {
     this.transactions += 1;
@@ -349,6 +360,32 @@ describe("watchers routes", () => {
     expect(fx.storage.transactions).toBe(transactions);
     expect(fx.storage.changes()).toBe(changes);
     expect(watcherCursor(fx)).toBe(fx.store.journalHead());
+  });
+
+  test("a pull handing out several matches reads the known actors once", async () => {
+    const fx = makeFixture();
+    await fx.routes.register(fx.caller, {
+      watch: { conformance: { tail: "dev --label conformance=many" } },
+    });
+    const ids: string[] = [];
+    for (const text of ["one", "two", "three", "four"]) {
+      ids.push(
+        await post(fx, "dev", text, { labels: { conformance: "many" } }),
+      );
+    }
+    // Queue the matches first, so the pull below only leases and builds them.
+    fx.sync.consume("prj_run");
+    const scans = fx.storage.actorScans;
+
+    const pulled = await fx.routes.matches(fx.caller, { limit: 10 });
+
+    expect(
+      pulled.matches.map((one) => (one.event.message as { id: string }).id),
+    ).toEqual(ids);
+    for (const one of pulled.matches) {
+      expect(one.event.message?.author).toMatchObject({ handle: "ada" });
+    }
+    expect(fx.storage.actorScans - scans).toBe(1);
   });
 
   test("an event poll advances the watcher cursor and returns the match", async () => {
