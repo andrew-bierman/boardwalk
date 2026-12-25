@@ -7,7 +7,7 @@ import { meta } from "./drizzle-schema.ts";
  * The schema version this build reads and writes. A database stamped with a
  * higher version was made by a newer build: refuse it rather than misread it.
  */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const TABLES: readonly string[] = [
   // Board-level metadata: the schema version lives here.
@@ -300,6 +300,25 @@ const MIGRATIONS: readonly SchemaMigration[] = [
       // wasn't the root; seed `reply_to` from that so views keep their answer.
       storage.sql.exec(
         "UPDATE messages SET reply_to = parent WHERE reply_to IS NULL AND parent IS NOT NULL AND parent != thread",
+      );
+    },
+  },
+  {
+    from: 4,
+    to: 5,
+    apply: (storage) => {
+      const hasReceipts =
+        storage.sql
+          .exec(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_receipts'",
+          )
+          .toArray().length > 0;
+      if (!hasReceipts) return;
+      // Older builds wrote `files: null` on every message receipt and never
+      // read it back. A null now means the platform refused the files, so the
+      // old ones go back to unset: files still to send.
+      storage.sql.exec(
+        "UPDATE sync_receipts SET data = json_remove(data, '$.files') WHERE json_valid(data) AND json_type(data, '$.files') = 'null'",
       );
     },
   },

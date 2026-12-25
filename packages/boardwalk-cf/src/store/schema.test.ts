@@ -30,8 +30,8 @@ describe("schema initialization and migrations", () => {
     try {
       initSchema(storage);
 
-      expect(SCHEMA_VERSION).toBe(4);
-      expect(schemaVersion(storage)).toBe("4");
+      expect(SCHEMA_VERSION).toBe(5);
+      expect(schemaVersion(storage)).toBe("5");
       expect(tableColumns(storage, "inbox_events")).toContain("owner");
       expect(indexColumns(storage, "inbox_events_dedupe")).toEqual([
         "owner",
@@ -69,7 +69,7 @@ describe("schema initialization and migrations", () => {
 
       initSchema(storage);
 
-      expect(schemaVersion(storage)).toBe("4");
+      expect(schemaVersion(storage)).toBe("5");
       const rows = storage.sql
         .exec("SELECT id, owner, key, dedupe FROM inbox_events")
         .toArray();
@@ -132,7 +132,7 @@ describe("schema initialization and migrations", () => {
 
       initSchema(storage);
 
-      expect(schemaVersion(storage)).toBe("4");
+      expect(schemaVersion(storage)).toBe("5");
       expect(tableColumns(storage, "inbox_events")).toContain("owner");
       expect(indexColumns(storage, "inbox_events_dedupe")).toEqual([
         "owner",
@@ -193,7 +193,7 @@ describe("schema initialization and migrations", () => {
 
       // Re-running initSchema after migration stays a safe no-op.
       initSchema(storage);
-      expect(schemaVersion(storage)).toBe("4");
+      expect(schemaVersion(storage)).toBe("5");
     } finally {
       storage.close();
     }
@@ -252,7 +252,7 @@ describe("schema initialization and migrations", () => {
         },
       });
 
-      expect(schemaVersion(storage)).toBe("4");
+      expect(schemaVersion(storage)).toBe("5");
       // Legacy row stays under owner = '' and is not visible to real principals.
       expect(sync.listInbox("", "slack", { limit: 10 })).toHaveLength(1);
       expect(sync.listInbox("prj_a", "slack", { limit: 10 })).toEqual([]);
@@ -358,7 +358,7 @@ describe("schema initialization and migrations", () => {
 
       initSchema(storage);
 
-      expect(schemaVersion(storage)).toBe("4");
+      expect(schemaVersion(storage)).toBe("5");
       expect(tableColumns(storage, "messages")).toContain("reply_to");
       expect(
         storage.sql
@@ -368,6 +368,45 @@ describe("schema initialization and migrations", () => {
         { id: 1, reply_to: null },
         { id: 2, reply_to: null },
         { id: 3, reply_to: 2 },
+      ]);
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("migrates a v4 database by unsetting the null files older message receipts carried", () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      initSchema(storage);
+      storage.sql.exec(
+        "UPDATE meta SET value = '4' WHERE key = 'schema_version'",
+      );
+      const insertReceipt = (id: number, data: string) => {
+        storage.sql.exec(
+          "INSERT INTO sync_receipts (message_id, target, data) VALUES (?, 'slack/a:C1', ?)",
+          id,
+          data,
+        );
+      };
+      insertReceipt(1, '{"thread":"t","message":"m1","files":null}');
+      insertReceipt(2, '{"thread":"t","message":"m2","files":["F1"]}');
+      insertReceipt(3, '{"thread":"t","message":"m3"}');
+      insertReceipt(4, "not json");
+
+      initSchema(storage);
+
+      expect(schemaVersion(storage)).toBe("5");
+      expect(
+        storage.sql
+          .exec(
+            "SELECT message_id, data FROM sync_receipts ORDER BY message_id",
+          )
+          .toArray(),
+      ).toEqual([
+        { message_id: 1, data: '{"thread":"t","message":"m1"}' },
+        { message_id: 2, data: '{"thread":"t","message":"m2","files":["F1"]}' },
+        { message_id: 3, data: '{"thread":"t","message":"m3"}' },
+        { message_id: 4, data: "not json" },
       ]);
     } finally {
       storage.close();
