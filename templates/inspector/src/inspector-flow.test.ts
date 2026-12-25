@@ -368,6 +368,56 @@ describe("@boardwalk/template-inspector page flows", () => {
     expect(signals[5]?.aborted).toBe(true);
   });
 
+  test("a live event feed the board has started answering outlives the deadline, and closes upstream with the page", async () => {
+    const upstream = await createUpstream();
+    const outboundTimeoutMs = 1_000;
+    const controller = new AbortController();
+    try {
+      const inspector = createInspectorWorker({
+        outboundTimeoutMs,
+        upstreamFetch: upstream.fetch,
+      });
+      const feed = await inspector.fetch(
+        new Request(`${INSPECTOR}/inspect/board/events?after=0`, {
+          headers: { ...page, accept: "text/event-stream" },
+          signal: controller.signal,
+        }),
+        remoteEnv,
+      );
+      expect(feed.status).toBe(200);
+      expect(feed.headers.get("content-type")).toContain("text/event-stream");
+
+      // Armed after the proxy's own deadline and for longer, so that one is past.
+      await new Promise((resolve) =>
+        setTimeout(resolve, outboundTimeoutMs + 100),
+      );
+      expect(upstream.seen[0]?.signal.aborted).toBe(false);
+      const posted = await upstream.asOperator("/messages", {
+        method: "POST",
+        body: JSON.stringify({ channel: "general", text: "still-following" }),
+      });
+      expect(posted.status).toBe(201);
+
+      const reader = feed
+        .body!.pipeThrough(new TextDecoderStream())
+        .getReader();
+      let text = "";
+      while (!text.includes("still-following")) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        text += value;
+      }
+      expect(text).toContain("still-following");
+
+      controller.abort();
+      expect(upstream.seen[0]?.signal.aborted).toBe(true);
+      await reader.cancel().catch(() => {});
+    } finally {
+      controller.abort();
+      upstream.close();
+    }
+  });
+
   test("the remote proxy carries the server-side token to the board's protocol routes only", async () => {
     const upstream = await createUpstream();
     try {

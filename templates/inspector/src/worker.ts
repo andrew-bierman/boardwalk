@@ -291,18 +291,29 @@ function createRemoteTeamFetch(options: {
       request.body !== null;
     const body = hasBody ? await request.arrayBuffer() : undefined;
 
-    return options.fetchFn(
-      new Request(target, {
-        method: request.method,
-        headers,
-        redirect: "error",
-        signal: combineTimeoutSignal(
-          request.signal,
-          outboundDeadlineMs(request, options.timeoutMs),
+    // The deadline is for the answer to begin. Its body may be a live event feed
+    // or a large file, which last as long as the page keeps reading them.
+    const deadline = new AbortController();
+    const timer = setTimeout(
+      () =>
+        deadline.abort(
+          new DOMException("the board did not answer in time", "TimeoutError"),
         ),
-        ...(body !== undefined ? { body } : {}),
-      }),
+      outboundDeadlineMs(request, options.timeoutMs),
     );
+    try {
+      return await options.fetchFn(
+        new Request(target, {
+          method: request.method,
+          headers,
+          redirect: "error",
+          signal: AbortSignal.any([request.signal, deadline.signal]),
+          ...(body !== undefined ? { body } : {}),
+        }),
+      );
+    } finally {
+      clearTimeout(timer);
+    }
   };
 }
 

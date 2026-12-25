@@ -44,9 +44,11 @@ const MANAGED_ENV_KEYS = [
 ] as const;
 
 const parseOut = (argv: readonly string[]): string => {
-  for (const arg of argv) {
-    if (arg.startsWith("--json out=")) {
-      const out = arg.slice("--json out=".length).trim();
+  for (const [index, arg] of argv.entries()) {
+    // One quoted argument, or the two an unquoted `--json out=<path>` arrives as.
+    const flag = arg === "--json" ? `${arg} ${argv[index + 1] ?? ""}` : arg;
+    if (flag.startsWith("--json out=")) {
+      const out = flag.slice("--json out=".length).trim();
       if (out === "") break;
       return out.startsWith("/") ? out : join(evidenceDir, out);
     }
