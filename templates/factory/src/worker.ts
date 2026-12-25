@@ -13,6 +13,7 @@ import {
   type TasksPage,
   type ThreadView,
 } from "@vercel/board";
+import { compileAccess, type AccessSummary } from "@vercel/board/access";
 import {
   boardUrlRequired,
   cf,
@@ -216,11 +217,9 @@ function boardErrorResponse(error: unknown): Response {
   if (error instanceof HttpError || error instanceof BoardError) {
     return jsonError(error.status, error.code, error.message);
   }
-  return jsonError(
-    500,
-    "internal",
-    error instanceof Error ? error.message : "internal error",
-  );
+  // Unknown failures may carry upstream URLs, tokens, or storage detail in
+  // their message; never echo them to the caller.
+  return jsonError(500, "internal", "internal error");
 }
 
 /**
@@ -265,6 +264,104 @@ function checkCookieCsrf(
     return jsonError(403, "forbidden", "invalid Origin header");
   }
   return null;
+}
+
+/**
+ * Request-level protections for control routes (everything except the
+ * `/board/*` passthrough, which enforces its own grants):
+ * - Rejects narrowed `x-board-can` and legacy `x-board-scope` headers on every
+ *   method, since control routes act through the Worker's privileged board
+ *   handle and cannot honor a narrowed token.
+ * - Enforces same-origin CSRF on cookie-authenticated mutations.
+ */
+function checkControlRequestGuards(
+  request: Request,
+  principal: AuthenticatedPrincipal,
+): Response | null {
+  if (
+    request.headers.get("x-board-can") !== null ||
+    request.headers.get("x-board-scope") !== null
+  ) {
+    return jsonError(
+      403,
+      "forbidden",
+      "narrowed x-board-can/x-board-scope tokens cannot access control routes",
+    );
+  }
+  return checkCookieCsrf(request, principal);
+}
+
+const CONTROL_FORBIDDEN_MESSAGE =
+  "control endpoints require manage permission on *";
+const CONTROL_UPSTREAM_MESSAGE = "unable to verify control permissions";
+
+/**
+ * Verifies the caller holds `manage` on `*` before any control route runs, so
+ * a Cloudflare Access user with a narrower grant cannot escalate through the
+ * Worker's privileged board handle. With a local board the caller's own
+ * credentials are replayed against `/me`; with a remote board the Worker has
+ * no view of the caller's grants, so only the verified `BOARD_TOKEN` operator
+ * is admitted.
+ */
+async function authorizeControl(
+  request: Request,
+  principal: AuthenticatedPrincipal,
+  localBoard: Board | null,
+): Promise<Response | null> {
+  if (localBoard === null) {
+    return principal.id === "vercel:user:operator"
+      ? null
+      : jsonError(403, "forbidden", CONTROL_FORBIDDEN_MESSAGE);
+  }
+
+  const meHeaders = new Headers();
+  for (const name of ["authorization", "cf-access-jwt-assertion", "cookie"]) {
+    const value = request.headers.get(name);
+    if (value !== null) meHeaders.set(name, value);
+  }
+
+  let meResponse: Response;
+  try {
+    meResponse = await localBoard.fetch(
+      new Request(new URL("/me", request.url), {
+        method: "GET",
+        headers: meHeaders,
+      }),
+    );
+  } catch {
+    return jsonError(502, "upstream_error", CONTROL_UPSTREAM_MESSAGE);
+  }
+
+  if (meResponse.status === 401) return meResponse;
+  if (meResponse.status >= 500) {
+    await meResponse.body?.cancel().catch(() => {});
+    return jsonError(
+      meResponse.status === 503 ? 503 : 502,
+      "upstream_error",
+      CONTROL_UPSTREAM_MESSAGE,
+    );
+  }
+  if (!meResponse.ok) {
+    await meResponse.body?.cancel().catch(() => {});
+    return jsonError(403, "forbidden", CONTROL_FORBIDDEN_MESSAGE);
+  }
+
+  let allowed = false;
+  try {
+    const meBody = (await meResponse.json()) as { can?: unknown };
+    if (
+      typeof meBody.can === "object" &&
+      meBody.can !== null &&
+      !Array.isArray(meBody.can)
+    ) {
+      allowed = compileAccess(meBody.can as AccessSummary).everywhere("manage");
+    }
+  } catch {
+    allowed = false;
+  }
+  return allowed
+    ? null
+    : jsonError(403, "forbidden", CONTROL_FORBIDDEN_MESSAGE);
 }
 
 async function readBoundedJsonObject(
@@ -1626,6 +1723,18 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
         return team.fetch(new Request(rewritten, request));
       }
 
+      // Every remaining route is a control route acting through the Worker's
+      // privileged board handle: require an un-narrowed, same-origin caller
+      // holding `manage` on `*`.
+      const guardDenied = checkControlRequestGuards(request, principal);
+      if (guardDenied !== null) return guardDenied;
+      const authzDenied = await authorizeControl(
+        request,
+        principal,
+        isLocalDo ? team : null,
+      );
+      if (authzDenied !== null) return authzDenied;
+
       // 3. GET / and GET /index.md — live launcher & setup checklist with content negotiation.
       if (url.pathname === "/" || url.pathname === "/index.md") {
         if (request.method !== "GET" && request.method !== "HEAD") {
@@ -1899,12 +2008,13 @@ export function createFactoryWorker(options: FactoryWorkerOptions = {}): {
               error.message,
             );
           }
+          if (error instanceof HttpError || error instanceof BoardError) {
+            return boardErrorResponse(error);
+          }
           return jsonError(
             400,
             "sync_failed",
-            error instanceof Error
-              ? error.message
-              : "failed to sync task to GitHub Projects v2",
+            "failed to sync task to GitHub Projects v2; provide itemId or contentId and check the project's status field",
           );
         }
       }

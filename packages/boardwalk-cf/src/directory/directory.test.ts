@@ -137,4 +137,37 @@ describe("D1 BoardDirectory over drizzle-orm/d1", () => {
       d1.close();
     }
   });
+
+  test("deleteById removes only the row holding that id, never a board re-created under its slug", async () => {
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      await applyDirectoryMigrations(d1);
+      let n = 0;
+      const dir = createBoardDirectory(d1, { id: () => `board-${++n}` });
+
+      const first = await dir.create({ slug: "alpha" });
+      await dir.create({ slug: "beta" });
+      expect(await dir.deleteById(first.id)).toEqual({
+        ok: true,
+        id: "board-1",
+        slug: "alpha",
+      });
+      expect(await dir.getBySlug("alpha")).toBe(null);
+
+      const second = await dir.create({ slug: "alpha" });
+      expect(second.id).toBe("board-3");
+      // The stale id no longer names a row, and the new "alpha" is left alone.
+      await expect(dir.deleteById(first.id)).rejects.toMatchObject({
+        status: 404,
+        code: "board_not_found",
+      });
+      expect((await dir.getBySlug("alpha"))?.id).toBe("board-3");
+      expect((await dir.list()).boards.map((b) => b.slug)).toEqual([
+        "alpha",
+        "beta",
+      ]);
+    } finally {
+      d1.close();
+    }
+  });
 });

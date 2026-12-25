@@ -742,7 +742,7 @@ function identityOf(caller: Caller): ResolvedIdentity {
   };
 }
 
-function isOwner(principal: Known): boolean {
+export function isOwner(principal: Known): boolean {
   if (principal.id.startsWith("board:")) return true;
   return (
     principal.kind === "person" &&
@@ -794,7 +794,7 @@ function factsFromId(id: string): Known["facts"] | undefined {
   };
 }
 
-function buildGrantFacts(
+export function buildGrantFacts(
   principal: Known,
   grants: readonly StoredGrantRecord[],
   team: string | null,
@@ -861,7 +861,7 @@ function buildGrantFacts(
   return null;
 }
 
-function evaluateAccess(
+export function evaluateAccess(
   principal: Known,
   grants: readonly StoredGrantRecord[],
   team: string | null,

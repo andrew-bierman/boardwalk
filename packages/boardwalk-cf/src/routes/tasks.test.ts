@@ -1549,3 +1549,69 @@ describe("the tasks routes across a restart", () => {
     }
   });
 });
+
+describe("task label caps", () => {
+  const labelsOf = (count: number): Record<string, string> =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, at) => [`l${at}`, "v"]),
+    );
+
+  test("a task carries 64 caller labels at most, made alone or in a batch", async () => {
+    const fixture = makeFixture("memory");
+    const { routes, caller } = fixture;
+    try {
+      await refuses(
+        routes.createTask(
+          caller,
+          { channel: "dev", text: "too many", labels: labelsOf(65) },
+          signal(),
+        ),
+        400,
+        "too_many_labels",
+      );
+      const made = await routes.createTask(
+        caller,
+        { channel: "dev", text: "just enough", labels: labelsOf(64) },
+        signal(),
+      );
+      expect(made.task.id).toBeDefined();
+
+      await refuses(
+        routes.createTasks(
+          caller,
+          {
+            channel: "dev",
+            id: "batch-over",
+            tasks: [
+              { text: "fine" },
+              { text: "too many", labels: labelsOf(65) },
+            ],
+          },
+          signal(),
+        ),
+        400,
+        "too_many_labels",
+      );
+      const batch = await routes.createTasks(
+        caller,
+        {
+          channel: "dev",
+          id: "batch-at-cap",
+          tasks: [{ text: "just enough", labels: labelsOf(64) }],
+        },
+        signal(),
+      );
+      expect(batch.tasks).toHaveLength(1);
+
+      // The refused writes made nothing.
+      const all = await routes.tasks(
+        caller,
+        { channel: "dev", state: "all" },
+        signal(),
+      );
+      expect(all.tasks).toHaveLength(2);
+    } finally {
+      fixture.close();
+    }
+  });
+});

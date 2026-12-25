@@ -1393,3 +1393,221 @@ describe("cross-channel search, subtree patterns, and thread filters", () => {
     }
   });
 });
+
+describe("per-message caps and canonical refs", () => {
+  const LABELS_MAX = 64;
+  const REACTIONS_MAX = 50;
+  const labelsNamed = (count: number): Record<string, string> => {
+    const labels: Record<string, string> = {};
+    for (let at = 0; at < count; at++) labels[`l${at}`] = "";
+    return labels;
+  };
+
+  test("a post carries 64 labels at most", async () => {
+    const fixture = makeFixture("memory");
+    const { routes, caller, close } = fixture;
+    try {
+      await refuses(
+        routes.post(
+          caller,
+          { channel: "dev", text: "too many", labels: labelsNamed(65) },
+          signal(),
+        ),
+        400,
+        "too_many_labels",
+      );
+      const root = await post(fixture, "at the cap", {
+        channel: "dev",
+        labels: labelsNamed(LABELS_MAX),
+      });
+      const read = (await routes.message(caller, { id: root }, signal()))
+        .message;
+      expect(Object.keys(read.labels)).toHaveLength(LABELS_MAX);
+      await refuses(
+        routes.post(
+          caller,
+          { re: root, text: "a reply", labels: labelsNamed(65) },
+          signal(),
+        ),
+        400,
+        "too_many_labels",
+      );
+    } finally {
+      close();
+    }
+  });
+
+  test("repeated label writes stop at the cap, and unsetting still works", async () => {
+    const fixture = makeFixture("memory");
+    const { routes, caller, close } = fixture;
+    try {
+      const root = await post(fixture, "labelled", { channel: "dev" });
+      for (let at = 0; at < LABELS_MAX; at++) {
+        await routes.label(
+          caller,
+          { id: root, set: { [`l${at}`]: "" } },
+          signal(),
+        );
+      }
+      await refuses(
+        routes.label(caller, { id: root, set: { extra: "" } }, signal()),
+        400,
+        "too_many_labels",
+      );
+      await refuses(
+        routes.label(
+          caller,
+          {
+            id: root,
+            unset: Array.from({ length: 65 }, (_, at) => `l${at}`),
+          },
+          signal(),
+        ),
+        400,
+        "too_many_labels",
+      );
+      await refuses(
+        routes.label(caller, { id: root, set: labelsNamed(65) }, signal()),
+        400,
+        "too_many_labels",
+      );
+      await routes.label(
+        caller,
+        { id: root, set: { extra: "" }, unset: ["l0"] },
+        signal(),
+      );
+      const read = (await routes.message(caller, { id: root }, signal()))
+        .message;
+      expect(Object.keys(read.labels)).toHaveLength(LABELS_MAX);
+      expect(read.labels.extra).toBe("");
+      expect(read.labels.l0).toBeUndefined();
+    } finally {
+      close();
+    }
+  });
+
+  test("label writes that merge past the payload guard answer 400 too_large", async () => {
+    const fixture = makeFixture("memory");
+    const { routes, caller, close } = fixture;
+    try {
+      const root = await post(fixture, "heavy", { channel: "dev" });
+      const chunk = "v".repeat(2 * 1024 * 1024);
+      for (const name of ["a", "b", "c"]) {
+        await routes.label(
+          caller,
+          { id: root, set: { [name]: chunk } },
+          signal(),
+        );
+      }
+      await refuses(
+        routes.label(caller, { id: root, set: { d: chunk } }, signal()),
+        400,
+        "too_large",
+      );
+      const read = (await routes.message(caller, { id: root }, signal()))
+        .message;
+      expect(Object.keys(read.labels)).toEqual(["a", "b", "c"]);
+    } finally {
+      close();
+    }
+  });
+
+  test("the 51st distinct reaction is refused while a held emoji still toggles", async () => {
+    const fixture = makeFixture("memory");
+    const { routes, caller, close } = fixture;
+    try {
+      const root = await post(fixture, "popular", { channel: "dev" });
+      for (let at = 0; at < REACTIONS_MAX; at++) {
+        await routes.react(caller, { id: root, emoji: `e${at}` }, signal());
+      }
+      await refuses(
+        routes.react(caller, { id: root, emoji: "one_more" }, signal()),
+        400,
+        "too_many_reactions",
+      );
+      await routes.react(bobCaller(), { id: root, emoji: "e0" }, signal());
+      await routes.react(
+        bobCaller(),
+        { id: root, emoji: "e0", remove: true },
+        signal(),
+      );
+      await routes.react(
+        caller,
+        { id: root, emoji: "e1", remove: true },
+        signal(),
+      );
+      await routes.react(caller, { id: root, emoji: "one_more" }, signal());
+      const read = (await routes.message(caller, { id: root }, signal()))
+        .message;
+      expect(Object.keys(read.reactions)).toHaveLength(REACTIONS_MAX);
+      expect(read.reactions.e0).toEqual(["agent:ada"]);
+      expect(read.reactions.one_more).toEqual(["agent:ada"]);
+      expect(read.reactions.e1).toBeUndefined();
+    } finally {
+      close();
+    }
+  });
+
+  test("a ref with a leading zero names no message", async () => {
+    const fixture = makeFixture("memory");
+    const { routes, caller, close } = fixture;
+    try {
+      const root = await post(fixture, "root", { channel: "dev" });
+      await refuses(
+        routes.post(caller, { re: `0${root}`, text: "reply" }, signal()),
+        404,
+        "message_not_found",
+      );
+      await refuses(
+        routes.message(caller, { id: `0${root}` }, signal()),
+        404,
+        "message_not_found",
+      );
+      await refuses(
+        routes.post(
+          caller,
+          { re: "9007199254740993", text: "reply" },
+          signal(),
+        ),
+        404,
+        "message_not_found",
+      );
+    } finally {
+      close();
+    }
+  });
+
+  test("a reply retried with its id replays, to the root and to a reply alike", async () => {
+    const fixture = makeFixture("memory");
+    const { routes, caller, close } = fixture;
+    try {
+      const root = await post(fixture, "root", { channel: "dev" });
+      const first = await post(fixture, "to the root", { re: root, id: "r-1" });
+      expect(await post(fixture, "to the root", { re: root, id: "r-1" })).toBe(
+        first,
+      );
+      const second = await post(fixture, "to the reply", {
+        re: first,
+        id: "r-2",
+      });
+      expect(
+        await post(fixture, "to the reply", { re: first, id: "r-2" }),
+      ).toBe(second);
+      const thread = await routes.message(caller, { id: second }, signal());
+      expect(
+        thread.replies.map((reply) => [reply.id, reply.re, reply.replyTo]),
+      ).toEqual([
+        [first, root, null],
+        [second, root, first],
+      ]);
+      // The same id aimed at a different message is still a different write.
+      await refuses(
+        routes.post(caller, { re: root, id: "r-2", text: "moved" }, signal()),
+        409,
+        "duplicate_id",
+      );
+    } finally {
+      close();
+    }
+  });
+});

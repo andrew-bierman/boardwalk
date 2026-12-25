@@ -158,6 +158,12 @@ function renameMentions(
 }
 
 /** Platform locations an import names must start under the sync key it came through. */
+/**
+ * How a platform thread's lifecycle root names itself as an origin message. A
+ * delete of one that was never imported leaves no trace behind.
+ */
+const LIFECYCLE_ROOT_PREFIX = "root:";
+
 function ensureOriginKey(
   locations: readonly (string | null | undefined)[],
   from: string,
@@ -285,6 +291,12 @@ function locationRefusal(refusal: SyncRefusal): HttpError {
       return badRequest(
         `watch ${refusal.watcher}: ${refusal.reason}`,
         "bad_watcher",
+      );
+    case "inbox_full":
+      return new HttpError(
+        429,
+        "inbox_full",
+        `the ${refusal.key} inbox holds ${refusal.limit} unacked events already: push again once its sync has pulled some`,
       );
     case "not_found":
       return notFound("message_not_found", "message not found: that id");
@@ -492,6 +504,15 @@ export function createSyncRoutes(
             return { message: replay.value.id };
           }
         }
+        // A platform message deleted before it was ever imported stays gone:
+        // its late or redelivered create lands nothing.
+        if (
+          origin !== null &&
+          origin.message !== undefined &&
+          sync.originDeleted(origin.thread, origin.message)
+        ) {
+          return { message: null };
+        }
         if (origin !== null) {
           let boardThread: number | null = null;
           if (re !== null) {
@@ -601,7 +622,34 @@ export function createSyncRoutes(
             })
           : parseMessageRef(body.message!);
       const read = id === null ? null : store.getMessage(String(id));
-      if (read === null || !read.ok) return { message: null };
+      if (read === null || !read.ok) {
+        // A delete that outran its message's create is remembered, so the
+        // create can't bring back what the platform already removed.
+        // Only where a delete of it could have landed: its platform thread
+        // is already on the board, in a channel this token can sync and post
+        // in. A lifecycle root is never remembered, so a restored issue's
+        // next lifecycle event can open its thread again.
+        if (
+          id === null &&
+          body.op === "delete" &&
+          origin !== null &&
+          origin.message !== undefined &&
+          !origin.message.startsWith(LIFECYCLE_ROOT_PREFIX)
+        ) {
+          const boardThread = sync.ownedThread(origin.thread);
+          const root =
+            boardThread === null ? null : store.getMessage(String(boardThread));
+          if (
+            root !== null &&
+            root.ok &&
+            identity.access.can("sync", root.value.channel) &&
+            identity.access.can("post", root.value.channel)
+          ) {
+            sync.recordDeletedOrigin(origin.thread, origin.message);
+          }
+        }
+        return { message: null };
+      }
       const isEditOrDelete = body.op === "edit" || body.op === "delete";
       if (!identity.access.can("sync", read.value.channel)) {
         if (isEditOrDelete) {

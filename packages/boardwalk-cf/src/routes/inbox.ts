@@ -21,6 +21,7 @@ import {
   redactTombstone,
 } from "../model/messages.ts";
 import {
+  CHANNEL_FOLLOWS_MAX,
   isItemUnread,
   type InboxStore,
   type StoredInboxItem,
@@ -674,6 +675,13 @@ export function createInboxRoutes(
         }
         inbox.takeIn(identity.actorId, identity.access, identity.narrowed);
         const followed = inbox.followChannel(identity.actorId, body.channel);
+        if (followed === null) {
+          throw new HttpError(
+            400,
+            "too_many_follows",
+            `one reader follows at most ${CHANNEL_FOLLOWS_MAX} channels: unfollow one first`,
+          );
+        }
         return {
           follow: {
             channel: followed.channel,

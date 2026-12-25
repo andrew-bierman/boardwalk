@@ -12,6 +12,7 @@ import {
   type ThreadsPage,
   type ThreadView,
 } from "@vercel/board";
+import { compileAccess, type AccessSummary } from "@vercel/board/access";
 import {
   boardUrlRequired,
   cf,
@@ -205,6 +206,7 @@ const LONG_POLL_WAIT_SECONDS = 10;
 const LONG_POLL_TIMEOUT_MS = 20_000;
 const MUTATION_BODY_MAX_BYTES = 65_536;
 const MAX_AREA_LENGTH = 128;
+const MAX_TIME_LIMIT_MINUTES = 1_440;
 const MAX_PAGINATION_PAGES = 20;
 const PAGE_LIMIT = 100;
 
@@ -320,6 +322,104 @@ function checkCookieCsrf(
     return jsonError(403, "forbidden", "invalid Origin header");
   }
   return null;
+}
+
+/**
+ * Request-level protections for control routes (everything except the
+ * `/board/*` passthrough, which enforces its own grants):
+ * - Rejects narrowed `x-board-can` and legacy `x-board-scope` headers on every
+ *   method, since control routes act through the Worker's privileged board
+ *   handle and cannot honor a narrowed token.
+ * - Enforces same-origin CSRF on cookie-authenticated mutations.
+ */
+function checkControlRequestGuards(
+  request: Request,
+  principal: AuthenticatedPrincipal,
+): Response | null {
+  if (
+    request.headers.get("x-board-can") !== null ||
+    request.headers.get("x-board-scope") !== null
+  ) {
+    return jsonError(
+      403,
+      "forbidden",
+      "narrowed x-board-can/x-board-scope tokens cannot access control routes",
+    );
+  }
+  return checkCookieCsrf(request, principal);
+}
+
+const CONTROL_FORBIDDEN_MESSAGE =
+  "control endpoints require manage permission on *";
+const CONTROL_UPSTREAM_MESSAGE = "unable to verify control permissions";
+
+/**
+ * Verifies the caller holds `manage` on `*` before any control route runs, so
+ * a Cloudflare Access user with a narrower grant cannot escalate through the
+ * Worker's privileged board handle. With a local board the caller's own
+ * credentials are replayed against `/me`; with a remote board the Worker has
+ * no view of the caller's grants, so only the verified `BOARD_TOKEN` operator
+ * is admitted.
+ */
+async function authorizeControl(
+  request: Request,
+  principal: AuthenticatedPrincipal,
+  localBoard: Board | null,
+): Promise<Response | null> {
+  if (localBoard === null) {
+    return principal.id === "vercel:user:operator"
+      ? null
+      : jsonError(403, "forbidden", CONTROL_FORBIDDEN_MESSAGE);
+  }
+
+  const meHeaders = new Headers();
+  for (const name of ["authorization", "cf-access-jwt-assertion", "cookie"]) {
+    const value = request.headers.get(name);
+    if (value !== null) meHeaders.set(name, value);
+  }
+
+  let meResponse: Response;
+  try {
+    meResponse = await localBoard.fetch(
+      new Request(new URL("/me", request.url), {
+        method: "GET",
+        headers: meHeaders,
+      }),
+    );
+  } catch {
+    return jsonError(502, "upstream_error", CONTROL_UPSTREAM_MESSAGE);
+  }
+
+  if (meResponse.status === 401) return meResponse;
+  if (meResponse.status >= 500) {
+    await meResponse.body?.cancel().catch(() => {});
+    return jsonError(
+      meResponse.status === 503 ? 503 : 502,
+      "upstream_error",
+      CONTROL_UPSTREAM_MESSAGE,
+    );
+  }
+  if (!meResponse.ok) {
+    await meResponse.body?.cancel().catch(() => {});
+    return jsonError(403, "forbidden", CONTROL_FORBIDDEN_MESSAGE);
+  }
+
+  let allowed = false;
+  try {
+    const meBody = (await meResponse.json()) as { can?: unknown };
+    if (
+      typeof meBody.can === "object" &&
+      meBody.can !== null &&
+      !Array.isArray(meBody.can)
+    ) {
+      allowed = compileAccess(meBody.can as AccessSummary).everywhere("manage");
+    }
+  } catch {
+    allowed = false;
+  }
+  return allowed
+    ? null
+    : jsonError(403, "forbidden", CONTROL_FORBIDDEN_MESSAGE);
 }
 
 async function readBoundedJsonObject(
@@ -558,7 +658,7 @@ function parseRunConfigFromThread(root: MessageView): SwarmRunConfig | null {
     const timeLimitMinutes =
       typeof parsed.timeLimitMinutes === "number" &&
       Number.isFinite(parsed.timeLimitMinutes)
-        ? parsed.timeLimitMinutes
+        ? Math.min(MAX_TIME_LIMIT_MINUTES, parsed.timeLimitMinutes)
         : null;
     const areas = Array.isArray(parsed.areas)
       ? parsed.areas.filter((a): a is string => typeof a === "string")
@@ -1333,6 +1433,14 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
         return localTeam.fetch(new Request(rewritten, request));
       }
 
+      // Every remaining route is a control route acting through the Worker's
+      // privileged board handle: require an un-narrowed, same-origin caller
+      // holding `manage` on `*`.
+      const guardDenied = checkControlRequestGuards(request, principal);
+      if (guardDenied !== null) return guardDenied;
+      const authzDenied = await authorizeControl(request, principal, localTeam);
+      if (authzDenied !== null) return authzDenied;
+
       // 2. GET /join.md — agent CLI onboarding instructions.
       if (url.pathname === "/join.md") {
         if (request.method !== "GET" && request.method !== "HEAD") {
@@ -1447,6 +1555,16 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
             body.budgetUsd > 0
               ? body.budgetUsd
               : null;
+          if (
+            typeof body.timeLimitMinutes === "number" &&
+            body.timeLimitMinutes > MAX_TIME_LIMIT_MINUTES
+          ) {
+            return jsonError(
+              400,
+              "invalid_time_limit",
+              `timeLimitMinutes must be at most ${MAX_TIME_LIMIT_MINUTES}`,
+            );
+          }
           const timeLimitMinutes =
             typeof body.timeLimitMinutes === "number" &&
             Number.isFinite(body.timeLimitMinutes) &&

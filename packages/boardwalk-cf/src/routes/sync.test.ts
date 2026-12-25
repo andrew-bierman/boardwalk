@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { VerifiedCaller } from "@vercel/board";
+import type { LeasedSourceEvent, VerifiedCaller } from "@vercel/board";
 import { FULL_ACCESS, compileAccess } from "@vercel/board/access";
 import { createWaiters } from "../events/waiters.ts";
 import { BoardStore } from "../store/store.ts";
@@ -179,11 +179,14 @@ function boundSync(
   };
 }
 
-function makeFixture(): Fixture {
+function makeFixture(options: { inboxUnackedMax?: number } = {}): Fixture {
   const storage = new ShimStorage(":memory:");
   const store = new BoardStore(storage, { now: clock });
   const sync = new SyncStore(storage, {
     now: clock,
+    ...(options.inboxUnackedMax !== undefined
+      ? { inboxUnackedMax: options.inboxUnackedMax }
+      : {}),
     reads: {
       eventsAfter: (after, limit) => store.eventsAfter(after, limit),
       journalHead: () => store.journalHead(),
@@ -964,6 +967,295 @@ describe("sync routes", () => {
     const raw = await fx.routes.inbox(fx.caller, { key: "conformance" });
     expect(raw.events.length).toBe(2);
     expect(raw.events[0]!.event.message).toBe("2");
+  });
+
+  test("an inbox pull leases exactly its limit across many threads, oldest heads first; the debug read filters and limits", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const event = (
+      thread: number,
+      n: number,
+    ): Parameters<SyncRoutes["inboxPush"]>[1]["events"][number] => ({
+      id: `many-${thread}-${n}`,
+      event: {
+        kind: "message",
+        channel: thread % 2 === 0 ? "conformance:even" : "conformance:odd",
+        thread: `conformance:many:${thread}`,
+        subthread: null,
+        message: `${thread}.${n}`,
+        isRoot: n === 1,
+        text: `thread ${thread} event ${n}`,
+        context: null,
+        author,
+      },
+      raw: { thread, n },
+    });
+    // Six threads, two events each, interleaved: every head arrives before any second event.
+    const events = [1, 2].flatMap((n) =>
+      [0, 1, 2, 3, 4, 5].map((thread) => event(thread, n)),
+    );
+    await fx.routes.inboxPush(fx.caller, { key: "conformance", events });
+
+    const pull = async (limit: number) =>
+      (await fx.routes.inboxNext(fx.caller, { key: "conformance", limit }))
+        .items;
+    const messageOf = (item: LeasedSourceEvent): string | null =>
+      item.event.kind === "message" ? item.event.message : null;
+
+    const first = await pull(2);
+    expect(first.map(messageOf)).toEqual(["0.1", "1.1"]);
+    expect(first.map((item) => item.thread)).toEqual([
+      "conformance:many:0",
+      "conformance:many:1",
+    ]);
+    expect(JSON.stringify(first[0]!.raw)).toBe(
+      JSON.stringify({ thread: 0, n: 1 }),
+    );
+    // The leased lanes are held; the next pull moves on to the next heads.
+    expect((await pull(2)).map(messageOf)).toEqual(["2.1", "3.1"]);
+
+    await fx.routes.inboxAck(fx.caller, {
+      key: "conformance",
+      id: first[0]!.id,
+      lease: first[0]!.lease,
+    });
+    // Thread 0's second event is now its head, but it arrived after 4 and 5's.
+    expect((await pull(10)).map(messageOf)).toEqual(["4.1", "5.1", "0.2"]);
+
+    const odd = await fx.routes.inbox(fx.caller, {
+      key: "conformance",
+      channel: "conformance:odd",
+      limit: 2,
+    });
+    expect(odd.events.map((one) => one.event.message)).toEqual(["5.2", "3.2"]);
+    expect(odd.events.every((one) => one.channel === "conformance:odd")).toBe(
+      true,
+    );
+    const newest = await fx.routes.inbox(fx.caller, {
+      key: "conformance",
+      limit: 3,
+    });
+    expect(newest.events.map((one) => one.event.message)).toEqual([
+      "5.2",
+      "4.2",
+      "3.2",
+    ]);
+    const none = await fx.routes.inbox(fx.caller, {
+      key: "conformance",
+      channel: "conformance:nowhere",
+    });
+    expect(none.events).toEqual([]);
+  });
+
+  test("an inbox at its unacked cap refuses new events whole, takes duplicates, and opens again once events are acked", async () => {
+    const fx = makeFixture({ inboxUnackedMax: 3 });
+    await registerSync(fx);
+    const event = (
+      n: number,
+    ): Parameters<SyncRoutes["inboxPush"]>[1]["events"][number] => ({
+      id: `cap-${n}`,
+      event: {
+        kind: "deleted",
+        channel: "conformance:cap",
+        thread: `conformance:cap:${n}`,
+        subthread: null,
+        message: String(n),
+      },
+      raw: null,
+    });
+    const push = (ns: number[]) =>
+      fx.routes.inboxPush(fx.caller, {
+        key: "conformance",
+        events: ns.map(event),
+      });
+    const waiting = async (): Promise<number> =>
+      (await fx.routes.inbox(fx.caller, { key: "conformance" })).events.length;
+
+    await expect(push([1, 2])).resolves.toEqual({ ok: true });
+    // One slot left: a batch of two new events lands neither.
+    await refuses(push([3, 4]), 429, "inbox_full");
+    expect(await waiting()).toBe(2);
+    await expect(push([3])).resolves.toEqual({ ok: true });
+    await refuses(push([4]), 429, "inbox_full");
+    // Ids already here land nothing, so a full inbox still takes them.
+    await expect(push([1, 2, 3])).resolves.toEqual({ ok: true });
+    // Another key's inbox is its own.
+    await expect(
+      fx.routes.inboxPush(fx.caller, {
+        key: "other",
+        events: [
+          {
+            ...event(9),
+            event: {
+              kind: "deleted",
+              channel: "other:cap",
+              thread: "other:cap:9",
+              subthread: null,
+              message: "9",
+            },
+          },
+        ],
+      }),
+    ).resolves.toEqual({ ok: true });
+
+    const leased = (
+      await fx.routes.inboxNext(fx.caller, { key: "conformance", limit: 1 })
+    ).items;
+    await fx.routes.inboxAck(fx.caller, {
+      key: "conformance",
+      id: leased[0]!.id,
+      lease: leased[0]!.lease,
+    });
+    await expect(push([4])).resolves.toEqual({ ok: true });
+    await refuses(push([5]), 429, "inbox_full");
+  });
+
+  test("a delete that arrives before its message's import keeps a later create off the board", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const rootId = await importRoot(fx);
+    const early = { thread: origin.thread, message: "deleted-early" };
+
+    const deleted = await fx.routes.syncImport(fx.caller, {
+      op: "delete",
+      author,
+      from: "conformance",
+      origin: early,
+    });
+    expect(deleted.message).toBeNull();
+
+    const late = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      re: rootId,
+      text: "conformance: deleted upstream before it got here",
+      noSync: true,
+      origin: { ...origin, message: early.message },
+      id: "conformance-sync-deleted-early",
+    });
+    expect(late.message).toBeNull();
+    expect(fx.store.getReplies(rootId, { limit: 10 })).toHaveLength(0);
+    const found = await fx.routes.syncFind(fx.caller, early);
+    expect(found.message).toBeNull();
+    // An edit for it stays a no-op too.
+    const edited = await fx.routes.syncImport(fx.caller, {
+      op: "edit",
+      author,
+      from: "conformance",
+      origin: early,
+      text: "conformance: nothing to edit",
+    });
+    expect(edited.message).toBeNull();
+
+    // A message the board does know is deleted as before, and other creates still land.
+    const other = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      re: rootId,
+      text: "conformance: an ordinary reply",
+      noSync: true,
+      origin: { ...origin, message: "2" },
+      id: "conformance-sync-ordinary",
+    });
+    expect(other.message).not.toBeNull();
+  });
+
+  test("an early delete is remembered only where a delete could have landed, and never for a lifecycle root", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const early = (
+      thread: string,
+      message: string,
+      caller = fx.caller,
+    ): Promise<{ message: string | null }> =>
+      fx.routes.syncImport(caller, {
+        op: "delete",
+        author,
+        from: "conformance",
+        origin: { thread, message },
+      });
+
+    // A lifecycle root deleted before its thread exists: the thread still opens.
+    const lifecycle = "conformance:run:restored";
+    expect((await early(lifecycle, `root:${lifecycle}`)).message).toBeNull();
+    const opened = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      channel: "dev",
+      text: "conformance: restored upstream",
+      noSync: true,
+      origin: { ...origin, thread: lifecycle, message: `root:${lifecycle}` },
+      id: "conformance-sync-restored",
+    });
+    expect(opened.message).not.toBeNull();
+
+    // The same on a thread a comment opened first: the root lands as a reply.
+    const rootId = await importRoot(fx);
+    expect(
+      (await early(origin.thread, `root:${origin.thread}`)).message,
+    ).toBeNull();
+    const lifecycleReply = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      re: rootId,
+      text: "conformance: the issue itself",
+      noSync: true,
+      origin: { ...origin, message: `root:${origin.thread}` },
+      id: "conformance-sync-root-reply",
+    });
+    expect(lifecycleReply.message).not.toBeNull();
+
+    // A platform thread the board doesn't hold remembers nothing.
+    const unknown = "conformance:run:unknown";
+    expect((await early(unknown, "5")).message).toBeNull();
+    const landed = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      channel: "dev",
+      text: "conformance: first seen",
+      noSync: true,
+      origin: { ...origin, thread: unknown, message: "5" },
+      id: "conformance-sync-unknown",
+    });
+    expect(landed.message).not.toBeNull();
+
+    // A token that can't sync in a thread's channel can't keep messages out of it.
+    const ops = "conformance:run:ops";
+    const opsRoot = await importRoot(fx, {
+      channel: "ops",
+      origin: { ...origin, thread: ops },
+      id: "conformance-sync-ops",
+    });
+    const base = adaCaller();
+    const devOnly: VerifiedCaller = {
+      ...base,
+      identity: {
+        ...base.identity,
+        principal: {
+          ...base.identity.principal,
+          access: FULL_ACCESS.narrow(
+            compileAccess({ dev: ["read", "post", "sync"] }),
+          ),
+        },
+      },
+    };
+    expect((await early(ops, "planted", devOnly)).message).toBeNull();
+    const kept = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      re: opsRoot,
+      text: "conformance: not kept out",
+      noSync: true,
+      origin: { ...origin, thread: ops, message: "planted" },
+      id: "conformance-sync-planted",
+    });
+    expect(kept.message).not.toBeNull();
   });
 
   test("inboxes are isolated per principal even when using the same sync key and event ids", async () => {

@@ -62,6 +62,20 @@ function makeFixture(
   };
 }
 
+/** A real ShimStorage that also counts the board-wide known-actors scans. */
+class ActorScanStorage extends ShimStorage {
+  actorScans = 0;
+
+  constructor() {
+    super(":memory:");
+    const exec = this.sql.exec.bind(this.sql);
+    this.sql.exec = (query, ...bindings) => {
+      if (query.includes("FROM mentioned_actors")) this.actorScans += 1;
+      return exec(query, ...bindings);
+    };
+  }
+}
+
 function post(store: BoardStore, text: string, channel = "dev"): string {
   const written = store.post({ channel, text, author: AUTHOR });
   if (!written.ok) throw new Error("fixture post failed");
@@ -1386,6 +1400,56 @@ describe("the events long-poll", () => {
         id: "ada",
         ...AUTHOR.view,
       });
+    } finally {
+      store.close();
+    }
+  });
+
+  test("an idle held poll scans no actors, and a page with events still carries them", async () => {
+    const storage = new ActorScanStorage();
+    const store = new BoardStore(storage);
+    const waiters = createWaiters({ cadenceMs: CADENCE_MS });
+    store.onCommit((seqs) => waiters.wake(seqs));
+    const { events } = createEventsRoutes(store, waiters);
+    try {
+      post(store, "before the wait, @ada");
+      const head = String(store.journalHead());
+      storage.actorScans = 0;
+
+      // Several cadence legs pass with nothing to read, filtered or not.
+      for (const filter of [{}, { by: "ada" }, { mentions: "ada" }]) {
+        const idle = await events(
+          CALLER,
+          { after: head, wait: 0.15, ...filter },
+          new AbortController().signal,
+        );
+        expect(idle).toEqual({ events: [], cursor: head });
+      }
+      expect(storage.actorScans).toBe(0);
+
+      const id = post(store, "after the wait");
+      const page = await events(
+        CALLER,
+        { after: head },
+        new AbortController().signal,
+      );
+      expect(postedOf(page, id)).toBe(true);
+      expect(page.events[0]?.actor).toMatchObject({ id: "ada", handle: "ada" });
+      expect(storage.actorScans).toBe(1);
+
+      // The actor filters still resolve handles on a page that has rows.
+      const byAda = await events(
+        CALLER,
+        { after: head, by: "ada" },
+        new AbortController().signal,
+      );
+      expect(postedOf(byAda, id)).toBe(true);
+      const byNobody = await events(
+        CALLER,
+        { after: head, by: "nobody" },
+        new AbortController().signal,
+      );
+      expect(byNobody.events).toEqual([]);
     } finally {
       store.close();
     }

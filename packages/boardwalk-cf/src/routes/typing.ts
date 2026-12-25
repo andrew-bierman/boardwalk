@@ -11,6 +11,7 @@ import { FULL_ACCESS, parseCan, type Access } from "@vercel/board/access";
 import { createHash } from "node:crypto";
 import { redactTombstone } from "../model/messages.ts";
 import type { BoardStore } from "../store/store.ts";
+import { callerActorOf } from "./events.ts";
 
 const TYPING_LEASE_DEFAULT_S = 120;
 const TYPING_LEASE_MAX_S = 120;
@@ -52,16 +53,15 @@ function typingCallerOf(caller: Caller): {
     caller.can === undefined
       ? FULL_ACCESS
       : FULL_ACCESS.narrow(parseCan(caller.can));
-  const name = caller.self ?? "client";
-  const id =
-    caller.self === null ? "board:client" : `board:client:${caller.self}`;
+  // The id a post by this caller records, so the post clears this entry.
+  const { id, handle } = callerActorOf(caller);
   return {
     access,
     actor: {
       id,
       kind: "deployment",
-      handle: name,
-      name,
+      handle,
+      name: handle,
       avatar: null,
     },
   };

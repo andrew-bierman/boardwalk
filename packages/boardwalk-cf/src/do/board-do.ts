@@ -41,7 +41,7 @@ const INVALID_REQUEST = {
 export class BoardBackendDO extends DurableObject<BoardDoEnv> {
   readonly #storage: Storage;
   readonly #blobs: R2BlobStore | null;
-  readonly #backend: BoardBackend;
+  #backend: BoardBackend | null;
 
   constructor(ctx: DurableObjectState, env: BoardDoEnv) {
     super(ctx, env);
@@ -52,10 +52,23 @@ export class BoardBackendDO extends DurableObject<BoardDoEnv> {
     this.#blobs = env?.BOARD_BLOBS
       ? new R2BlobStore(env.BOARD_BLOBS, ctx.id.toString())
       : null;
+    this.#backend = this.#createBackend();
+  }
+
+  /**
+   * The backend over this object's storage. A purge drops it along with the tables it was
+   * built over; the next request rebuilds it, which creates the schema again.
+   */
+  #liveBackend(): BoardBackend {
+    this.#backend ??= this.#createBackend();
+    return this.#backend;
+  }
+
+  #createBackend(): BoardBackend {
     // Never pass a Worker-wide BOARD_URL here: uploadStart emits a relative `/uploads/:id`
     // path so `cf()` resolves it against the active single-board or `/boards/:slug` base URL.
-    const managed = managedCatalogFromEnv(env ?? {});
-    this.#backend = createDoBackend(ctx, {
+    const managed = managedCatalogFromEnv(this.env ?? {});
+    return createDoBackend(this.ctx, {
       blobs: this.#blobs,
       ...(managed !== undefined ? { managed } : {}),
     });
@@ -63,7 +76,7 @@ export class BoardBackendDO extends DurableObject<BoardDoEnv> {
 
   /** Fires any schedules due at or before now and re-arms the next alarm. */
   async alarm(): Promise<void> {
-    await handleAlarm(this.#backend);
+    await handleAlarm(this.#liveBackend());
   }
 
   /** Answers `{ method, caller, input }` JSON with the output, or the flat error. */
@@ -72,11 +85,20 @@ export class BoardBackendDO extends DurableObject<BoardDoEnv> {
     if (request.method === "DELETE" && pathname === "/__purge") {
       await this.ctx.storage.deleteAlarm();
       await this.ctx.storage.deleteAll();
+      // The backend was built over tables `deleteAll()` just dropped. Forget it at once,
+      // before anything else is awaited, so no request interleaving with the blob sweep
+      // below can use it to write rows or arm an alarm; a later request to this instance
+      // starts from a fresh schema instead of failing on a missing one.
+      this.#backend = null;
+      // Clear the alarm again now that the storage is empty: a request that ran between
+      // the first clear and the wipe may have armed one.
+      await this.ctx.storage.deleteAlarm();
       if (this.#blobs !== null) {
         await this.#blobs.deleteAll().catch(() => {});
       }
       return Response.json({ ok: true });
     }
+    const backend = this.#liveBackend();
     if (request.method === "POST" && pathname === "/__upload-ticket") {
       let parsed: unknown;
       try {
@@ -122,11 +144,7 @@ export class BoardBackendDO extends DurableObject<BoardDoEnv> {
     if (!isBackendRequest(parsed)) {
       return Response.json(INVALID_REQUEST, { status: 400 });
     }
-    const answer = await handleBackendRequest(
-      this.#backend,
-      parsed,
-      request.signal,
-    );
+    const answer = await handleBackendRequest(backend, parsed, request.signal);
     return Response.json(answer, { status: answer.ok ? 200 : answer.status });
   }
 }

@@ -18,10 +18,11 @@ import {
   matchesLabelsWithRoot,
   type LabelCondition,
 } from "../model/filters.ts";
-import { createLabels } from "../model/labels.ts";
+import { LABELS_MAX, createLabels } from "../model/labels.ts";
 import { isOrUnder } from "../model/profiles.ts";
 import { claimToken, newClaimToken } from "../tasks/leases.ts";
 import {
+  REACTION_EMOJI_MAX,
   guardJsonBytes,
   messageRef,
   orderReplies,
@@ -234,6 +235,34 @@ export interface ChannelsPageResult {
   channels: ChannelView[];
   /** The path the next page reads on from, as `after`; null when none follow. */
   next: string | null;
+}
+
+/**
+ * A write refused at a per-message count cap. Only a write that asks to be
+ * capped answers one, so every other caller keeps the plain store refusals.
+ */
+export type LimitRefusal =
+  | { code: "too_many_labels"; count: number; limit: number }
+  | { code: "too_many_reactions"; count: number; limit: number };
+
+/** What a capped write answers: the store's refusals, or the cap's own. */
+export type CappedStoreResult<T> =
+  { ok: true; value: T } | { ok: false; refusal: StoreRefusal | LimitRefusal };
+
+export interface ReactInput {
+  emoji: string;
+  remove?: boolean;
+  actor: string;
+  by?: BoardAuthor;
+  from?: string | null;
+}
+
+export interface LabelWriteInput {
+  set?: BoardLabels;
+  unset?: readonly string[];
+  if?: Record<string, string | null>;
+  actor: string;
+  by?: BoardAuthor;
 }
 
 function refused<T>(refusal: StoreRefusal): StoreResult<T> {
@@ -693,20 +722,24 @@ export class BoardStore {
     );
   }
 
+  /**
+   * Adds or removes one actor's reaction. A capped write refuses an emoji the
+   * message doesn't carry yet once it holds `REACTION_EMOJI_MAX` distinct
+   * ones; joining an emoji already there, and removing, always go through.
+   */
   react(
     id: string,
-    input: {
-      emoji: string;
-      remove?: boolean;
-      actor: string;
-      by?: BoardAuthor;
-      from?: string | null;
-    },
-  ): StoreResult<MessageView> {
+    input: ReactInput & { capped: true },
+  ): CappedStoreResult<MessageView>;
+  react(id: string, input: ReactInput): StoreResult<MessageView>;
+  react(
+    id: string,
+    input: ReactInput & { capped?: boolean },
+  ): CappedStoreResult<MessageView> {
     const numeric = parseMessageRef(id);
     if (numeric === null) return refused(NOT_FOUND);
-    return this.map(
-      this.run({
+    return this.mapCapped(
+      this.run<StoreRefusal | LimitRefusal, MessageView>({
         claim: {
           query: "SELECT id FROM messages WHERE id = ?",
           args: [numeric],
@@ -717,7 +750,24 @@ export class BoardStore {
             return { ok: false, conflict: NOT_FOUND };
           const thread = this.threadOf(tx.rows, numeric);
           const reactions = this.storedReactions(tx.rows, numeric);
-          const actors = reactions[input.emoji] ?? [];
+          const held = Object.hasOwn(reactions, input.emoji);
+          const distinct = Object.keys(reactions).length;
+          if (
+            input.capped === true &&
+            !input.remove &&
+            !held &&
+            distinct >= REACTION_EMOJI_MAX
+          ) {
+            return {
+              ok: false,
+              conflict: {
+                code: "too_many_reactions",
+                count: distinct,
+                limit: REACTION_EMOJI_MAX,
+              },
+            };
+          }
+          const actors = held ? (reactions[input.emoji] ?? []) : [];
           const next = input.remove
             ? actors.filter((actor) => actor !== input.actor)
             : actors.includes(input.actor)
@@ -747,16 +797,21 @@ export class BoardStore {
     );
   }
 
+  /**
+   * Sets and unsets labels on one message. The merged map is always held
+   * under the payload size guard. A capped write also refuses one that would
+   * leave more than `LABELS_MAX` caller-writable labels, unless it adds none:
+   * a message already over the cap can still shed labels.
+   */
   setLabels(
     id: string,
-    input: {
-      set?: BoardLabels;
-      unset?: readonly string[];
-      if?: Record<string, string | null>;
-      actor: string;
-      by?: BoardAuthor;
-    },
-  ): StoreResult<MessageView> {
+    input: LabelWriteInput & { capped: true },
+  ): CappedStoreResult<MessageView>;
+  setLabels(id: string, input: LabelWriteInput): StoreResult<MessageView>;
+  setLabels(
+    id: string,
+    input: LabelWriteInput & { capped?: boolean },
+  ): CappedStoreResult<MessageView> {
     const numeric = parseMessageRef(id);
     if (numeric === null) return refused(NOT_FOUND);
     const guarded = labelApi.guardCallerLabels(input.set ?? {});
@@ -765,8 +820,8 @@ export class BoardStore {
       const labelRefusal = labelApi.guardCallerLabel(name);
       if (labelRefusal) return refused(labelRefusal);
     }
-    return this.map(
-      this.run({
+    return this.mapCapped(
+      this.run<StoreRefusal | LimitRefusal, MessageView>({
         claim: {
           query: "SELECT id FROM messages WHERE id = ?",
           args: [numeric],
@@ -792,6 +847,24 @@ export class BoardStore {
             input.unset ?? [],
             this.taskStateName(tx.rows, numeric),
           );
+          const tooLarge = guardJsonBytes(merged);
+          if (tooLarge) return { ok: false, conflict: tooLarge };
+          if (input.capped === true) {
+            const count = labelApi.countCallerLabels(merged);
+            if (
+              count > LABELS_MAX &&
+              count > labelApi.countCallerLabels(stored)
+            ) {
+              return {
+                ok: false,
+                conflict: {
+                  code: "too_many_labels",
+                  count,
+                  limit: LABELS_MAX,
+                },
+              };
+            }
+          }
           tx.run(
             "UPDATE messages SET labels = ?, version = version + 1 WHERE id = ?",
             JSON.stringify(merged),
@@ -1864,6 +1937,21 @@ export class BoardStore {
               to,
             );
           }
+          // A schedule carries its channel by name: one left on the old path
+          // would bring that channel back the next time it fires. Every row
+          // moves, finished ones too, so a schedule's history stays with the
+          // channel its messages now live in.
+          const hasSchedules =
+            tx.rows(
+              "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schedules'",
+            ).length > 0;
+          if (hasSchedules) {
+            tx.run(
+              "UPDATE schedules SET channel = ? WHERE channel = ?",
+              to,
+              from,
+            );
+          }
           tx.run("DELETE FROM channels WHERE path = ?", from);
           tx.journal("channel.renamed", by.actor, { from, to, by });
           return {
@@ -2751,6 +2839,13 @@ export class BoardStore {
   private map<T>(outcome: CommitOutcome<StoreRefusal, T>): StoreResult<T> {
     if (outcome.ok) return { ok: true, value: outcome.value };
     return refused(outcome.conflict);
+  }
+
+  private mapCapped<T>(
+    outcome: CommitOutcome<StoreRefusal | LimitRefusal, T>,
+  ): CappedStoreResult<T> {
+    if (outcome.ok) return { ok: true, value: outcome.value };
+    return { ok: false, refusal: outcome.conflict };
   }
 
   private revisionConflict(read: ReadSql, id: number): StoreRefusal {

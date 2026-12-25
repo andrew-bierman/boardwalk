@@ -46,6 +46,9 @@ describe("toViewPayload", () => {
       result: { ok: true },
       reason: "lease expired",
       kind: "claim",
+      origin: { adapter: "slack", ref: "C1/123" },
+      attachments: [{ id: "att_1", name: "secret.pdf" }],
+      links: [{ url: "https://example.com/secret" }],
       unrelated: { nested: [1, 2] },
     };
     const snapshot = structuredClone(payload);
@@ -64,6 +67,9 @@ describe("toViewPayload", () => {
       result: null,
       reason: null,
       kind: null,
+      origin: null,
+      attachments: [],
+      links: [],
       unrelated: { nested: [1, 2] },
     });
     expect(payload).toEqual(snapshot);

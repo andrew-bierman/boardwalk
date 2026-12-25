@@ -32,6 +32,7 @@ import {
 
 const DEFAULT_LEASE_SECONDS = 180;
 const DEFAULT_WAIT_SECONDS = 25;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_POLL_IDLE_MS = 1_500;
 const DEFAULT_POLL_ERROR_MS = 3_000;
 const DEFAULT_PUSH_MAX_BODY_BYTES = 262_144;
@@ -126,6 +127,12 @@ export interface LocalRunnerBaseConfig {
   fetch?: typeof globalThis.fetch;
   /** Injectable clock in ms. */
   now?: () => number;
+  /**
+   * Budget in ms for each Boardwalk HTTP call, on top of any long-poll `wait`
+   * the call asks the server to hold (defaults to 30,000). A stalled
+   * connection fails the call instead of hanging the runner.
+   */
+  requestTimeoutMs?: number;
   /** Optional custom executor overriding `Bun.spawn(command)`. */
   executor?: LocalAgentExecutor;
 }
@@ -335,17 +342,37 @@ function createBoardClient(config: LocalRunnerBaseConfig) {
     return headers;
   };
 
+  const requestTimeoutMs =
+    config.requestTimeoutMs !== undefined &&
+    Number.isFinite(config.requestTimeoutMs) &&
+    config.requestTimeoutMs > 0
+      ? config.requestTimeoutMs
+      : DEFAULT_REQUEST_TIMEOUT_MS;
+
+  /**
+   * Every call is bounded: the timeout covers the server-side long-poll `wait`
+   * (seconds) plus the request budget, and applies through the body read, so
+   * a stalled connection rejects rather than hanging the caller forever.
+   */
   const requestJson = async <T>(
     path: string,
     body: unknown,
     signal?: AbortSignal,
+    waitSeconds = 0,
   ): Promise<T> => {
+    const holdMs =
+      Number.isFinite(waitSeconds) && waitSeconds > 0 ? waitSeconds * 1000 : 0;
+    const timeoutSignal = AbortSignal.timeout(holdMs + requestTimeoutMs);
+    const boundedSignal =
+      signal === undefined
+        ? timeoutSignal
+        : AbortSignal.any([signal, timeoutSignal]);
     const response = await fetchFn(`${baseUrl}${path}`, {
       method: "POST",
       headers: buildHeaders(true),
       body: JSON.stringify(body),
       redirect: "error",
-      signal,
+      signal: boundedSignal,
     });
     const text = await response.text();
     let parsed: unknown = null;
@@ -394,6 +421,7 @@ function createBoardClient(config: LocalRunnerBaseConfig) {
             : {}),
         },
         signal,
+        params.wait,
       );
       if (payload.task === null) return null;
       return payload as ClaimedTaskPayload;

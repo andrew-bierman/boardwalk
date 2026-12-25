@@ -1,4 +1,4 @@
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import type { MessageView } from "@vercel/board";
 import { guardJsonBytes, messageRef } from "../model/messages.ts";
 import {
@@ -11,7 +11,6 @@ import {
 import type { JournalEntry, JsonValue, TooLarge } from "../model/types.ts";
 import { commit, fenceless } from "./commit.ts";
 import {
-  inboxEvents as inboxEventsTable,
   syncExternalThreads as syncExternalThreadsTable,
   syncFind as syncFindTable,
   syncReceipts as syncReceiptsTable,
@@ -42,7 +41,12 @@ export interface SyncStoreOptions {
   now?: () => string;
   /** The board reads over the same storage: journal and message views. */
   reads: SyncReads;
+  /** How many unacked events one inbox holds. Defaults to `INBOX_UNACKED_MAX`. */
+  inboxUnackedMax?: number;
 }
+
+/** An inbox that holds as many unacked events as it may: the push is refused whole. */
+export type InboxFull = { code: "inbox_full"; key: string; limit: number };
 
 /** Every way a sync-store operation can come back refused, each one typed. */
 export type SyncRefusal =
@@ -53,6 +57,7 @@ export type SyncRefusal =
   | { code: "not_a_target"; detail: string }
   | { code: "wrong_key"; detail: string }
   | { code: "bad_external"; detail: string }
+  | InboxFull
   | { code: "not_found" };
 
 /** A registration as stored and read back: the watch tails, the sync entries, the wake spot. */
@@ -192,6 +197,13 @@ const MATCHED_TYPES: ReadonlySet<string> = new Set([
 const LEASE_MS = 5 * 60 * 1000;
 /** After an error ack, a match or event waits this long before the next pull. */
 const RETRY_MS = 1000;
+
+/**
+ * At most this many unacked events wait in one principal's sync key inbox. A
+ * push past it is refused, so a sync that stopped pulling can't grow the
+ * database without bound; the sender retries once the inbox drains.
+ */
+export const INBOX_UNACKED_MAX = 10_000;
 
 /** How far one consume pass reaches into the journal, at a time. */
 const CONSUME_PAGE = 200;
@@ -390,6 +402,7 @@ export class SyncStore {
   private readonly now: () => string;
   private readonly reads: SyncReads;
   private readonly db: BoardDrizzleDb;
+  private readonly inboxUnackedMax: number;
 
   constructor(
     private readonly storage: Storage,
@@ -397,6 +410,7 @@ export class SyncStore {
   ) {
     this.now = options.now ?? (() => new Date().toISOString());
     this.reads = options.reads;
+    this.inboxUnackedMax = options.inboxUnackedMax ?? INBOX_UNACKED_MAX;
     this.db = createBoardDb(storage);
     initSchema(storage);
   }
@@ -1004,6 +1018,36 @@ export class SyncStore {
     });
   }
 
+  /**
+   * Remembers that a platform message was deleted before the board ever
+   * imported it, so a late or redelivered create for it lands nothing. A
+   * message the board already knows is left as it is. Only a platform thread
+   * the board already holds can remember one: answers whether it was recorded.
+   */
+  recordDeletedOrigin(
+    externalThread: string,
+    externalMessage: string,
+  ): boolean {
+    return this.storage.transactionSync(() => {
+      const boardThread = this.externalThreadOwner(externalThread);
+      if (boardThread === null) return false;
+      this.storage.sql.exec(
+        "INSERT OR IGNORE INTO sync_find (key, thread, message_id) VALUES (?, ?, NULL)",
+        findKey(externalThread, externalMessage),
+        boardThread,
+      );
+      return true;
+    });
+  }
+
+  /** Whether a platform message was deleted before the board imported it. */
+  originDeleted(externalThread: string, externalMessage: string): boolean {
+    return this.storage.transactionSync(() => {
+      const row = this.findRow(findKey(externalThread, externalMessage));
+      return row !== null && row.messageId === null;
+    });
+  }
+
   /** A thread's sync record, as views read it. */
   threadRecord(boardThread: number): SyncThreadRecord | null {
     return this.readThreadRecord(boardThread);
@@ -1114,7 +1158,11 @@ export class SyncStore {
           };
         }
         const copy = this.findRow(findKey(external.thread, external.message));
-        if (copy !== null && copy.messageId !== input.messageId) {
+        if (
+          copy !== null &&
+          copy.messageId !== null &&
+          copy.messageId !== input.messageId
+        ) {
           return {
             ok: false as const,
             refusal: {
@@ -1309,21 +1357,49 @@ export class SyncStore {
   /**
    * Pushes platform events into one principal's sync key inbox, deduplicated
    * by their platform ids: a second push of an id already there lands nothing.
-   * The whole batch lands together or not at all.
+   * The whole batch lands together or not at all, and not at all when its new
+   * events would take the inbox past its unacked cap.
    */
   pushInbox(
     owner: string,
     key: string,
     items: readonly InboxPushItem[],
-  ): { ok: true } | { ok: false; refusal: TooLarge } {
+  ): { ok: true } | { ok: false; refusal: TooLarge | InboxFull } {
     for (const item of items) {
       const tooLarge = guardJsonBytes({ event: item.event, raw: item.raw });
       if (tooLarge !== null) return { ok: false, refusal: tooLarge };
     }
-    commit(this.storage, {
+    const rowId = (item: InboxPushItem): string =>
+      `${owner}\u001f${key}\u001f${item.id}`;
+    const limit = this.inboxUnackedMax;
+    const outcome = commit<InboxFull, null>(this.storage, {
       claim: fenceless,
-      conflict: () => ({ code: "not_found" }) as SyncRefusal,
+      conflict: () => ({ code: "inbox_full", key, limit }),
       apply: (tx) => {
+        const fresh = new Set<string>();
+        for (const item of items) {
+          const id = rowId(item);
+          if (
+            tx.rows("SELECT 1 AS ok FROM inbox_events WHERE id = ?", id)
+              .length === 0
+          )
+            fresh.add(id);
+        }
+        // A push of ids already here lands nothing, so it is never refused.
+        if (fresh.size > 0) {
+          const waiting = tx.rows(
+            "SELECT COUNT(*) AS n FROM (SELECT 1 FROM inbox_events WHERE owner = ? AND key = ? AND acked = 0 LIMIT ?)",
+            owner,
+            key,
+            limit + 1,
+          );
+          if (Number(waiting[0]?.n ?? 0) + fresh.size > limit) {
+            return {
+              ok: false as const,
+              conflict: { code: "inbox_full" as const, key, limit },
+            };
+          }
+        }
         for (const item of items) {
           const thread =
             isRecord(item.event) && typeof item.event.thread === "string"
@@ -1333,7 +1409,7 @@ export class SyncStore {
             `INSERT OR IGNORE INTO inbox_events
                (id, owner, key, dedupe, thread, arrival, event, raw, lease_until, acked, attempt, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?)`,
-            `${owner}\u001f${key}\u001f${item.id}`,
+            rowId(item),
             owner,
             key,
             item.id,
@@ -1347,6 +1423,7 @@ export class SyncStore {
         return { ok: true as const, value: null };
       },
     });
+    if (!outcome.ok) return { ok: false, refusal: outcome.conflict };
     return { ok: true };
   }
 
@@ -1354,6 +1431,8 @@ export class SyncStore {
    * Leases the owning principal's next inbox events: one platform thread's
    * oldest at a time, in order, until each is acked. An event its puller can
    * no longer have is dropped; a lease whose time has passed reads as free.
+   * Lanes are picked from the small columns alone; an event's payload is read
+   * only once it is leased.
    */
   nextInbox(
     owner: string,
@@ -1363,22 +1442,22 @@ export class SyncStore {
     return this.storage.transactionSync(() => {
       const rows = this.storage.sql
         .exec(
-          "SELECT id, thread, arrival, event, raw, lease_until, attempt FROM inbox_events WHERE owner = ? AND key = ? AND acked = 0 ORDER BY arrival",
+          "SELECT id, thread, lease_until, attempt FROM inbox_events WHERE owner = ? AND key = ? AND acked = 0 ORDER BY arrival",
           owner,
           key,
         )
         .toArray();
-      const lanes = new Map<string, SqlRow[]>();
+      // Each lane's head is its oldest unacked event; rows come oldest first,
+      // so the first row seen for a thread is its head, and lanes keep the
+      // order of their heads.
+      const heads = new Map<string, SqlRow>();
       for (const row of rows) {
         const lane = String(row.thread);
-        const held = lanes.get(lane);
-        if (held === undefined) lanes.set(lane, [row]);
-        else held.push(row);
+        if (!heads.has(lane)) heads.set(lane, row);
       }
       const leased: InboxLease[] = [];
-      for (const [lane, rowsInLane] of lanes) {
+      for (const [lane, head] of heads) {
         if (leased.length >= options.limit) break;
-        const head = rowsInLane[0]!;
         const attempt = Number(head.attempt);
         if (liveUntil(head.lease_until ?? null, options.now)) continue;
         if (!options.visible()) {
@@ -1397,13 +1476,20 @@ export class SyncStore {
           String(head.id),
           owner,
         );
+        const payload = this.storage.sql
+          .exec(
+            "SELECT event, raw FROM inbox_events WHERE id = ? AND owner = ?",
+            String(head.id),
+            owner,
+          )
+          .toArray()[0];
         leased.push({
           id: String(head.id),
           thread: lane,
           lease,
           attempt,
-          event: (decodeJson(head.event ?? null) ?? {}) as JsonValue,
-          raw: (decodeJson(head.raw ?? null) ?? null) as JsonValue,
+          event: (decodeJson(payload?.event ?? null) ?? {}) as JsonValue,
+          raw: (decodeJson(payload?.raw ?? null) ?? null) as JsonValue,
         });
       }
       return leased;
@@ -1451,40 +1537,43 @@ export class SyncStore {
     });
   }
 
-  /** The owning principal's raw inbox events, newest first, for debugging sync. */
+  /**
+   * The owning principal's raw inbox events, newest first, for debugging sync.
+   * The channel filter and the limit run in SQL, so a read holds no more
+   * payloads than it answers.
+   */
   listInbox(
     owner: string,
     key: string,
     options: { channel?: string; limit: number },
   ): InboxEntryRow[] {
-    const rows = this.db
-      .select({
-        id: inboxEventsTable.id,
-        event: inboxEventsTable.event,
-        raw: inboxEventsTable.raw,
-        createdAt: inboxEventsTable.createdAt,
-      })
-      .from(inboxEventsTable)
-      .where(
-        and(eq(inboxEventsTable.owner, owner), eq(inboxEventsTable.key, key)),
+    const filtered = options.channel !== undefined;
+    const bindings: SqlValue[] = [owner, key];
+    if (options.channel !== undefined) bindings.push(options.channel);
+    bindings.push(options.limit);
+    const rows = this.storage.sql
+      .exec(
+        `SELECT id, event, raw, created_at FROM inbox_events
+         WHERE owner = ? AND key = ?${
+           filtered
+             ? " AND CASE WHEN json_valid(event) THEN COALESCE(json_extract(event, '$.channel'), '') END = ?"
+             : ""
+         }
+         ORDER BY arrival DESC LIMIT ?`,
+        ...bindings,
       )
-      .orderBy(desc(inboxEventsTable.arrival))
-      .all();
+      .toArray();
     const out: InboxEntryRow[] = [];
     for (const row of rows) {
-      const event = decodeJson(row.event);
+      const event = decodeJson(row.event ?? null);
       if (!isRecord(event)) continue;
-      const channel = typeof event.channel === "string" ? event.channel : "";
-      if (options.channel !== undefined && channel !== options.channel)
-        continue;
       out.push({
-        id: row.id,
-        channel,
-        createdAt: row.createdAt,
+        id: String(row.id),
+        channel: typeof event.channel === "string" ? event.channel : "",
+        createdAt: String(row.created_at),
         event: event as JsonValue,
-        raw: (decodeJson(row.raw) ?? null) as JsonValue,
+        raw: (decodeJson(row.raw ?? null) ?? null) as JsonValue,
       });
-      if (out.length >= options.limit) break;
     }
     return out;
   }

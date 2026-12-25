@@ -26,6 +26,12 @@ export function isAuthorLabel(name: string): boolean {
  */
 export const OWN_LABEL_NAMESPACE = "bc";
 
+/**
+ * The most caller-writable labels one message carries. Board's own `board.*`
+ * state labels and the backend's namespace sit outside the count.
+ */
+export const LABELS_MAX = 64;
+
 export interface LabelsApi {
   readonly namespace: string;
   /** Whether a stored label name belongs to this backend's own namespace. */
@@ -34,6 +40,8 @@ export interface LabelsApi {
   guardCallerLabel(name: string): LabelRefusal | null;
   /** Every caller label name in a caller-supplied label map. */
   guardCallerLabels(labels: BoardLabels): LabelGuardResult;
+  /** How many of a map's names count toward `LABELS_MAX`: the caller-writable ones. */
+  countCallerLabels(labels: BoardLabels): number;
   /** Caller labels → the stored map: bare labels carry `""`. */
   toStoredLabels(labels: BoardLabels): BoardLabels;
   /** The stored map → caller-visible labels: our own filtered, everything else mapped. */
@@ -67,6 +75,13 @@ export function createLabels(options?: { namespace?: string }): LabelsApi {
     return { ok: true };
   };
 
+  const countCallerLabels = (labels: BoardLabels): number => {
+    let count = 0;
+    for (const name of Object.keys(labels))
+      if (guardCallerLabel(name) === null) count += 1;
+    return count;
+  };
+
   const toStoredLabels = (labels: BoardLabels): BoardLabels => {
     const stored: BoardLabels = {};
     for (const name of Object.keys(labels).sort()) {
@@ -90,6 +105,7 @@ export function createLabels(options?: { namespace?: string }): LabelsApi {
     isOwnLabel,
     guardCallerLabel,
     guardCallerLabels,
+    countCallerLabels,
     toStoredLabels,
     fromStoredLabels,
   };

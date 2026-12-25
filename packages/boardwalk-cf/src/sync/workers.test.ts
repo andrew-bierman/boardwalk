@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { board } from "@vercel/board";
 import { createBackend } from "../backend.ts";
+import { INBOX_UNACKED_MAX } from "../store/sync-store.ts";
 import { computeHmacSha256Hex } from "./crypto.ts";
 import {
   createGitHubWebhookHandler,
@@ -388,6 +389,289 @@ describe("createGitHubWebhookHandler", () => {
     expect(oooThread.message.text).toBe("First comment arrived early");
     expect(oooThread.replies).toHaveLength(1);
     expect(oooThread.replies[0]?.text).toContain("Issue description");
+
+    // A retitle edits the lifecycle reply, never the comment that is the thread's root
+    const oooEdited = await handler(
+      await signedGitHubRequest(
+        "https://worker.test/webhooks/github",
+        secret,
+        "issues",
+        {
+          action: "edited",
+          repository: { full_name: "acme/app" },
+          issue: {
+            number: 99,
+            title: "Out of order, retitled",
+            body: "Issue description",
+            html_url: "https://github.com/acme/app/issues/99",
+            state: "open",
+            user: { id: 101, login: "alice" },
+          },
+          sender: { id: 101, login: "alice" },
+        },
+      ),
+    );
+    expect(oooEdited.status).toBe(200);
+    const retitled = await team.thread(oooRootId);
+    expect(retitled.message.text).toBe("First comment arrived early");
+    expect(retitled.replies).toHaveLength(1);
+    expect(retitled.replies[0]?.text).toContain("Out of order, retitled");
+  });
+
+  test("keeps events of a long sync key distinct, and answers a full inbox with a retryable 503", async () => {
+    const team = makeBoard();
+    const longKey = `gh-${"k".repeat(257)}`;
+    expect(longKey).toHaveLength(260);
+    const handler = createGitHubWebhookHandler({
+      secret,
+      board: team,
+      syncKey: longKey,
+    });
+    const comment = (id: number, body: string) => ({
+      action: "created",
+      repository: { full_name: "acme/app" },
+      issue: { number: 5, title: "Long key" },
+      comment: { id, body, user: { id: 202, login: "bob" } },
+    });
+    const send = async (payload: unknown): Promise<Response> =>
+      handler(
+        await signedGitHubRequest(
+          "https://worker.test/webhooks/github",
+          secret,
+          "issue_comment",
+          payload,
+        ),
+      );
+
+    const first = await send(comment(1, "first"));
+    const second = await send(comment(2, "second"));
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    const firstId = ((await first.json()) as { eventId: string }).eventId;
+    const secondId = ((await second.json()) as { eventId: string }).eventId;
+    expect(firstId).toHaveLength(300);
+    expect(secondId).toHaveLength(300);
+    expect(firstId).not.toBe(secondId);
+    // A redelivery of the first still deduplicates.
+    const again = await send(comment(1, "first"));
+    expect(((await again.json()) as { eventId: string }).eventId).toBe(firstId);
+    expect(await team.sourceEvents(longKey)).toHaveLength(2);
+
+    // Fill the inbox to its cap through the board, then deliver one more.
+    const filler = (n: number) => ({
+      id: `fill-${n}`,
+      event: {
+        kind: "deleted" as const,
+        channel: `${longKey}:acme/app`,
+        thread: `${longKey}:acme/app#${n}`,
+        subthread: null,
+        message: `comment:${n}`,
+      },
+      raw: null,
+    });
+    const total = INBOX_UNACKED_MAX - 2;
+    for (let at = 0; at < total; at += 50) {
+      await team.inboxPush(
+        longKey,
+        Array.from({ length: Math.min(50, total - at) }, (_, i) =>
+          filler(at + i),
+        ),
+      );
+    }
+    const refused = await send(comment(3, "third"));
+    expect(refused.status).toBe(503);
+    expect(refused.headers.get("retry-after")).toBe("60");
+    expect(await refused.json()).toEqual({ ok: false, error: "inbox_full" });
+    // What already landed is still accepted as a duplicate.
+    expect((await send(comment(2, "second"))).status).toBe(200);
+  }, 60_000);
+
+  test("skips stale and repeated edits by the provider's update time, and never resurrects a comment deleted before it arrived", async () => {
+    const team = makeBoard();
+    const handler = createGitHubWebhookHandler({
+      secret,
+      board: team,
+      syncKey: "gh",
+      channelForRepo: { "acme/app": "prs" },
+      mode: "import",
+    });
+    const send = async (event: string, payload: unknown): Promise<Response> =>
+      handler(
+        await signedGitHubRequest(
+          "https://worker.test/webhooks/github",
+          secret,
+          event,
+          payload,
+        ),
+      );
+    const issue = (action: string, state: string, updated_at: string) => ({
+      action,
+      repository: { full_name: "acme/app" },
+      issue: {
+        number: 7,
+        title: "Ordering",
+        body: "Body",
+        html_url: "https://github.com/acme/app/issues/7",
+        state,
+        updated_at,
+        user: { id: 101, login: "alice" },
+      },
+      sender: { id: 101, login: "alice" },
+    });
+    const comment = (action: string, body: string, updated_at?: string) => ({
+      action,
+      repository: { full_name: "acme/app" },
+      issue: { number: 7, title: "Ordering" },
+      comment: {
+        id: 31,
+        body,
+        ...(updated_at !== undefined ? { updated_at } : {}),
+        user: { id: 202, login: "bob" },
+      },
+    });
+
+    const opened = await send(
+      "issues",
+      issue("opened", "open", "2026-03-01T10:00:00Z"),
+    );
+    const rootId = ((await opened.json()) as { messageId: string }).messageId;
+    const created = await send("issue_comment", comment("created", "v0"));
+    const commentId = ((await created.json()) as { messageId: string })
+      .messageId;
+    const commentText = async (): Promise<string | undefined> =>
+      (await team.thread(rootId)).replies.find((r) => r.id === commentId)?.text;
+
+    const olderEdit = comment("edited", "v1", "2026-03-01T10:05:00Z");
+    expect((await send("issue_comment", olderEdit)).status).toBe(200);
+    expect(await commentText()).toBe("v1");
+    expect(
+      (
+        await send(
+          "issue_comment",
+          comment("edited", "v2", "2026-03-01T10:09:00Z"),
+        )
+      ).status,
+    ).toBe(200);
+    expect(await commentText()).toBe("v2");
+
+    // The older signed edit, redelivered, no longer reverts the newer text.
+    const replayed = await send("issue_comment", olderEdit);
+    expect(replayed.status).toBe(200);
+    expect(await commentText()).toBe("v2");
+    // An edit from the same second with different text still applies.
+    await send(
+      "issue_comment",
+      comment("edited", "v3", "2026-03-01T10:09:00Z"),
+    );
+    expect(await commentText()).toBe("v3");
+    // An edit that carries no time applies as it always did.
+    await send("issue_comment", comment("edited", "v4"));
+    expect(await commentText()).toBe("v4");
+    const marked = (await team.thread(rootId)).replies.find(
+      (r) => r.id === commentId,
+    );
+    expect(marked?.labels["github.updated_at"]).toBe("2026-03-01T10:09:00Z");
+
+    // Lifecycle labels follow the newest event, whatever order they arrive in.
+    await send("issues", issue("closed", "closed", "2026-03-01T11:00:00Z"));
+    await send("issues", issue("reopened", "open", "2026-03-01T10:30:00Z"));
+    const settled = await team.thread(rootId);
+    expect(settled.message.labels["github.state"]).toBe("closed");
+    expect(settled.message.labels["github.lifecycle_updated_at"]).toBe(
+      "2026-03-01T11:00:00Z",
+    );
+    // The late event still leaves its line in the thread's history.
+    expect(
+      settled.replies.some((r) => r.text.includes("#7 reopened by @alice")),
+    ).toBe(true);
+
+    // A delete that outruns its comment's create keeps the comment off the board.
+    const gone = {
+      action: "deleted",
+      repository: { full_name: "acme/app" },
+      issue: { number: 7, title: "Ordering" },
+      comment: { id: 44, body: "never seen", user: { id: 202, login: "bob" } },
+    };
+    const deleted = await send("issue_comment", gone);
+    expect(
+      ((await deleted.json()) as { messageId: unknown }).messageId,
+    ).toBeNull();
+    const late = await send("issue_comment", { ...gone, action: "created" });
+    expect(late.status).toBe(200);
+    expect(
+      ((await late.json()) as { messageId: unknown }).messageId,
+    ).toBeNull();
+    expect(
+      (await team.thread(rootId)).replies.some((r) => r.text === "never seen"),
+    ).toBe(false);
+  });
+
+  test("still applies a provider edit to a message whose labels are full", async () => {
+    const team = makeBoard();
+    const handler = createGitHubWebhookHandler({
+      secret,
+      board: team,
+      syncKey: "gh",
+      channelForRepo: { "acme/app": "prs" },
+      mode: "import",
+    });
+    const send = async (event: string, payload: unknown): Promise<Response> =>
+      handler(
+        await signedGitHubRequest(
+          "https://worker.test/webhooks/github",
+          secret,
+          event,
+          payload,
+        ),
+      );
+    const comment = (action: string, body: string, updated_at?: string) => ({
+      action,
+      repository: { full_name: "acme/app" },
+      issue: { number: 9, title: "Full labels" },
+      comment: {
+        id: 51,
+        body,
+        ...(updated_at !== undefined ? { updated_at } : {}),
+        user: { id: 202, login: "bob" },
+      },
+    });
+    const opened = await send("issues", {
+      action: "opened",
+      repository: { full_name: "acme/app" },
+      issue: {
+        number: 9,
+        title: "Full labels",
+        body: "Body",
+        html_url: "https://github.com/acme/app/issues/9",
+        state: "open",
+        user: { id: 101, login: "alice" },
+      },
+      sender: { id: 101, login: "alice" },
+    });
+    const rootId = ((await opened.json()) as { messageId: string }).messageId;
+    const created = await send("issue_comment", comment("created", "v0"));
+    const commentId = ((await created.json()) as { messageId: string })
+      .messageId;
+    const read = async () =>
+      (await team.thread(rootId)).replies.find((r) => r.id === commentId);
+
+    const fill: Record<string, string> = {};
+    const held = Object.keys((await read())?.labels ?? {}).length;
+    for (let i = 0; held + i < 64; i++) fill[`fill${i}`] = "x";
+    await team.label(commentId, { set: fill });
+    // The message has no room left for the ordering mark.
+    await expect(
+      team.label(commentId, { set: { "github.updated_at": "x" } }),
+    ).rejects.toMatchObject({ status: 400, code: "too_many_labels" });
+
+    const edited = await send(
+      "issue_comment",
+      comment("edited", "v1", "2026-03-01T10:05:00Z"),
+    );
+    expect(edited.status).toBe(200);
+    const after = await read();
+    expect(after?.text).toBe("v1");
+    expect(after?.labels["github.updated_at"]).toBeUndefined();
   });
 });
 
@@ -913,6 +1197,92 @@ describe("createLinearWebhookHandler", () => {
     );
     expect(removeIssue.status).toBe(200);
     expect((await team.thread(issueJson.messageId)).message.deleted).toBe(true);
+  });
+
+  test("an Issue removed before it was imported still opens its thread later, while a comment deleted before its create stays off", async () => {
+    const team = makeBoard();
+    const handler = createLinearWebhookHandler({
+      secret,
+      board: team,
+      syncKey: "linear",
+      channelForTeam: { ENG: "linear-eng" },
+      mode: "import",
+      now: () => nowMs,
+    });
+    let sent = 0;
+    const send = async (
+      payload: Record<string, unknown>,
+    ): Promise<{ status: number; messageId: string | null }> => {
+      const res = await handler(
+        await signedLinearRequest(
+          "https://worker.test/webhooks/linear",
+          secret,
+          { webhookTimestamp: nowMs + sent++, ...payload },
+        ),
+      );
+      const json = (await res.json()) as { messageId?: string | null };
+      return { status: res.status, messageId: json.messageId ?? null };
+    };
+    const issue = (action: string, id: string) => ({
+      type: "Issue",
+      action,
+      actor: { id: "usr_1", name: "Ada Lovelace" },
+      data: {
+        id,
+        identifier: `ENG-${id}`,
+        title: `Issue ${id}`,
+        team: { key: "ENG" },
+        state: { name: "Todo" },
+      },
+    });
+    const comment = (action: string, id: string, issueId: string) => ({
+      type: "Comment",
+      action,
+      actor: { id: "usr_2", name: "Grace Hopper" },
+      data: {
+        id,
+        body: `comment ${id}`,
+        issueId,
+        issue: { id: issueId, team: { key: "ENG" } },
+      },
+    });
+
+    // Removed before the board ever saw it, then restored: the next lifecycle
+    // event opens the thread.
+    const removed = await send(issue("remove", "iss_gone"));
+    expect(removed.status).toBe(200);
+    expect(removed.messageId).toBeNull();
+    const restored = await send(issue("create", "iss_gone"));
+    expect(restored.messageId).toBeTruthy();
+    expect((await team.thread(restored.messageId!)).message.text).toContain(
+      "Issue iss_gone",
+    );
+
+    // A comment opened the thread first, then the issue was removed and
+    // restored: its lifecycle root still lands, as a reply.
+    const first = await send(comment("create", "cmt_first", "iss_late"));
+    expect(first.messageId).toBeTruthy();
+    expect((await send(issue("remove", "iss_late"))).messageId).toBeNull();
+    const root = await send(issue("create", "iss_late"));
+    expect(root.messageId).toBeTruthy();
+    expect(
+      (await team.thread(first.messageId!)).replies.some((r) =>
+        r.text.includes("Issue iss_late"),
+      ),
+    ).toBe(true);
+
+    // A comment deleted before its create arrived stays off the board.
+    expect(
+      (await send(comment("remove", "cmt_early", "iss_gone"))).messageId,
+    ).toBeNull();
+    const late = await send(comment("create", "cmt_early", "iss_gone"));
+    expect(late.status).toBe(200);
+    expect(late.messageId).toBeNull();
+    expect(
+      (await team.thread(restored.messageId!)).replies.some(
+        (r) => r.text === "comment cmt_early",
+      ),
+    ).toBe(false);
   });
 });
 

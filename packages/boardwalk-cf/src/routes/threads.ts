@@ -36,6 +36,7 @@ import {
 } from "../model/cursors.ts";
 import {
   AUTHOR_LABEL_PREFIX,
+  LABELS_MAX,
   createLabels,
   isAuthorLabel,
 } from "../model/labels.ts";
@@ -55,7 +56,7 @@ import {
 } from "../model/messages.ts";
 import type { AuthorBlob, LabelRefusal, StoreRefusal } from "../model/types.ts";
 import type { Tx } from "../store/commit.ts";
-import type { BoardStore } from "../store/store.ts";
+import type { BoardStore, LimitRefusal } from "../store/store.ts";
 
 /** The backend's own version, as discovery answers it. */
 const VERSION = "0.1.0";
@@ -193,9 +194,23 @@ function labelRefusal(refusal: LabelRefusal): HttpError {
   );
 }
 
+function tooManyLabels(): HttpError {
+  return badRequest(
+    `a message carries ${LABELS_MAX} labels at most`,
+    "too_many_labels",
+  );
+}
+
 /** Every typed refusal the store answers, as the protocol's exact error. */
-function refusalToError(refusal: StoreRefusal): HttpError {
+function refusalToError(refusal: StoreRefusal | LimitRefusal): HttpError {
   switch (refusal.code) {
+    case "too_many_labels":
+      return tooManyLabels();
+    case "too_many_reactions":
+      return badRequest(
+        `a message carries ${refusal.limit} different reactions at most`,
+        "too_many_reactions",
+      );
     case "not_found":
       return messageNotFound("that id");
     case "invalid_cursor":
@@ -1003,6 +1018,9 @@ export function createThreadsRoutes(
       }
       const guarded = labelApi.guardCallerLabels(input.labels ?? {});
       if (!guarded.ok) throw labelRefusal(guarded.error);
+      if (Object.keys(input.labels ?? {}).length > LABELS_MAX) {
+        throw tooManyLabels();
+      }
       const author = authorOf(identity, caller);
 
       // A reply lands in its root's thread, after the thread's newest message
@@ -1037,7 +1055,9 @@ export function createThreadsRoutes(
         const place = {
           channel,
           re: rootId,
-          replyTo: input.re === rootId ? null : input.re,
+          // The resolved target's own id, never the raw ref: a retry compares
+          // against what the store wrote.
+          replyTo: target.id === rootId ? null : target.id,
         };
         ensureClientId(caller, input.id, identity.principalId);
         if (input.id !== undefined) {
@@ -1152,6 +1172,7 @@ export function createThreadsRoutes(
         remove: input.remove ?? false,
         actor: identity.actorId,
         by: authorOf(identity, caller).by,
+        capped: true,
       });
       if (!written.ok) throw refusalToError(written.refusal);
       return { ok: true };
@@ -1165,6 +1186,12 @@ export function createThreadsRoutes(
         throw badRequest(
           `a label write checks ${LABEL_CONDITIONS_MAX} labels at most`,
         );
+      }
+      if (
+        Object.keys(input.set ?? {}).length > LABELS_MAX ||
+        (input.unset?.length ?? 0) > LABELS_MAX
+      ) {
+        throw tooManyLabels();
       }
       const entry = readableMessage(identity, input.id);
       ensurePermission(identity, "label", entry.channel);
@@ -1185,6 +1212,7 @@ export function createThreadsRoutes(
         if: input.if,
         actor: identity.actorId,
         by: authorOf(identity, caller).by,
+        capped: true,
       });
       if (!written.ok) throw refusalToError(written.refusal);
       return { ok: true };

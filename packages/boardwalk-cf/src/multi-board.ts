@@ -4,7 +4,10 @@ import {
   ADMIN_CONTROL_BYTES_MAX,
   ADMIN_IMPORT_BYTES_MAX,
 } from "./admin/admin.ts";
-import { createLayeredAuthenticator } from "./auth/layered.ts";
+import {
+  createLayeredAuthenticator,
+  type AuthenticatedPrincipal,
+} from "./auth/layered.ts";
 import { cf, type CfBinding, type CfTransport } from "./cf.ts";
 import type { UploadTicketAnswer } from "./do/core.ts";
 import {
@@ -26,7 +29,6 @@ import {
   dataKey,
   R2BlobStore,
   readAllBytes,
-  sha256Hex,
   type BlobStore,
   type R2BucketLike,
 } from "./storage/blob.ts";
@@ -75,6 +77,8 @@ export interface MultiBoardHandlerOptions {
   transportFor?: (name: string) => CfTransport;
   /** Override per-board BlobStore (used by in-process tests; omitted wraps `env.BOARD_BLOBS`). */
   blobsFor?: (name: string) => BlobStore;
+  /** Override the DO storage purge a board delete runs (used by in-process tests; omitted uses real DO stub fetch). */
+  purgeFor?: (name: string) => () => Promise<Response>;
   /** Override DO admin endpoint handler (used by in-process tests; omitted uses real DO stub fetch). */
   adminFor?: (name: string) => (request: Request) => Promise<Response>;
   /** Override upload ticket verification against the board DO (used by in-process tests). */
@@ -92,7 +96,10 @@ export interface MultiBoardHandlerOptions {
 const DEFAULT_BOARD_NAME = "general";
 const BOARDS_ITEM_ROUTE = /^\/boards\/([^/]+)(\/.*)?$/;
 const DIRECT_UPLOAD_ROUTE = /^\/uploads\/([A-Za-z0-9_][A-Za-z0-9_-]{0,127})$/;
-const BEARER_HEADER_PATTERN = /^bearer\s+\S/i;
+/** The principal the layered authenticator returns for a verified `BOARD_TOKEN` bearer. */
+const OPERATOR_PRINCIPAL_ID = "vercel:user:operator";
+/** Principal id prefix of a Cloudflare Access service token, which no browser session carries. */
+const ACCESS_SERVICE_PRINCIPAL_PREFIX = "cf-access:service:";
 const ADMIN_SECURITY_HEADERS = {
   "cache-control": "no-store",
   "x-content-type-options": "nosniff",
@@ -126,18 +133,41 @@ function isSameOriginAdminRequest(request: Request): boolean {
   return parsedOrigin.origin === new URL(request.url).origin;
 }
 
+function isNarrowedRequest(request: Request): boolean {
+  return (
+    request.headers.get("x-board-can") !== null ||
+    request.headers.get("x-board-scope") !== null
+  );
+}
+
+/**
+ * Whether the request was authenticated by something a browser attaches on its own.
+ * The operator bearer and Access service tokens are credentials a client has to add
+ * to the request itself, so a cross-site page cannot ride on them. Every other Access
+ * principal is a person's session, which reaches the Worker as a cookie (the Access
+ * edge also copies it into `cf-access-jwt-assertion`, so that header proves nothing
+ * about how the browser was asked to send the request).
+ */
+function isBrowserSessionPrincipal(principal: AuthenticatedPrincipal): boolean {
+  return (
+    principal.id !== OPERATOR_PRINCIPAL_ID &&
+    !principal.id.startsWith(ACCESS_SERVICE_PRINCIPAL_PREFIX)
+  );
+}
+
 /**
  * Enforces admin-only pre-flight protections before touching D1 or DO storage:
  * - Refuses narrowed `x-board-can` and legacy `x-board-scope` headers (`403`).
- * - Refuses cross-origin non-GET/HEAD mutations for non-Bearer (cookie / Access)
- *   callers unless `sec-fetch-site` (when present) is `same-origin` AND `origin`
- *   matches the request origin (`403`).
+ * - Refuses non-GET/HEAD mutations from a browser-session principal unless
+ *   `sec-fetch-site` (when present) is `same-origin` AND `origin` matches the
+ *   request origin (`403`). The decision follows the principal that actually
+ *   authenticated, never the mere presence of an `Authorization` header.
  */
-function checkAdminRequestGuards(request: Request): Response | null {
-  if (
-    request.headers.get("x-board-can") !== null ||
-    request.headers.get("x-board-scope") !== null
-  ) {
+function checkAdminRequestGuards(
+  request: Request,
+  principal: AuthenticatedPrincipal,
+): Response | null {
+  if (isNarrowedRequest(request)) {
     return adminErrorResponse(
       403,
       "forbidden",
@@ -145,22 +175,17 @@ function checkAdminRequestGuards(request: Request): Response | null {
     );
   }
   const reading = request.method === "GET" || request.method === "HEAD";
-  if (!reading) {
-    const hasBearer = BEARER_HEADER_PATTERN.test(
-      request.headers.get("authorization")?.trim() ?? "",
-    );
-    if (!hasBearer) {
-      const fetchSite = request.headers.get("sec-fetch-site");
-      if (
-        (fetchSite !== null && fetchSite !== "same-origin") ||
-        !isSameOriginAdminRequest(request)
-      ) {
-        return adminErrorResponse(
-          403,
-          "forbidden",
-          "cookie-authenticated admin mutations require same-origin",
-        );
-      }
+  if (!reading && isBrowserSessionPrincipal(principal)) {
+    const fetchSite = request.headers.get("sec-fetch-site");
+    if (
+      (fetchSite !== null && fetchSite !== "same-origin") ||
+      !isSameOriginAdminRequest(request)
+    ) {
+      return adminErrorResponse(
+        403,
+        "forbidden",
+        "cookie-authenticated admin mutations require same-origin",
+      );
     }
   }
   return null;
@@ -193,12 +218,12 @@ function jsonError(error: unknown): Response {
           ...(error.hint !== undefined ? { hint: error.hint } : {}),
         },
       },
-      { status: error.status },
+      { status: error.status, headers: ADMIN_SECURITY_HEADERS },
     );
   }
   return Response.json(
     { error: { code: "internal", message: "internal error" } },
-    { status: 500 },
+    { status: 500, headers: ADMIN_SECURITY_HEADERS },
   );
 }
 
@@ -254,9 +279,33 @@ function withBoardUrl(
 async function readJsonBody(
   request: Request,
 ): Promise<Record<string, unknown>> {
+  const tooLarge = (): HttpError =>
+    new HttpError(
+      413,
+      "too_large",
+      `request body exceeds ${ADMIN_CONTROL_BYTES_MAX} byte limit`,
+    );
+  const rawLength = request.headers.get("content-length");
+  if (
+    rawLength !== null &&
+    /^\d+$/.test(rawLength) &&
+    Number(rawLength) > ADMIN_CONTROL_BYTES_MAX
+  ) {
+    throw tooLarge();
+  }
   let body: unknown;
+  let bytes: Uint8Array;
   try {
-    body = await request.json();
+    bytes =
+      request.body === null
+        ? new Uint8Array(0)
+        : await readAllBytes(request.body, ADMIN_CONTROL_BYTES_MAX);
+  } catch (error) {
+    if (error instanceof BlobSizeError) throw tooLarge();
+    throw new HttpError(400, "invalid_request", "failed to read request body");
+  }
+  try {
+    body = JSON.parse(new TextDecoder().decode(bytes));
   } catch {
     throw new HttpError(
       400,
@@ -433,44 +482,43 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         { status: verified.status },
       );
     }
+    // A body of unknown length would have to be buffered whole to be checked against
+    // the ticket, so the declared length is required and the body is only ever streamed.
     const contentLengthHeader = request.headers.get("content-length");
-    let hasExactLength = false;
-    if (contentLengthHeader !== null) {
-      if (!/^\d+$/.test(contentLengthHeader)) {
-        return Response.json(
-          {
-            error: {
-              code: "invalid_request",
-              message: "invalid content-length header",
-            },
+    if (contentLengthHeader === null || !/^\d+$/.test(contentLengthHeader)) {
+      return Response.json(
+        {
+          error: {
+            code: "length_required",
+            message:
+              "direct uploads require a content-length header matching the ticket size",
           },
-          { status: 400 },
-        );
-      }
-      const declared = Number(contentLengthHeader);
-      if (declared > DIRECT_UPLOAD_BYTES_MAX) {
-        return Response.json(
-          {
-            error: {
-              code: "too_large",
-              message: `direct uploads are at most ${DIRECT_UPLOAD_BYTES_MAX / 1024 / 1024} MB`,
-            },
+        },
+        { status: 411 },
+      );
+    }
+    const declared = Number(contentLengthHeader);
+    if (declared > DIRECT_UPLOAD_BYTES_MAX) {
+      return Response.json(
+        {
+          error: {
+            code: "too_large",
+            message: `direct uploads are at most ${DIRECT_UPLOAD_BYTES_MAX / 1024 / 1024} MB`,
           },
-          { status: 413 },
-        );
-      }
-      if (declared !== verified.size) {
-        return Response.json(
-          {
-            error: {
-              code: "size_mismatch",
-              message: `expected ${verified.size} bytes for ${verified.id}, got content-length ${declared}`,
-            },
+        },
+        { status: 413 },
+      );
+    }
+    if (declared !== verified.size) {
+      return Response.json(
+        {
+          error: {
+            code: "size_mismatch",
+            message: `expected ${verified.size} bytes for ${verified.id}, got content-length ${declared}`,
           },
-          { status: 400 },
-        );
-      }
-      hasExactLength = true;
+        },
+        { status: 400 },
+      );
     }
     if (request.body === null) {
       return Response.json(
@@ -484,60 +532,14 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
       exactBytes: verified.size,
       ...(verified.sha256 !== null ? { sha256: verified.sha256 } : {}),
     };
-    if (hasExactLength) {
-      // Stream directly to R2 / BlobStore when Content-Length matches the ticket,
-      // and verify the actual stored size + sha256, deleting on any mismatch.
-      let written: { size: number };
-      try {
-        written = await blobStore.put(
-          key,
-          request.body,
-          verified.type,
-          putOpts,
-        );
-      } catch (error) {
-        await blobStore.delete(key).catch(() => {});
-        if (error instanceof BlobSizeError) {
-          return Response.json(
-            {
-              error: {
-                code: "size_mismatch",
-                message: `upload exceeded declared size ${verified.size} bytes`,
-              },
-            },
-            { status: 400 },
-          );
-        }
-        if (error instanceof BlobChecksumError) {
-          return Response.json(
-            {
-              error: {
-                code: "sha256_mismatch",
-                message: `uploaded bytes do not match declared sha256 for ${verified.id}`,
-              },
-            },
-            { status: 400 },
-          );
-        }
-        throw error;
-      }
-      if (written.size !== verified.size) {
-        await blobStore.delete(key).catch(() => {});
-        return Response.json(
-          {
-            error: {
-              code: "size_mismatch",
-              message: `expected ${verified.size} bytes for ${verified.id}, got ${written.size}`,
-            },
-          },
-          { status: 400 },
-        );
-      }
-    } else {
-      let bytes: Uint8Array;
-      try {
-        bytes = await readAllBytes(request.body, verified.size);
-      } catch {
+    // Stream directly to R2 / BlobStore when Content-Length matches the ticket,
+    // and verify the actual stored size + sha256, deleting on any mismatch.
+    let written: { size: number };
+    try {
+      written = await blobStore.put(key, request.body, verified.type, putOpts);
+    } catch (error) {
+      await blobStore.delete(key).catch(() => {});
+      if (error instanceof BlobSizeError) {
         return Response.json(
           {
             error: {
@@ -548,60 +550,30 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
           { status: 400 },
         );
       }
-      if (bytes.byteLength !== verified.size) {
+      if (error instanceof BlobChecksumError) {
         return Response.json(
           {
             error: {
-              code: "size_mismatch",
-              message: `expected ${verified.size} bytes for ${verified.id}, got ${bytes.byteLength}`,
+              code: "sha256_mismatch",
+              message: `uploaded bytes do not match declared sha256 for ${verified.id}`,
             },
           },
           { status: 400 },
         );
       }
-      if (verified.sha256 !== null) {
-        const actualSha = await sha256Hex(bytes);
-        if (actualSha !== verified.sha256) {
-          return Response.json(
-            {
-              error: {
-                code: "sha256_mismatch",
-                message: `uploaded bytes do not match declared sha256 for ${verified.id}`,
-              },
-            },
-            { status: 400 },
-          );
-        }
-      }
-      try {
-        const written = await blobStore.put(key, bytes, verified.type, putOpts);
-        if (written.size !== verified.size) {
-          await blobStore.delete(key).catch(() => {});
-          return Response.json(
-            {
-              error: {
-                code: "size_mismatch",
-                message: `expected ${verified.size} bytes for ${verified.id}, got ${written.size}`,
-              },
-            },
-            { status: 400 },
-          );
-        }
-      } catch (error) {
-        await blobStore.delete(key).catch(() => {});
-        if (error instanceof BlobChecksumError) {
-          return Response.json(
-            {
-              error: {
-                code: "sha256_mismatch",
-                message: `uploaded bytes do not match declared sha256 for ${verified.id}`,
-              },
-            },
-            { status: 400 },
-          );
-        }
-        throw error;
-      }
+      throw error;
+    }
+    if (written.size !== verified.size) {
+      await blobStore.delete(key).catch(() => {});
+      return Response.json(
+        {
+          error: {
+            code: "size_mismatch",
+            message: `expected ${verified.size} bytes for ${verified.id}, got ${written.size}`,
+          },
+        },
+        { status: 400 },
+      );
     }
     return Response.json({ ok: true, id: verified.id, size: verified.size });
   };
@@ -725,6 +697,21 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         return result instanceof Response ? result : null;
       };
 
+      /** Authenticates, then applies the admin request guards to the verified principal. */
+      const requireGuardedAuth = async (): Promise<
+        | { ok: true; principal: AuthenticatedPrincipal }
+        | { ok: false; response: Response }
+      > => {
+        const result = await authenticate({
+          audience: baseUrl,
+          headers: request.headers,
+        });
+        if (result instanceof Response) return { ok: false, response: result };
+        const guardDenied = checkAdminRequestGuards(request, result);
+        if (guardDenied !== null) return { ok: false, response: guardDenied };
+        return { ok: true, principal: result };
+      };
+
       const authorizeAdmin = async (
         doName: string,
         boardUrl: string,
@@ -738,7 +725,7 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         if (authResult instanceof Response) {
           return { ok: false, response: authResult };
         }
-        const guardDenied = checkAdminRequestGuards(request);
+        const guardDenied = checkAdminRequestGuards(request, authResult);
         if (guardDenied !== null) {
           return { ok: false, response: guardDenied };
         }
@@ -865,13 +852,52 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         return { ok: true, actor };
       };
 
+      /**
+       * Authorizes a directory route for a principal that already passed the admin
+       * request guards. The un-narrowed operator bearer is the deployment owner's
+       * credential and is admitted without consulting grants, so no board's grant set
+       * can lock the owner out of listing, creating, retitling, or deleting boards.
+       * Everyone else needs `manage` on the named board.
+       */
+      const authorizeDirectory = async (
+        principal: AuthenticatedPrincipal,
+        doName: string,
+        boardUrl: string,
+      ): Promise<Response | null> => {
+        if (principal.id === OPERATOR_PRINCIPAL_ID) return null;
+        const authz = await authorizeAdmin(doName, boardUrl);
+        return authz.ok ? null : authz.response;
+      };
+
+      /** Whether the caller may see the directory, by the rule `GET /boards` applies. */
+      const mayListDirectory = async (
+        principal: AuthenticatedPrincipal,
+      ): Promise<boolean> => {
+        if (isNarrowedRequest(request)) return false;
+        const denied = await authorizeDirectory(
+          principal,
+          resolveBoardName(env.BOARD_NAME),
+          baseUrl,
+        );
+        if (denied === null) return true;
+        await denied.body?.cancel().catch(() => {});
+        return false;
+      };
+
       const pathname = parsed.pathname;
 
       // 1. Directory collection endpoints: GET /boards, POST /boards
+      // The directory spans every board, so listing and creating need `manage` on the root board.
       if (pathname === "/boards" || pathname === "/boards/") {
-        const denied = await requireAuth();
-        if (denied) return denied;
+        const guarded = await requireGuardedAuth();
+        if (!guarded.ok) return guarded.response;
         if (!env.BOARDS_DB) return directoryNotConfigured();
+        const directoryDenied = await authorizeDirectory(
+          guarded.principal,
+          resolveBoardName(env.BOARD_NAME),
+          baseUrl,
+        );
+        if (directoryDenied !== null) return directoryDenied;
         const directory = createBoardDirectory(env.BOARDS_DB, {
           now: options.now
             ? () => new Date(options.now!()).toISOString()
@@ -936,13 +962,14 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         const rest = boardMatch[2] ?? "";
         const isRootOfBoard = rest === "" || rest === "/";
 
-        // PATCH /boards/:slug and DELETE /boards/:slug manage the D1 directory entry.
+        // PATCH /boards/:slug and DELETE /boards/:slug manage the D1 directory entry,
+        // and need `manage` on the board they retitle or destroy.
         if (
           isRootOfBoard &&
           (request.method === "PATCH" || request.method === "DELETE")
         ) {
-          const denied = await requireAuth();
-          if (denied) return denied;
+          const guarded = await requireGuardedAuth();
+          if (!guarded.ok) return guarded.response;
           if (!env.BOARDS_DB) return directoryNotConfigured();
           const directory = createBoardDirectory(env.BOARDS_DB, {
             now: options.now
@@ -950,6 +977,20 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
               : undefined,
           });
           try {
+            const entry = await directory.getBySlug(slug);
+            if (entry === null) {
+              throw new HttpError(
+                404,
+                "board_not_found",
+                `board not found: ${slug}`,
+              );
+            }
+            const directoryDenied = await authorizeDirectory(
+              guarded.principal,
+              entry.id,
+              `${baseUrl}/boards/${entry.slug}`,
+            );
+            if (directoryDenied !== null) return directoryDenied;
             if (request.method === "PATCH") {
               const body = await readJsonBody(request);
               const updated = await directory.update(slug, {
@@ -958,22 +999,66 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
               });
               return Response.json({ board: withBoardUrl(updated, baseUrl) });
             }
-            const deleted = await directory.delete(slug);
-            // Best-effort cleanup of board-scoped blobs (e.g. R2 prefix) and DO storage.
-            const deletedBlobs = resolveBlobs(env, deleted.id);
-            if (deletedBlobs?.deleteAll) {
-              await deletedBlobs.deleteAll().catch(() => {});
+            // Order matters. The stored files go first: sweeping them is idempotent
+            // and leaves the board's rows and grants untouched if it fails. The
+            // storage purge follows, and the directory row goes last, by id, so a
+            // failure at either earlier step leaves a routable board whose delete
+            // can simply be retried, and a board re-created under the same slug in
+            // the meantime is never the row that gets removed.
+            const purgeFailed = (message: string): Response =>
+              Response.json(
+                { error: { code: "board_purge_failed", message } },
+                { status: 502, headers: ADMIN_SECURITY_HEADERS },
+              );
+            const entryBlobs = resolveBlobs(env, entry.id);
+            const sweepBlobs = async (): Promise<void> => {
+              if (entryBlobs?.deleteAll) await entryBlobs.deleteAll();
+            };
+            const purgesStorage =
+              options.purgeFor !== undefined || !options.transportFor;
+            const purgeStorage = async (): Promise<Response> =>
+              options.purgeFor
+                ? options.purgeFor(entry.id)()
+                : env.BOARD.get(env.BOARD.idFromName(entry.id)).fetch(
+                    "https://boardwalk-cf.do/__purge",
+                    { method: "DELETE" },
+                  );
+            try {
+              await sweepBlobs();
+            } catch {
+              return purgeFailed(
+                `could not delete stored files for ${entry.slug}; the board was kept, retry the delete`,
+              );
             }
-            if (!options.transportFor) {
+            if (purgesStorage) {
+              let purged: Response;
               try {
-                const stub = env.BOARD.get(env.BOARD.idFromName(deleted.id));
-                await stub.fetch("https://do.internal/__purge", {
-                  method: "DELETE",
-                });
+                purged = await purgeStorage();
               } catch {
-                // Directory removal already succeeded; avoid turning a transient purge failure into a 500.
+                return purgeFailed(
+                  `could not purge board storage for ${entry.slug}; the board was kept without its stored files, retry the delete`,
+                );
+              }
+              await purged.body?.cancel().catch(() => {});
+              if (!purged.ok) {
+                return purgeFailed(
+                  `board storage purge for ${entry.slug} answered ${purged.status}; the board was kept without its stored files, retry the delete`,
+                );
               }
             }
+            const deleted = await directory.deleteById(entry.id);
+            // Until the row went the board was still routable, so a request racing
+            // this delete may have rebuilt the schema, armed an alarm, or stored a
+            // file. Nothing can reach the board now: wipe once more, best effort.
+            if (purgesStorage) {
+              try {
+                const swept = await purgeStorage();
+                await swept.body?.cancel().catch(() => {});
+              } catch {
+                // The board is already gone from the directory; the delete succeeded.
+              }
+            }
+            await sweepBlobs().catch(() => {});
             return Response.json({ ok: deleted.ok, slug: deleted.slug });
           } catch (error) {
             return jsonError(error);
@@ -1032,10 +1117,8 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
 
         // Admin ops endpoints for a multi-board tenant: /boards/:slug/admin(/*)
         if (rest === "/admin" || rest.startsWith("/admin/")) {
-          const denied = await requireAuth();
-          if (denied) return denied;
-          const guardDenied = checkAdminRequestGuards(request);
-          if (guardDenied !== null) return guardDenied;
+          const guarded = await requireGuardedAuth();
+          if (!guarded.ok) return guarded.response;
           if (!env.BOARDS_DB) return directoryNotConfigured();
           const directory = createBoardDirectory(env.BOARDS_DB);
           let entry: BoardDirectoryEntry | null;
@@ -1100,7 +1183,12 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
           const boardUrl = `${baseUrl}/boards/${entry.slug}`;
           const inspectSubpath = rest.slice("/inspect".length) || "/";
           let switcherBoards: InspectBoardLink[] | undefined;
-          if (isInspectShellRequest(inspectSubpath, request.method)) {
+          // The switcher names every board, so it is built only for a caller who
+          // could list the directory; anyone else gets the page without it.
+          if (
+            isInspectShellRequest(inspectSubpath, request.method) &&
+            (await mayListDirectory(authResult))
+          ) {
             try {
               const page = await directory.list({ limit: 50 });
               switcherBoards = page.boards.map((b) => ({
@@ -1200,9 +1288,12 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         const boardName = resolveBoardName(env.BOARD_NAME);
         const inspectSubpath = pathname.slice("/inspect".length) || "/";
         let switcherBoards: InspectBoardLink[] | undefined;
+        // The switcher names every board, so it is built only for a caller who
+        // could list the directory; anyone else gets the page without it.
         if (
           env.BOARDS_DB &&
-          isInspectShellRequest(inspectSubpath, request.method)
+          isInspectShellRequest(inspectSubpath, request.method) &&
+          (await mayListDirectory(authResult))
         ) {
           try {
             const directory = createBoardDirectory(env.BOARDS_DB);

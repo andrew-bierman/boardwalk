@@ -1,8 +1,9 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { HttpError, type VerifiedCaller } from "@vercel/board";
+import { HttpError, type SelfCaller, type VerifiedCaller } from "@vercel/board";
 import { compileAccess } from "@vercel/board/access";
 import { createBackend } from "../backend.ts";
 import { handleAlarm } from "../do/core.ts";
@@ -67,6 +68,12 @@ function createRecordingAlarm(): {
     },
   };
 }
+
+/** The board's own caller: it manages grants whatever the grants say. */
+const owner: SelfCaller = {
+  self: null,
+  origin: { via: { kind: "client", name: null } },
+};
 
 const alice = verifiedCaller("vercel:user:alice");
 const bob = verifiedCaller("vercel:user:bob");
@@ -512,6 +519,424 @@ describe("schedule routes and alarm execution over ShimStorage", () => {
       expect(recorded.calls[recorded.calls.length - 1]).toEqual({
         op: "delete",
       });
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("a send that fails on a full database keeps the alarm armed, lets the rest fire, and lands once there is room", async () => {
+    const dir = join(
+      homedir(),
+      ".cache",
+      "boardwalk",
+      "tmp",
+      `sched-full-${crypto.randomUUID()}`,
+    );
+    mkdirSync(dir, { recursive: true });
+    const db = new Database(join(dir, "board.sqlite"));
+    const storage = new ShimStorage(db);
+    const recorded = createRecordingAlarm();
+    try {
+      const backend = createBackend({ storage, alarm: recorded.alarm });
+
+      // Fill in every table a send touches, so a small one needs no new page.
+      for (const text of ["one", "two", "three"]) {
+        await backend.post(alice, { channel: "ops", text }, SIGNAL);
+      }
+      await backend.schedule(
+        alice,
+        {
+          channel: "ops",
+          text: "warm up",
+          at: new Date(Date.now() - 50_000).toISOString(),
+        },
+        SIGNAL,
+      );
+      expect(await backend.fireDueSchedules()).toBe(1);
+
+      const bigText = "x".repeat(10_000);
+      const { schedule: big } = await backend.schedule(
+        alice,
+        {
+          channel: "ops",
+          text: bigText,
+          at: new Date(Date.now() - 30_000).toISOString(),
+        },
+        SIGNAL,
+      );
+      const { schedule: small } = await backend.schedule(
+        alice,
+        {
+          channel: "ops",
+          text: "small one",
+          at: new Date(Date.now() - 20_000).toISOString(),
+        },
+        SIGNAL,
+      );
+
+      // The engine's own ceiling: no page past the ones the file has now.
+      const pages = db.query("PRAGMA page_count").values()[0]?.[0];
+      db.exec(`PRAGMA max_page_count = ${Number(pages)}`);
+
+      const before = Date.now();
+      const fired = await handleAlarm(backend);
+      expect(fired).toBe(1);
+
+      const armed = recorded.calls[recorded.calls.length - 1];
+      expect(armed?.op).toBe("set");
+      const armedAt = armed?.op === "set" ? armed.at : 0;
+      expect(armedAt).toBeGreaterThan(before);
+      expect(armedAt).toBeLessThanOrEqual(Date.now() + 60_000);
+
+      const texts = async (): Promise<string[]> =>
+        (
+          await backend.channelMessages(alice, { channel: "ops" }, SIGNAL)
+        ).messages.map((m) => m.text);
+      expect(await texts()).toContain("small one");
+      expect(await texts()).not.toContain(bigText);
+
+      // Listing still answers while the send can't be written.
+      const during = await backend.schedules(alice, {}, SIGNAL);
+      expect(during.schedules.map((s) => s.id)).toEqual([big.id]);
+      expect(during.schedules[0]?.state).toBe("pending");
+      expect(recorded.calls[recorded.calls.length - 1]?.op).toBe("set");
+
+      const all = await backend.schedules(alice, { all: true }, SIGNAL);
+      expect(all.schedules.find((s) => s.id === small.id)?.state).toBe("done");
+
+      // Room again: the failed send waits for the retry the alarm is armed
+      // for, and that alarm sends it, once.
+      db.exec("PRAGMA max_page_count = 1073741823");
+      expect(await handleAlarm(backend)).toBe(0);
+      expect(await backend.fireDueSchedules(armedAt)).toBe(1);
+      expect((await texts()).filter((text) => text === bigText)).toHaveLength(
+        1,
+      );
+      expect(recorded.calls[recorded.calls.length - 1]).toEqual({
+        op: "delete",
+      });
+      expect(await handleAlarm(backend)).toBe(0);
+    } finally {
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a creator whose grant was revoked has the schedule canceled as revoked at its next send", async () => {
+    const storage = new ShimStorage(":memory:");
+    const recorded = createRecordingAlarm();
+    try {
+      const backend = createBackend({ storage, alarm: recorded.alarm });
+      const firstAt = Date.now() + 60_000;
+      const { schedule } = await backend.schedule(
+        alice,
+        {
+          channel: "ops",
+          text: "heartbeat",
+          at: new Date(firstAt).toISOString(),
+          every: "1m",
+          times: 3,
+        },
+        SIGNAL,
+      );
+      expect(schedule).not.toHaveProperty("principal");
+
+      // Under the starting grants people may post: the first send lands.
+      expect(await backend.fireDueSchedules(firstAt + 1)).toBe(1);
+
+      const revoked = await backend.revokeGrant(
+        alice,
+        { id: "g1", lockMeOut: true },
+        SIGNAL,
+      );
+      expect(revoked.revoked).toBe(true);
+
+      expect(await backend.fireDueSchedules(firstAt + 60_001)).toBe(0);
+      const all = await backend.schedules(alice, { all: true }, SIGNAL);
+      expect(all.schedules).toHaveLength(1);
+      expect(all.schedules[0]?.state).toBe("canceled");
+      expect(all.schedules[0]?.canceled?.reason).toBe("revoked");
+      expect(all.schedules[0]?.sent).toBe(1);
+      expect(recorded.calls[recorded.calls.length - 1]).toEqual({
+        op: "delete",
+      });
+
+      const msgs = await backend.channelMessages(
+        alice,
+        { channel: "ops" },
+        SIGNAL,
+      );
+      expect(msgs.messages.map((m) => m.text)).toEqual(["heartbeat"]);
+      expect(await backend.fireDueSchedules(firstAt + 120_001)).toBe(0);
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("a creator who lost only one channel keeps sending elsewhere, and a labelled send needs label", async () => {
+    const storage = new ShimStorage(":memory:");
+    const recorded = createRecordingAlarm();
+    try {
+      const backend = createBackend({ storage, alarm: recorded.alarm });
+      const dueAt = Date.now() + 60_000;
+      const at = new Date(dueAt).toISOString();
+      const { schedule: closed } = await backend.schedule(
+        alice,
+        { channel: "vault", text: "to the vault", at },
+        SIGNAL,
+      );
+      const { schedule: open } = await backend.schedule(
+        alice,
+        { channel: "ops", text: "to ops", at },
+        SIGNAL,
+      );
+      const { schedule: labelled } = await backend.schedule(
+        alice,
+        { channel: "notes", text: "labelled", labels: { kind: "note" }, at },
+        SIGNAL,
+      );
+
+      await backend.createGrant(
+        alice,
+        {
+          principals: [{ kind: "user", userId: "alice" }],
+          can: { "*": "all", vault: ["read"], notes: ["read", "post"] },
+          lockMeOut: true,
+        },
+        SIGNAL,
+      );
+
+      expect(await backend.fireDueSchedules(dueAt + 1)).toBe(1);
+      const all = await backend.schedules(alice, { all: true }, SIGNAL);
+      const byId = new Map(all.schedules.map((s) => [s.id, s]));
+      expect(byId.get(open.id)?.state).toBe("done");
+      expect(byId.get(closed.id)?.canceled?.reason).toBe("revoked");
+      expect(byId.get(labelled.id)?.canceled?.reason).toBe("revoked");
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("schedules stored without their creator's principal, and deployments an all-projects grant may cover, keep sending", async () => {
+    const storage = new ShimStorage(":memory:");
+    const recorded = createRecordingAlarm();
+    try {
+      const backend = createBackend({ storage, alarm: recorded.alarm });
+      const scheduleStore = new ScheduleStore(storage);
+      const dueAt = Date.now() + 60_000;
+
+      // A row as written before the board kept its creator's principal.
+      const legacy = scheduleStore.create({
+        channel: "ops",
+        re: null,
+        text: "from before",
+        labels: {},
+        noSync: false,
+        firstMs: dueAt,
+        everyMs: null,
+        untilMs: null,
+        times: null,
+        as: {
+          by: alice.identity.author,
+          author: alice.identity.actor,
+          blind: false,
+        },
+      });
+      expect(legacy.as.principal).toBeUndefined();
+
+      const base = verifiedCaller("vercel:project:prj_abc:production");
+      const deployment: VerifiedCaller = {
+        ...base,
+        identity: {
+          ...base.identity,
+          principal: {
+            ...base.identity.principal,
+            kind: "deployment",
+            facts: {
+              issuer: "vercel",
+              iss: "https://oidc.vercel.com/acme",
+              claims: { project_id: "prj_abc", environment: "production" },
+            },
+          },
+        },
+      };
+      const { schedule: deployed } = await backend.schedule(
+        deployment,
+        {
+          channel: "ops",
+          text: "from a deployment",
+          at: new Date(dueAt).toISOString(),
+          every: "1m",
+          times: 2,
+        },
+        SIGNAL,
+      );
+      expect(
+        scheduleStore.get(Number(deployed.id.slice(1)))?.as.principal,
+      ).toEqual({
+        id: "vercel:project:prj_abc:production",
+        kind: "deployment",
+        handle: "production",
+        facts: {
+          issuer: "vercel",
+          iss: "https://oidc.vercel.com/acme",
+          claims: { project_id: "prj_abc", environment: "production" },
+        },
+      });
+
+      await backend.revokeGrant(owner, { id: "g1" }, SIGNAL);
+
+      // No grant names people any more, yet the old row sends as it always
+      // did; whether the project is the team's isn't known here, so the
+      // deployment's send goes ahead while a grant names all-projects.
+      expect(await backend.fireDueSchedules(dueAt + 1)).toBe(2);
+
+      // With that grant gone nothing could let the deployment in: revoked.
+      await backend.revokeGrant(owner, { id: "g2" }, SIGNAL);
+      expect(await backend.fireDueSchedules(dueAt + 60_001)).toBe(0);
+      expect(
+        scheduleStore.get(Number(deployed.id.slice(1)))?.canceled?.reason,
+      ).toBe("revoked");
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("refuses scheduled text whose schema block names no schema, as a post is refused", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const backend = createBackend({ storage });
+      const text = '```json#missing@1\n{"a":1}\n```';
+      await expect(
+        backend.post(alice, { channel: "ops", text }, SIGNAL),
+      ).rejects.toMatchObject({ status: 400, code: "schema_not_found" });
+      await expect(
+        backend.schedule(alice, { channel: "ops", text, in: "5m" }, SIGNAL),
+      ).rejects.toMatchObject({ status: 400, code: "schema_not_found" });
+      expect(
+        (await backend.schedules(alice, { all: true }, SIGNAL)).schedules,
+      ).toEqual([]);
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("a send that throws is retried later without delaying a schedule due sooner or holding back the ones behind it", async () => {
+    const storage = new ShimStorage(":memory:");
+    const recorded = createRecordingAlarm();
+    try {
+      const store = new BoardStore(storage);
+      const scheduleStore = new ScheduleStore(storage);
+      let nowMs = Date.parse("2026-06-01T12:00:00.000Z");
+      // Bob's access can't be worked out, so each of his sends throws.
+      const controller = createSchedulesRoutes(store, scheduleStore, {
+        alarm: recorded.alarm,
+        now: () => nowMs,
+        batchLimit: 1,
+        accessFor: (creator) => {
+          if (creator.principal?.id === "vercel:user:bob") {
+            throw new Error("access lookup unavailable");
+          }
+          return alice.identity.principal.access;
+        },
+      });
+      const lastArmed = (): number | null => {
+        const last = recorded.calls[recorded.calls.length - 1];
+        return last?.op === "set" ? last.at : null;
+      };
+
+      const failingAt = nowMs + 60_000;
+      const healthyAt = failingAt + 10_000;
+      const { schedule: failing } = await controller.routes.schedule(
+        bob,
+        {
+          channel: "ops",
+          text: "never lands",
+          at: new Date(failingAt).toISOString(),
+        },
+        SIGNAL,
+      );
+      await controller.routes.schedule(
+        alice,
+        {
+          channel: "ops",
+          text: "lands on time",
+          at: new Date(healthyAt).toISOString(),
+        },
+        SIGNAL,
+      );
+      const failingId = Number(failing.id.replace(/^s/, ""));
+
+      // The failing send is put off a minute; the alarm is armed for the
+      // healthy schedule due sooner than that, not for the retry.
+      nowMs = failingAt;
+      expect(await controller.fireDueSchedules(nowMs)).toBe(0);
+      expect(scheduleStore.get(failingId)?.nextMs).toBe(failingAt + 60_000);
+      expect(scheduleStore.get(failingId)?.sent).toBe(0);
+      expect(lastArmed()).toBe(healthyAt);
+
+      nowMs = healthyAt;
+      expect(await controller.fireDueSchedules(nowMs)).toBe(1);
+      expect(lastArmed()).toBe(failingAt + 60_000);
+
+      // Both due at once with one send per pass: the failing one, first in
+      // line, steps behind the healthy one instead of being picked forever.
+      const { schedule: behind } = await controller.routes.schedule(
+        alice,
+        {
+          channel: "ops",
+          text: "behind the failing one",
+          at: new Date(failingAt + 61_000).toISOString(),
+        },
+        SIGNAL,
+      );
+      nowMs = failingAt + 62_000;
+      expect(await controller.fireDueSchedules(nowMs)).toBe(0);
+      expect(scheduleStore.get(failingId)?.nextMs).toBe(nowMs + 60_000);
+      // The one behind is already due, so the alarm fires again right away.
+      expect(lastArmed()).toBe(nowMs);
+      expect(await controller.fireDueSchedules(nowMs)).toBe(1);
+      expect(
+        scheduleStore.get(Number(behind.id.replace(/^s/, "")))?.nextMs,
+      ).toBeNull();
+      expect(lastArmed()).toBe(nowMs + 60_000);
+
+      const listed = store.channelMessages("ops");
+      const texts = listed.ok
+        ? listed.value.messages.map((message) => message.text)
+        : [];
+      expect(texts).toContain("lands on time");
+      expect(texts).toContain("behind the failing one");
+      expect(texts).not.toContain("never lands");
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("caps a scheduled message's labels at 64", async () => {
+    const storage = new ShimStorage(":memory:");
+    const recorded = createRecordingAlarm();
+    try {
+      const backend = createBackend({ storage, alarm: recorded.alarm });
+      const labelsOf = (count: number): Record<string, string> =>
+        Object.fromEntries(
+          Array.from({ length: count }, (_, at) => [`l${at}`, "v"]),
+        );
+
+      await expect(
+        backend.schedule(
+          alice,
+          { channel: "ops", text: "too many", labels: labelsOf(65), in: "5m" },
+          SIGNAL,
+        ),
+      ).rejects.toMatchObject({ status: 400, code: "too_many_labels" });
+
+      const { schedule } = await backend.schedule(
+        alice,
+        { channel: "ops", text: "just enough", labels: labelsOf(64), in: "5m" },
+        SIGNAL,
+      );
+      expect(Object.keys(schedule.labels)).toHaveLength(64);
     } finally {
       storage.close();
     }

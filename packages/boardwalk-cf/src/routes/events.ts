@@ -180,7 +180,8 @@ function writerOf(
   return { actor, principal };
 }
 
-function callerActorOf(caller: Caller): { id: string; handle: string } {
+/** The actor a caller writes as: the same ids the post path records. */
+export function callerActorOf(caller: Caller): { id: string; handle: string } {
   if ("identity" in caller) {
     return {
       id: caller.identity.actor.id,
@@ -206,12 +207,26 @@ function callerActorOf(caller: Caller): { id: string; handle: string } {
   return { id: `board:client:${caller.self}`, handle: caller.self };
 }
 
+/** The actors a `by` or `mentions` filter resolves against. */
+interface ActorLookups {
+  knownHandles: ReadonlyMap<string, string>;
+  knownActors: ReadonlyArray<{ id: string; handle: string }>;
+}
+
+/** Defers a read until something asks for it, then keeps the answer. */
+function lazily<T>(read: () => T): () => T {
+  let held: { value: T } | null = null;
+  return () => {
+    if (held === null) held = { value: read() };
+    return held.value;
+  };
+}
+
 function matchesFilters(
   row: JournalEntry,
   message: MessageView | null,
   input: EventsInput,
-  knownActors: ReadonlyArray<{ id: string; handle: string }>,
-  knownHandles: ReadonlyMap<string, string>,
+  lookups: () => ActorLookups,
   me: { id: string; handle: string },
   rootLabels: BoardLabels | null,
 ): boolean {
@@ -231,6 +246,7 @@ function matchesFilters(
     if (input.by === "me") {
       if (actorId !== me.id) return false;
     } else {
+      const { knownHandles } = lookups();
       const handle =
         actorId !== null && message !== null && actorId === message.by.actor
           ? (message.author?.handle ?? knownHandles.get(actorId) ?? null)
@@ -245,6 +261,7 @@ function matchesFilters(
   }
   if (input.mentions !== undefined && input.mentions !== "") {
     if (message === null) return false;
+    const { knownActors } = lookups();
     if (!matchesMention(message.text, input.mentions, { knownActors, me })) {
       return false;
     }
@@ -433,10 +450,7 @@ export function createEventsRoutes(
     input: EventsInput,
     access: Access,
     me: { id: string; handle: string },
-  ): {
-    knownHandles: Map<string, string>;
-    knownActors: Array<{ id: string; handle: string }>;
-  } {
+  ): ActorLookups {
     const needActors =
       (input.mentions !== undefined && input.mentions !== "") ||
       input.by !== undefined;
@@ -482,8 +496,11 @@ export function createEventsRoutes(
     me: { id: string; handle: string },
   ): { events: BoardEventView[]; cursor: number; full: boolean } {
     const rows = store.eventsAfter(from, pageSize);
-    const { knownHandles, knownActors } = actorLookups(input, access, me);
-    const authors = eventAuthors();
+    // An idle leg ends here: a held poll re-reads on every cadence tick, and
+    // the actor reads below scan every message on the board.
+    if (rows.length === 0) return { events: [], cursor: from, full: false };
+    const lookups = lazily(() => actorLookups(input, access, me));
+    const authors = lazily(eventAuthors);
     const matched: BoardEventView[] = [];
     let cursor = from;
     for (const row of rows) {
@@ -503,17 +520,9 @@ export function createEventsRoutes(
           : null;
       if (
         isReadable(access, row, message) &&
-        matchesFilters(
-          row,
-          message,
-          input,
-          knownActors,
-          knownHandles,
-          me,
-          rootLabels,
-        )
+        matchesFilters(row, message, input, lookups, me, rootLabels)
       ) {
-        matched.push(toEventView(row, message, authors));
+        matched.push(toEventView(row, message, authors()));
       }
     }
     return { events: matched, cursor, full: rows.length >= pageSize };
@@ -528,8 +537,8 @@ export function createEventsRoutes(
   ): EventsPage {
     const head = store.journalHead();
     if (head === 0) return { events: [], cursor: "0" };
-    const { knownHandles, knownActors } = actorLookups(input, access, me);
-    const authors = eventAuthors();
+    const lookups = lazily(() => actorLookups(input, access, me));
+    const authors = lazily(eventAuthors);
     const messageCache = new Map<string, MessageView | null>();
     const readCached = (id: string): MessageView | null => {
       if (messageCache.has(id)) return messageCache.get(id) ?? null;
@@ -559,17 +568,9 @@ export function createEventsRoutes(
             : null;
         if (
           isReadable(access, row, message) &&
-          matchesFilters(
-            row,
-            message,
-            input,
-            knownActors,
-            knownHandles,
-            me,
-            rootLabels,
-          )
+          matchesFilters(row, message, input, lookups, me, rootLabels)
         ) {
-          collected.push(toEventView(row, message, authors, true));
+          collected.push(toEventView(row, message, authors(), true));
           if (collected.length >= last) break;
         }
       }

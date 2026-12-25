@@ -4,6 +4,7 @@ import {
   jsonBytes,
   mergeLabels,
   orderReplies,
+  parseMessageRef,
   PAYLOAD_LIMIT_BYTES,
   rowToMessage,
 } from "./messages.ts";
@@ -205,5 +206,29 @@ describe("the payload size guard", () => {
     // 界 is three bytes in UTF-8; 😀 is four.
     expect(jsonBytes("界")).toBe(5); // JSON quotes add two
     expect(jsonBytes("😀")).toBe(6);
+  });
+});
+
+describe("message refs", () => {
+  test("only the canonical decimal form parses", () => {
+    expect(parseMessageRef("0")).toBe(0);
+    expect(parseMessageRef("7")).toBe(7);
+    expect(parseMessageRef("1200")).toBe(1200);
+    expect(parseMessageRef("07")).toBeNull();
+    expect(parseMessageRef("00")).toBeNull();
+    expect(parseMessageRef("")).toBeNull();
+    expect(parseMessageRef("7 ")).toBeNull();
+    expect(parseMessageRef("-7")).toBeNull();
+    expect(parseMessageRef("7.0")).toBeNull();
+    expect(parseMessageRef("1e3")).toBeNull();
+  });
+
+  test("a value past the safe-integer range names no message", () => {
+    expect(parseMessageRef(String(Number.MAX_SAFE_INTEGER))).toBe(
+      Number.MAX_SAFE_INTEGER,
+    );
+    expect(parseMessageRef("9007199254740992")).toBeNull();
+    expect(parseMessageRef("9007199254740993")).toBeNull();
+    expect(parseMessageRef("9".repeat(400))).toBeNull();
   });
 });

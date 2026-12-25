@@ -507,4 +507,56 @@ describe("inbox routes over ShimStorage", () => {
       storage.close();
     }
   });
+
+  test("caps one reader's channel follows, and re-following at the cap still succeeds", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const backend = createBackend({ storage });
+      const reader = verifiedCaller("vercel:user:carol", null, {
+        "*": ["read"],
+      });
+
+      for (let n = 0; n < 200; n += 1) {
+        const made = await backend.follow(
+          reader,
+          { channel: `team/c${n}` },
+          SIGNAL,
+        );
+        expect(made.follow).toMatchObject({ channel: `team/c${n}` });
+      }
+      await expect(
+        backend.follow(reader, { channel: "team/one-too-many" }, SIGNAL),
+      ).rejects.toMatchObject({ status: 400, code: "too_many_follows" });
+
+      // Following what is already followed changes nothing, so it still answers.
+      const first = await backend.follow(
+        reader,
+        { channel: "team/c0" },
+        SIGNAL,
+      );
+      const again = await backend.follow(
+        reader,
+        { channel: "team/c0" },
+        SIGNAL,
+      );
+      expect(again).toEqual(first);
+
+      // The cap is each reader's own, and unfollowing makes room again.
+      expect(
+        (await backend.follow(bob, { channel: "team/one-too-many" }, SIGNAL))
+          .follow,
+      ).toMatchObject({ channel: "team/one-too-many" });
+      expect(
+        (await backend.unfollow(reader, { channel: "team/c1" }, SIGNAL))
+          .unfollowed,
+      ).toBe(true);
+      await backend.follow(reader, { channel: "team/one-too-many" }, SIGNAL);
+      const listed = await backend.follows(reader, {}, SIGNAL);
+      expect(listed.follows.filter((one) => "channel" in one)).toHaveLength(
+        200,
+      );
+    } finally {
+      storage.close();
+    }
+  });
 });
