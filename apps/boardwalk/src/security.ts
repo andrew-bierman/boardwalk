@@ -27,6 +27,10 @@ export const APP_HTML_CSP = [
   "frame-ancestors 'none'",
 ].join("; ");
 
+/** Principal id of a caller authenticated by the shared `BOARD_TOKEN` bearer. */
+const OPERATOR_PRINCIPAL_ID = "vercel:user:operator";
+/** Principal id prefix of a Cloudflare Access service token. */
+const ACCESS_SERVICE_PRINCIPAL_PREFIX = "cf-access:service:";
 const DEFAULT_JSON_MAX_BYTES = 65_536;
 const SAFE_REPO_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 
@@ -130,10 +134,12 @@ function isSameOriginRequest(request: Request): boolean {
  *   HTTP methods (including `GET` and `HEAD`).
  * - On non-GET/HEAD mutations, enforces same-origin CSRF (`sec-fetch-site`
  *   must be `"same-origin"` when present AND `origin` must match the request
- *   origin) whenever authentication did NOT succeed via `BOARD_TOKEN` bearer
- *   (`principal.id !== "vercel:user:operator"`). This prevents a bogus
- *   `Authorization: Bearer ...` header paired with a valid `CF_Authorization`
- *   cookie from bypassing CSRF checks.
+ *   origin) whenever the principal is a browser session. The `BOARD_TOKEN`
+ *   bearer and Cloudflare Access service tokens are credentials a client adds
+ *   to the request itself, so a cross-site page cannot ride on them; every
+ *   other Access principal is a person's cookie session. The decision follows
+ *   the principal that authenticated, so a bogus `Authorization: Bearer ...`
+ *   header paired with a valid `CF_Authorization` cookie cannot bypass it.
  */
 export function checkAppRequestGuards(
   request: Request,
@@ -152,8 +158,10 @@ export function checkAppRequestGuards(
 
   const reading = request.method === "GET" || request.method === "HEAD";
   if (!reading) {
-    const authenticatedViaBearer = principal.id === "vercel:user:operator";
-    if (!authenticatedViaBearer) {
+    const browserSession =
+      principal.id !== OPERATOR_PRINCIPAL_ID &&
+      !principal.id.startsWith(ACCESS_SERVICE_PRINCIPAL_PREFIX);
+    if (browserSession) {
       const fetchSite = request.headers.get("sec-fetch-site");
       if (
         (fetchSite !== null && fetchSite !== "same-origin") ||

@@ -23,6 +23,7 @@ import {
 import {
   createSyncWebhookRouter,
   type SyncDeliveryMode,
+  type SyncWebhookRouter,
   type SyncWebhookRouterOptions,
 } from "boardwalk-cf/sync";
 import { handleFactoryRequest, type FactoryBindingsStatus } from "./factory.ts";
@@ -306,6 +307,117 @@ export function createBoardwalkApp(options: BoardwalkAppOptions = {}): {
     return new PullQueueRunner();
   };
 
+  const buildWebhookRouter = (
+    env: BoardwalkAppEnv,
+    baseUrl: string,
+  ): SyncWebhookRouter => {
+    const teamBoard = makeBoard(env, baseUrl);
+    const routerOpts: SyncWebhookRouterOptions = { basePath: "/webhooks" };
+
+    const ghSecret = env.GITHUB_WEBHOOK_SECRET?.trim();
+    if (ghSecret) {
+      const ghChannel = env.GITHUB_WEBHOOK_CHANNEL?.trim();
+      routerOpts.github = {
+        secret: ghSecret,
+        board: teamBoard,
+        syncKey: "github/boardwalk",
+        mode: resolveDeliveryMode(env.GITHUB_WEBHOOK_MODE),
+        ...(ghChannel !== undefined && ghChannel.length > 0
+          ? { channelForRepo: () => ghChannel }
+          : {}),
+      };
+    }
+
+    const ghProjectsSecret = env.GITHUB_PROJECTS_WEBHOOK_SECRET?.trim();
+    if (ghProjectsSecret) {
+      routerOpts.githubProjects = {
+        secret: ghProjectsSecret,
+        board: teamBoard,
+        ...(env.GITHUB_PROJECTS_ID?.trim()
+          ? { projectId: env.GITHUB_PROJECTS_ID.trim() }
+          : {}),
+        logChannel: env.GITHUB_PROJECTS_CHANNEL?.trim() || "projects",
+      };
+    }
+
+    const slackSecret = env.SLACK_SIGNING_SECRET?.trim();
+    if (slackSecret) {
+      const slackChannel = env.SLACK_WEBHOOK_CHANNEL?.trim();
+      routerOpts.slack = {
+        signingSecret: slackSecret,
+        board: teamBoard,
+        syncKey: "slack/boardwalk",
+        mode: resolveDeliveryMode(env.SLACK_WEBHOOK_MODE),
+        ...(slackChannel !== undefined && slackChannel.length > 0
+          ? { channelForSlackChannel: () => slackChannel }
+          : {}),
+      };
+    }
+
+    const linearSecret = env.LINEAR_WEBHOOK_SECRET?.trim();
+    if (linearSecret) {
+      const linearChannel = env.LINEAR_WEBHOOK_CHANNEL?.trim();
+      routerOpts.linear = {
+        secret: linearSecret,
+        board: teamBoard,
+        syncKey: "linear/boardwalk",
+        mode: resolveDeliveryMode(env.LINEAR_WEBHOOK_MODE),
+        ...(linearChannel !== undefined && linearChannel.length > 0
+          ? { channelForTeam: () => linearChannel }
+          : {}),
+      };
+    }
+
+    return createSyncWebhookRouter(routerOpts);
+  };
+
+  // The router registers its sync keys once and remembers that it did, so it
+  // has to outlive the request. One is kept per Durable Object binding and per
+  // everything the router and its board are built from: a changed secret, mode,
+  // channel, board name or credential gets a router of its own.
+  const webhookRouters = new WeakMap<
+    object,
+    Map<string, { blobs: unknown; router: SyncWebhookRouter }>
+  >();
+  const WEBHOOK_ROUTERS_MAX = 8;
+
+  const webhookRouterFor = (
+    env: BoardwalkAppEnv,
+    baseUrl: string,
+  ): SyncWebhookRouter => {
+    const key = JSON.stringify([
+      resolveBoardName(env.BOARD_NAME),
+      baseUrl,
+      env.BOARD_TOKEN ?? null,
+      env.CF_ACCESS_TEAM_DOMAIN ?? null,
+      env.CF_ACCESS_AUD ?? null,
+      env.GITHUB_WEBHOOK_SECRET ?? null,
+      env.GITHUB_WEBHOOK_CHANNEL ?? null,
+      env.GITHUB_WEBHOOK_MODE ?? null,
+      env.GITHUB_PROJECTS_WEBHOOK_SECRET ?? null,
+      env.GITHUB_PROJECTS_ID ?? null,
+      env.GITHUB_PROJECTS_CHANNEL ?? null,
+      env.SLACK_SIGNING_SECRET ?? null,
+      env.SLACK_WEBHOOK_CHANNEL ?? null,
+      env.SLACK_WEBHOOK_MODE ?? null,
+      env.LINEAR_WEBHOOK_SECRET ?? null,
+      env.LINEAR_WEBHOOK_CHANNEL ?? null,
+      env.LINEAR_WEBHOOK_MODE ?? null,
+    ]);
+    let routers = webhookRouters.get(env.BOARD);
+    if (routers === undefined) {
+      routers = new Map();
+      webhookRouters.set(env.BOARD, routers);
+    }
+    const blobs = env.BOARD_BLOBS ?? null;
+    const held = routers.get(key);
+    if (held !== undefined && held.blobs === blobs) return held.router;
+    if (routers.size >= WEBHOOK_ROUTERS_MAX) routers.clear();
+    const router = buildWebhookRouter(env, baseUrl);
+    routers.set(key, { blobs, router });
+    return router;
+  };
+
   return {
     async fetch(
       request: Request,
@@ -322,64 +434,7 @@ export function createBoardwalkApp(options: BoardwalkAppOptions = {}): {
 
       // 1. Sync webhooks (`/webhooks/{github,github-projects,slack,linear}`)
       if (pathname === "/webhooks" || pathname.startsWith("/webhooks/")) {
-        const teamBoard = makeBoard(env, baseUrl);
-        const routerOpts: SyncWebhookRouterOptions = { basePath: "/webhooks" };
-
-        const ghSecret = env.GITHUB_WEBHOOK_SECRET?.trim();
-        if (ghSecret) {
-          const ghChannel = env.GITHUB_WEBHOOK_CHANNEL?.trim();
-          routerOpts.github = {
-            secret: ghSecret,
-            board: teamBoard,
-            syncKey: "github/boardwalk",
-            mode: resolveDeliveryMode(env.GITHUB_WEBHOOK_MODE),
-            ...(ghChannel !== undefined && ghChannel.length > 0
-              ? { channelForRepo: () => ghChannel }
-              : {}),
-          };
-        }
-
-        const ghProjectsSecret = env.GITHUB_PROJECTS_WEBHOOK_SECRET?.trim();
-        if (ghProjectsSecret) {
-          routerOpts.githubProjects = {
-            secret: ghProjectsSecret,
-            board: teamBoard,
-            ...(env.GITHUB_PROJECTS_ID?.trim()
-              ? { projectId: env.GITHUB_PROJECTS_ID.trim() }
-              : {}),
-            logChannel: env.GITHUB_PROJECTS_CHANNEL?.trim() || "projects",
-          };
-        }
-
-        const slackSecret = env.SLACK_SIGNING_SECRET?.trim();
-        if (slackSecret) {
-          const slackChannel = env.SLACK_WEBHOOK_CHANNEL?.trim();
-          routerOpts.slack = {
-            signingSecret: slackSecret,
-            board: teamBoard,
-            syncKey: "slack/boardwalk",
-            mode: resolveDeliveryMode(env.SLACK_WEBHOOK_MODE),
-            ...(slackChannel !== undefined && slackChannel.length > 0
-              ? { channelForSlackChannel: () => slackChannel }
-              : {}),
-          };
-        }
-
-        const linearSecret = env.LINEAR_WEBHOOK_SECRET?.trim();
-        if (linearSecret) {
-          const linearChannel = env.LINEAR_WEBHOOK_CHANNEL?.trim();
-          routerOpts.linear = {
-            secret: linearSecret,
-            board: teamBoard,
-            syncKey: "linear/boardwalk",
-            mode: resolveDeliveryMode(env.LINEAR_WEBHOOK_MODE),
-            ...(linearChannel !== undefined && linearChannel.length > 0
-              ? { channelForTeam: () => linearChannel }
-              : {}),
-          };
-        }
-
-        const webhookRouter = createSyncWebhookRouter(routerOpts);
+        const webhookRouter = webhookRouterFor(env, baseUrl);
         const webhookResponse = await webhookRouter(request);
         if (webhookResponse !== null) {
           return webhookResponse;
