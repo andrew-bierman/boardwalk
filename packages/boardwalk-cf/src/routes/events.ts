@@ -17,14 +17,17 @@
  *  - `last` reads the newest `last` (1..100) matching readable events in
  *    chronological order, walking backward through the journal with `cursor`
  *    anchored at the journal head so polling onward with `after` repeats nothing.
- *    `last` answers immediately and rejects `after` or `wait`.
+ *    `last` answers immediately and rejects `after` or `wait`. Each of its
+ *    events carries its message as it is now, and what the message no longer
+ *    carries is left out.
  *
  * Filters (`channel`, `re`, `by`, `mentions`, `label`, `from`, `text`) run
  * against the message as it stands when the row is read, the protocol's
  * "matched before the event or after it" arm. Label conditions match a
  * message's own labels or its thread root's, through the shared matchers in
  * `model/filters.ts`; mention filters match both `@handle` text and resolved
- * `@[actor-id]` mentions. Bookkeeping entries (`actor.seen`, delivery
+ * `@[actor-id]` mentions. A label change also matches on the labels it
+ * replaced, so a message is seen to leave a view. Bookkeeping entries (`actor.seen`, delivery
  * receipts, claim renewals) stay out of the feed unless `all` asks for them.
  *
  * The caller of `createEventsRoutes` wires the store's post-commit wake into
@@ -45,6 +48,7 @@ import { decodeEventCursor } from "../model/cursors.ts";
 import { messageRef, redactTombstone } from "../model/messages.ts";
 import {
   isEventVisible,
+  labelsBefore,
   matchesLabelsWithRoot,
   matchesMention,
   type LabelCondition,
@@ -169,17 +173,6 @@ function threadRefOf(payload: JsonValue): string | null {
   return typeof thread === "number" ? messageRef(thread) : null;
 }
 
-/** The writer an event's payload carries, or null for the types without one. */
-function writerOf(
-  payload: JsonValue,
-): { actor: string; principal: string } | null {
-  if (!isRecord(payload) || !isRecord(payload.by)) return null;
-  const actor = payload.by.actor;
-  const principal = payload.by.principal;
-  if (typeof actor !== "string" || typeof principal !== "string") return null;
-  return { actor, principal };
-}
-
 /** The actor a caller writes as: the same ids the post path records. */
 export function callerActorOf(caller: Caller): { id: string; handle: string } {
   if ("identity" in caller) {
@@ -241,22 +234,15 @@ function matchesFilters(
     if (thread !== input.re) return false;
   }
   if (input.by !== undefined) {
-    const by = writerOf(payload);
-    const actorId = by?.actor ?? message?.by.actor ?? null;
+    // The message's author, whoever reacted to it or labeled it.
+    if (message === null) return false;
+    const id = message.by.actor;
     if (input.by === "me") {
-      if (actorId !== me.id) return false;
+      if (id !== me.id) return false;
     } else {
-      const { knownHandles } = lookups();
       const handle =
-        actorId !== null && message !== null && actorId === message.by.actor
-          ? (message.author?.handle ?? knownHandles.get(actorId) ?? null)
-          : actorId !== null
-            ? (knownHandles.get(actorId) ?? null)
-            : null;
-      const matched =
-        actorId !== null &&
-        matchesActorFilter(input.by, { id: actorId, handle });
-      if (!matched) return false;
+        message.author?.handle ?? lookups().knownHandles.get(id) ?? null;
+      if (!matchesActorFilter(input.by, { id, handle })) return false;
     }
   }
   if (input.mentions !== undefined && input.mentions !== "") {
@@ -282,18 +268,22 @@ function matchesFilters(
   }
   if (input.label !== undefined) {
     if (message === null) return false;
-    for (const condition of input.label as ReadonlyArray<LabelCondition>) {
-      const [name, values] = condition;
+    const conditions = (input.label as ReadonlyArray<LabelCondition>).filter(
+      ([name, values]) =>
+        !(
+          !message.deleted &&
+          name === "board.task" &&
+          values !== null &&
+          values.includes("ready") &&
+          (row.type === "task.ready" || row.type === "task.claimed")
+        ),
+    );
+    if (!matchesLabelsWithRoot(message.labels, rootLabels, conditions)) {
+      const before = labelsBefore(row, message);
       if (
-        !message.deleted &&
-        name === "board.task" &&
-        values !== null &&
-        values.includes("ready") &&
-        (row.type === "task.ready" || row.type === "task.claimed")
+        before === null ||
+        !matchesLabelsWithRoot(before, rootLabels, conditions)
       ) {
-        continue;
-      }
-      if (!matchesLabelsWithRoot(message.labels, rootLabels, [condition])) {
         return false;
       }
     }
@@ -365,6 +355,32 @@ function messageForEvent(
 }
 
 /**
+ * Whether a row's point still stands on its message as it is now. The feed's
+ * newest events leave out a reaction since removed, and a task's failure or
+ * hold since cleared.
+ */
+function stillStands(row: JournalEntry, now: MessageView | null): boolean {
+  if (now === null || !isRecord(row.payload)) return true;
+  const { emoji, reason } = row.payload;
+  switch (row.type) {
+    case "reaction.added":
+    case "reaction.removed":
+      return (
+        typeof emoji === "string" &&
+        row.actor !== null &&
+        Object.hasOwn(now.reactions, emoji) &&
+        now.reactions[emoji]?.includes(row.actor) === true
+      );
+    case "task.failed":
+      return now.task?.reason === reason;
+    case "task.blocked":
+      return now.task?.blocked?.reason === reason;
+    default:
+      return true;
+  }
+}
+
+/**
  * One journal row → one Board event view: the seq is the cursor, the row's
  * type and time carry over, the payload reads as clients see it — ids as refs,
  * a claim's token left out, the board's own label namespace folded away — and
@@ -390,6 +406,15 @@ function toEventView(
     if ("text" in payload) payload.text = message.text;
     if ("labels" in payload) payload.labels = message.labels;
     if ("channel" in payload) payload.channel = message.channel;
+    if (isRecord(payload.set)) {
+      payload.set = Object.fromEntries(
+        Object.entries(payload.set).filter(
+          ([name, value]) =>
+            Object.hasOwn(message.labels, name) &&
+            message.labels[name] === value,
+        ),
+      );
+    }
   }
   const event = {
     cursor: String(row.seq),
@@ -558,19 +583,18 @@ export function createEventsRoutes(
       if (rows.length === 0) break;
       for (const row of rows) {
         const id = messageIdOf(row.payload);
-        const message = messageForEvent(
-          row,
-          id === null ? null : readCached(id),
-        );
+        const now = id === null ? null : readCached(id);
+        const message = messageForEvent(row, now);
         const rootLabels =
           input.label !== undefined && input.label.length > 0
             ? rootLabelsOf(message, readCached)
             : null;
         if (
           isReadable(access, row, message) &&
-          matchesFilters(row, message, input, lookups, me, rootLabels)
+          matchesFilters(row, message, input, lookups, me, rootLabels) &&
+          stillStands(row, now)
         ) {
-          collected.push(toEventView(row, message, authors(), true));
+          collected.push(toEventView(row, now, authors(), true));
           if (collected.length >= last) break;
         }
       }

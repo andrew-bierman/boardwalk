@@ -8,7 +8,13 @@
  *
  * 100% `workerd`-compatible — zero Node/Bun-only imports.
  */
-import type { Board, MessageView, ThreadSummaryView } from "@vercel/board";
+import {
+  BoardError,
+  HttpError,
+  type Board,
+  type MessageView,
+  type ThreadSummaryView,
+} from "@vercel/board";
 import type { LayeredAuthenticator } from "boardwalk-cf";
 import { CloudflareSandboxRunner } from "./runners/sandbox.ts";
 import type {
@@ -504,6 +510,36 @@ async function stampAndDispatchTask(
 }
 
 /**
+ * Cancels a run's open tasks and stops what was dispatched for them, answering
+ * the ids it canceled. A task that settled meanwhile is passed over; any other
+ * failure throws, so the caller leaves the run running for a later try.
+ */
+async function cancelOpenTasks(
+  board: Board,
+  runner: Runner,
+  tasks: readonly ThreadSummaryView[],
+  reason: string,
+): Promise<string[]> {
+  const canceled: string[] = [];
+  for (const { message } of tasks) {
+    try {
+      await board.tasks.cancel(message.id, reason);
+      canceled.push(message.id);
+    } catch (error) {
+      const settled =
+        (error instanceof HttpError || error instanceof BoardError) &&
+        error.status === 409;
+      if (!settled) throw error;
+    }
+    const dispatchedRunId = message.labels["swarm.dispatched"];
+    if (dispatchedRunId) {
+      await runner.stop(dispatchedRunId).catch(() => {});
+    }
+  }
+  return canceled;
+}
+
+/**
  * Cron-callable reconciler: paginates active runs in `${prefix}/runs`, stops
  * runs past their time limit, marks finished runs completed/failed, recovers
  * stuck/expired dispatches, and dispatches ready tasks to push or sandbox
@@ -553,20 +589,13 @@ export async function reconcileSwarm(
 
     if (expired) {
       try {
+        await cancelOpenTasks(
+          board,
+          activeRunner,
+          openTasks,
+          `swarm run ${run.slug} exceeded its ${run.timeLimitMinutes}m time limit`,
+        );
         await board.label(run.threadId, { set: { "swarm.status": "stopped" } });
-        for (const taskSummary of openTasks) {
-          await board.tasks
-            .cancel(
-              taskSummary.message.id,
-              `swarm run ${run.slug} exceeded its ${run.timeLimitMinutes}m time limit`,
-            )
-            .catch(() => {});
-          const dispatchedRunId =
-            taskSummary.message.labels["swarm.dispatched"];
-          if (dispatchedRunId) {
-            await activeRunner.stop(dispatchedRunId).catch(() => {});
-          }
-        }
         await board
           .reply(
             run.threadId,
@@ -968,6 +997,11 @@ function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
 }
 
+function eventLine(ev) {
+  const channel = ev.message?.channel || ev.payload?.channel || "";
+  return (ev.type || "event") + " · " + channel + " · " + (ev.createdAt || "");
+}
+
 function renderSnapshot(snap) {
   if (statsEl && snap.tasksByState !== undefined) {
     const byState = snap.tasksByState || {};
@@ -1001,7 +1035,7 @@ function renderSnapshot(snap) {
   }
   if (feedEl && Array.isArray(snap.recentEvents)) {
     feedEl.innerHTML = snap.recentEvents.slice(-MAX_FEED_ITEMS).reverse().map((ev) =>
-      '<div class="feed-item mono">' + esc(ev.kind || "event") + ' · ' + esc(ev.channel || "") + ' · ' + esc(ev.at || "") + '</div>'
+      '<div class="feed-item mono">' + esc(eventLine(ev)) + '</div>'
     ).join("");
   }
 }
@@ -1068,7 +1102,7 @@ source.addEventListener("board", (ev) => {
     const item = JSON.parse(ev.data);
     const div = document.createElement("div");
     div.className = "feed-item mono";
-    div.textContent = (item.kind || "event") + " · " + (item.channel || "") + " · " + (item.at || "");
+    div.textContent = eventLine(item);
     feedEl.prepend(div);
     while (feedEl.children.length > MAX_FEED_ITEMS) {
       feedEl.lastElementChild?.remove();
@@ -1199,6 +1233,14 @@ export async function handleSwarmRequest(
             400,
             "invalid_request",
             `goal must be a non-empty string up to ${MAX_GOAL_LENGTH} characters`,
+          );
+        }
+        // The run's thread holds the goal escaped, but its tasks hold it as it is.
+        if (goal.includes("\0") || !goal.isWellFormed()) {
+          return appJsonError(
+            400,
+            "invalid_request",
+            "goal must not contain a NUL character or a lone surrogate",
           );
         }
 
@@ -1404,29 +1446,28 @@ export async function handleSwarmRequest(
         );
       }
 
+      // A run that already ended keeps the outcome it ended with.
+      if (target.status !== "running") {
+        return appJson({
+          ok: true,
+          slug,
+          status: target.status,
+          canceledTasks: [],
+        });
+      }
+
+      const runTasks = await listAllTasks(ctx.board, target.channel);
+      const canceledTasks = await cancelOpenTasks(
+        ctx.board,
+        ctx.resolveRunner(target.runner, target.runnerMode),
+        runTasks.filter((t) =>
+          OPEN_TASK_STATES.has(t.message.task?.state ?? ""),
+        ),
+        `swarm run ${slug} stopped by ${authResult.handle}`,
+      );
       await ctx.board.label(target.threadId, {
         set: { "swarm.status": "stopped" },
       });
-
-      const runTasks = await listAllTasks(ctx.board, target.channel);
-      const activeRunner = ctx.resolveRunner(target.runner, target.runnerMode);
-      const canceledTasks: string[] = [];
-
-      for (const summary of runTasks) {
-        const state = summary.message.task?.state ?? "";
-        if (!OPEN_TASK_STATES.has(state)) continue;
-        await ctx.board.tasks
-          .cancel(
-            summary.message.id,
-            `swarm run ${slug} stopped by ${authResult.handle}`,
-          )
-          .catch(() => {});
-        canceledTasks.push(summary.message.id);
-        const dispatchedId = summary.message.labels["swarm.dispatched"];
-        if (dispatchedId) {
-          await activeRunner.stop(dispatchedId).catch(() => {});
-        }
-      }
 
       await ctx.board
         .reply(

@@ -18,7 +18,7 @@
  *    for them.
  */
 import { extractMentionTerms, matchesMentionFilter } from "./profiles.ts";
-import type { BoardLabels } from "./types.ts";
+import type { BoardLabels, JsonValue } from "./types.ts";
 
 /** A label condition: its name, and accepted values, or null for any value. */
 export type LabelCondition = readonly [
@@ -82,6 +82,35 @@ export function matchesLabelsWithRoot(
     return false;
   }
   return true;
+}
+
+/**
+ * A message's labels as they were before a `labels.changed` row, or null when
+ * the row doesn't say: another type, a deleted message, or a row journaled
+ * before the old values were kept in it.
+ */
+export function labelsBefore(
+  row: { type: string; payload: JsonValue },
+  message: { labels: BoardLabels; deleted: boolean },
+): BoardLabels | null {
+  const { type, payload } = row;
+  if (type !== "labels.changed" || message.deleted) return null;
+  if (typeof payload !== "object" || payload === null) return null;
+  if (Array.isArray(payload)) return null;
+  const { set, unset, was } = payload;
+  if (typeof was !== "object" || was === null || Array.isArray(was)) {
+    return null;
+  }
+  const before: BoardLabels = { ...message.labels };
+  const touched = [
+    ...Object.keys(set ?? {}),
+    ...(Array.isArray(unset) ? unset : []),
+  ];
+  for (const name of touched) if (typeof name === "string") delete before[name];
+  for (const [name, value] of Object.entries(was)) {
+    if (typeof value === "string") before[name] = value;
+  }
+  return before;
 }
 
 /**

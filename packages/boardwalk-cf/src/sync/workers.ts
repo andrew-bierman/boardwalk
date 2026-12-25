@@ -9,7 +9,6 @@
  */
 
 import {
-  BoardError,
   HttpError,
   type Board,
   type LeasedSourceEvent,
@@ -55,6 +54,8 @@ const EVENT_ID_DIGEST_HEX = 32;
 /** How many replies one page of a thread scan reads, and how many pages past the newest it goes. */
 const THREAD_SCAN_PAGE = 200;
 const THREAD_SCAN_PAGES_MAX = 10;
+/** How many times one delivery runs when others keep landing ahead of its writes. */
+const DELIVERY_RUNS_MAX = 5;
 /** How long a sender is asked to wait when its inbox is full. */
 const INBOX_FULL_RETRY_AFTER_SECONDS = 60;
 /** The longest text a board message holds, per the protocol. */
@@ -187,13 +188,41 @@ function errorStatus(error: unknown): number | null {
   return typeof status === "number" ? status : null;
 }
 
+/** What the board answers a write another delivery got in ahead of. */
+const LOST_RACE_CODES: ReadonlySet<unknown> = new Set([
+  "already_synced",
+  "label_conflict",
+  "revision_conflict",
+]);
+
+/**
+ * Whether another delivery landed between this one's reads and its write. The
+ * same delivery run again reads what landed, and finds its place after it.
+ */
+function isLostRace(error: unknown): boolean {
+  return (
+    errorStatus(error) === 409 &&
+    LOST_RACE_CODES.has((error as { code?: unknown }).code)
+  );
+}
+
 /**
  * Whether the board refused a request (a 4xx) rather than failing at it. A
  * refusal is the same on every retry; anything else is worth retrying.
  */
 function isRefusal(error: unknown): boolean {
   const status = errorStatus(error);
-  return status !== null && status >= 400 && status < 500;
+  return status !== null && status >= 400 && status < 500 && !isLostRace(error);
+}
+
+/** Whether a change was refused because its message is deleted. */
+function isMessageGone(error: unknown): boolean {
+  const status = errorStatus(error);
+  const code = (error as { code?: unknown } | null)?.code;
+  return (
+    (status === 400 && code === "message_deleted") ||
+    (status === 404 && code === "message_not_found")
+  );
 }
 
 function isInboxFullError(error: unknown): boolean {
@@ -201,17 +230,6 @@ function isInboxFullError(error: unknown): boolean {
     errorStatus(error) === 429 &&
     (error as { code?: unknown }).code === "inbox_full"
   );
-}
-
-function isAlreadySyncedError(error: unknown): boolean {
-  if (error instanceof HttpError || error instanceof BoardError) {
-    return error.status === 409 && error.code === "already_synced";
-  }
-  if (typeof error === "object" && error !== null) {
-    const record = error as { status?: unknown; code?: unknown };
-    return record.status === 409 && record.code === "already_synced";
-  }
-  return false;
 }
 
 function resolveChannelMap<TPayload>(
@@ -356,7 +374,13 @@ async function deliverOrRefuse(
   input: DeliveryInput,
 ): Promise<DeliveryResult | Response> {
   try {
-    return await deliverSyncEvent(input);
+    for (let run = 1; ; run++) {
+      try {
+        return await deliverSyncEvent(input);
+      } catch (error) {
+        if (!isLostRace(error) || run >= DELIVERY_RUNS_MAX) throw error;
+      }
+    }
   } catch (error) {
     if (!isInboxFullError(error)) throw error;
     return jsonResponse({ ok: false, error: "inbox_full" }, 503, {
@@ -453,81 +477,66 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
         };
       }
 
-      try {
-        const imported = await input.board.syncImport({
-          op: "post",
-          from: input.syncKey,
-          author: ev.author,
-          channel: input.boardChannel,
-          text,
-          labels: input.importLabels,
-          origin,
-          id: eventId,
-        });
-        return {
-          mode: "import",
-          eventId,
-          messageId: imported.message,
-          channel: input.boardChannel,
-        };
-      } catch (error) {
-        if (!isAlreadySyncedError(error)) {
-          throw error;
-        }
-        const raced = await input.board.syncFind({
-          thread: ev.thread,
-          message: ev.message,
-        });
-        if (raced.message !== null) {
-          return {
-            mode: "import",
-            eventId,
-            messageId: raced.message,
-            channel: input.boardChannel,
-          };
-        }
-        if (raced.thread !== null) {
-          const imported = await input.board.syncImport({
-            op: "post",
-            from: input.syncKey,
-            author: ev.author,
-            re: raced.thread,
-            text,
-            labels: input.importLabels,
-            origin,
-            id: eventId,
-          });
-          return {
-            mode: "import",
-            eventId,
-            messageId: imported.message,
-            channel: input.boardChannel,
-          };
-        }
-        throw error;
-      }
+      const imported = await input.board.syncImport({
+        op: "post",
+        from: input.syncKey,
+        author: ev.author,
+        channel: input.boardChannel,
+        text,
+        labels: input.importLabels,
+        origin,
+        id: eventId,
+      });
+      return {
+        mode: "import",
+        eventId,
+        messageId: imported.message,
+        channel: input.boardChannel,
+      };
     }
 
     case "edited": {
       const text = fitEditText(ev.text);
-      if (stamp !== null) {
+      const markLabel = `${input.platform}.updated_at`;
+      const target = await input.board.syncFind({
+        thread: ev.thread,
+        message: ev.message,
+      });
+      // An edit that outran its message's create lands as the message, in a
+      // thread the board already has: the create then finds it here, and its
+      // older text never shows. One deleted before it arrived stays off.
+      if (target.message === null && target.thread !== null) {
+        return deliverSyncEvent({
+          ...input,
+          event: {
+            channel: ev.channel,
+            thread: ev.thread,
+            subthread: ev.subthread,
+            kind: "message",
+            message: ev.message,
+            isRoot: false,
+            text,
+            context: null,
+            author: ev.author,
+          },
+          importLabels: {
+            ...input.importLabels,
+            ...(stamp === null ? {} : { [markLabel]: stamp }),
+          },
+        });
+      }
+      let revision: number | undefined;
+      if (stamp !== null && target.message !== null) {
         // The guard is best-effort. Only a finding that this event is stale
         // skips the edit; a guard the board refuses (no read or label
         // permission, a message already at its label cap) leaves the edit to
         // apply unguarded, as it would without an update time.
-        const markLabel = `${input.platform}.updated_at`;
         let staleId: string | null = null;
         try {
-          const target = await input.board.syncFind({
-            thread: ev.thread,
-            message: ev.message,
-          });
-          const current =
-            target.message === null
-              ? null
-              : await readThreadMessage(input.board, target.message);
+          const current = await readThreadMessage(input.board, target.message);
           if (current !== null && !current.deleted) {
-            const order = orderAgainst(stamp, current.labels[markLabel]);
+            const applied = current.labels[markLabel];
+            const order = orderAgainst(stamp, applied);
             // A redelivered older edit must not undo a newer one; one from the
             // same instant applies unless it would change nothing.
             if (
@@ -538,9 +547,12 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
             } else {
               // The mark lands before the text: a retry of this same event
               // after a failed edit is from the same instant and still applies.
+              // Both hold only while no other edit has landed since the read.
               await input.board.label(current.id, {
                 set: { [markLabel]: stamp },
+                if: { [markLabel]: applied ?? null },
               });
+              revision = current.revision;
             }
           }
         } catch (error) {
@@ -555,20 +567,30 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
           };
         }
       }
-      const imported = await input.board.syncImport({
-        op: "edit",
-        from: input.syncKey,
-        author: ev.author,
-        origin: {
-          thread: ev.thread,
-          message: ev.message,
-        },
-        text,
-      });
+      let messageId: string | null;
+      try {
+        const imported = await input.board.syncImport({
+          op: "edit",
+          from: input.syncKey,
+          author: ev.author,
+          origin: {
+            thread: ev.thread,
+            message: ev.message,
+          },
+          text,
+          ...(revision !== undefined ? { revision } : {}),
+        });
+        messageId = imported.message;
+      } catch (error) {
+        // An edit delivered after its message's delete has nothing to change,
+        // and no retry would give it anything.
+        if (!isMessageGone(error)) throw error;
+        messageId = target.message;
+      }
       return {
         mode: "import",
         eventId,
-        messageId: imported.message,
+        messageId,
         channel: input.boardChannel ?? ev.channel,
       };
     }
@@ -672,33 +694,39 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
         let stale = false;
         let unchanged = false;
         let sameStamp = false;
-        let threadRootText: string | null = null;
-        if (stamp !== null) {
-          // A read the board refuses leaves the event to apply unguarded.
-          try {
-            const root = (
-              await input.board.thread(existing.thread, { limit: 1 })
-            ).message;
-            const order = orderAgainst(stamp, root.labels[markLabel]);
-            stale = order === "older";
-            sameStamp = order === "same";
-            threadRootText = root.deleted ? null : root.text;
-            unchanged =
-              order === "same" &&
-              Object.entries(labels).every(
-                ([name, value]) => root.labels[name] === value,
-              );
-          } catch (error) {
-            if (!isRefusal(error)) throw error;
-          }
+        let root: MessageView | null = null;
+        // A read the board refuses leaves the event to apply unguarded.
+        try {
+          root = (await input.board.thread(existing.thread, { limit: 1 }))
+            .message;
+        } catch (error) {
+          if (!isRefusal(error)) throw error;
         }
-        if (!stale && !unchanged) {
+        const applied = root?.labels[markLabel];
+        if (stamp !== null && root !== null) {
+          const held = root.labels;
+          const order = orderAgainst(stamp, applied);
+          stale = order === "older";
+          sameStamp = order === "same";
+          unchanged =
+            order === "same" &&
+            Object.entries(labels).every(
+              ([name, value]) => held[name] === value,
+            );
+        }
+        // A deleted root takes no labels.
+        if (!stale && !unchanged && root?.deleted !== true) {
           // A mark the board refuses (a root at its label cap, say) must not
           // cost the event its labels: they are then written on their own.
           let markRefused = false;
           if (stamp !== null) {
             try {
-              await input.board.label(existing.thread, { set: marked });
+              await input.board.label(existing.thread, {
+                set: marked,
+                ...(root !== null
+                  ? { if: { [markLabel]: applied ?? null } }
+                  : {}),
+              });
             } catch (error) {
               if (!isRefusal(error)) throw error;
               markRefused = true;
@@ -717,6 +745,16 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
           message: rootOriginMessage,
         });
         const hasLifecycleRoot = rootCheck.message !== null;
+        // The issue itself was removed: what arrives for it later has nothing
+        // to change and no thread to say it in.
+        if (root?.deleted === true && rootCheck.message === existing.thread) {
+          return {
+            mode: "import",
+            eventId,
+            messageId: existing.thread,
+            channel: input.boardChannel ?? ev.channel,
+          };
+        }
 
         if (ev.createRoot) {
           // Pure retry of an already-imported lifecycle root -> idempotent no-op.
@@ -767,7 +805,7 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
             const lifecycleRoot = rootCheck.message;
             if (sameStamp && lifecycleRoot !== null) {
               if (lifecycleRoot === existing.thread) {
-                sameText = threadRootText === rootText;
+                sameText = root?.text === rootText;
               } else {
                 // A read the board refuses leaves the retitle to apply.
                 try {
@@ -791,6 +829,12 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
                 author: ev.author,
                 origin: { thread: ev.thread, message: rootOriginMessage },
                 text: rootText,
+                // Only while no newer retitle has landed since the read.
+                ...(stamp !== null &&
+                root !== null &&
+                lifecycleRoot === existing.thread
+                  ? { revision: root.revision }
+                  : {}),
               });
               lastMessageId = edited.message ?? lastMessageId;
             }
@@ -856,44 +900,28 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
         ev.reply && !ev.createRoot
           ? fitText(`${rootText}\n\n${ev.reply}`)
           : rootText;
-      try {
-        const imported = await input.board.syncImport({
-          op: "post",
-          from: input.syncKey,
-          author: ev.author,
-          channel: input.boardChannel,
-          text: initialText,
-          labels: marked,
-          origin: {
-            channel: ev.channel,
-            thread: ev.thread,
-            subthread: null,
-            message: rootOriginMessage,
-            context: null,
-          },
-          id: eventId,
-        });
-        return {
-          mode: "import",
-          eventId,
-          messageId: imported.message,
-          channel: input.boardChannel,
-        };
-      } catch (error) {
-        if (!isAlreadySyncedError(error)) {
-          throw error;
-        }
-        const raced = await input.board.syncFind({ thread: ev.thread });
-        if (raced.thread !== null) {
-          return {
-            mode: "import",
-            eventId,
-            messageId: raced.thread,
-            channel: input.boardChannel,
-          };
-        }
-        throw error;
-      }
+      const imported = await input.board.syncImport({
+        op: "post",
+        from: input.syncKey,
+        author: ev.author,
+        channel: input.boardChannel,
+        text: initialText,
+        labels: marked,
+        origin: {
+          channel: ev.channel,
+          thread: ev.thread,
+          subthread: null,
+          message: rootOriginMessage,
+          context: null,
+        },
+        id: eventId,
+      });
+      return {
+        mode: "import",
+        eventId,
+        messageId: imported.message,
+        channel: input.boardChannel,
+      };
     }
   }
 }
@@ -1855,7 +1883,11 @@ export function createLinearWebhookHandler(
     }
 
     const teamKey = resolveLinearTeamKey(data);
-    const bodyHash = (await sha256Hex(bodyRead.bytes)).slice(0, 32);
+    // `webhookTimestamp` says when this request was sent, not what happened:
+    // the same event sent again under a new one keeps its id.
+    const bodyHash = (
+      await sha256Hex(JSON.stringify({ ...parsed, webhookTimestamp: null }))
+    ).slice(0, 32);
     const externalChannel = `${options.syncKey}:${teamKey}`;
 
     let issueId: string | null;

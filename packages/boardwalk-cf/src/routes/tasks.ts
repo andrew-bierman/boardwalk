@@ -163,6 +163,24 @@ function notATask(id: string): HttpError {
   return new HttpError(404, "not_a_task", `not a task: ${id}`);
 }
 
+/** An actor's ID, as against a handle, which several can share. */
+const ACTOR_ID = /^[^\s:]+:\S+$/;
+
+/**
+ * The handle a task's owner goes by: their own, or the one a profile of theirs
+ * shows before its first `/` when they only ever wrote through profiles.
+ */
+function ownerHandleOf(
+  root: MessageView,
+  owner: string,
+  knownHandles: ReadonlyMap<string, string>,
+): string | undefined {
+  const known = knownHandles.get(owner);
+  if (known !== undefined || root.by.principal !== owner) return known;
+  const handle = root.author?.handle;
+  return root.by.actor === owner ? handle : handle?.split("/")[0];
+}
+
 function batchNotFound(id: string): HttpError {
   return new HttpError(
     404,
@@ -468,6 +486,7 @@ function claimRefusalOf(task: TaskView, actorId: string): HttpError | null {
     case "blocked":
       return conflictError("task_blocked", "the task is held");
     case "completed":
+    case "failed":
     case "canceled":
       return conflictError("task_finished", "the task is finished");
     case "claimed":
@@ -662,7 +681,11 @@ export function createTasksRoutes(
             );
 
       const knownHandles = new Map<string, string>();
-      if (query.by !== undefined || query.for !== undefined) {
+      if (
+        query.by !== undefined ||
+        query.owner !== undefined ||
+        query.for !== undefined
+      ) {
         for (const entry of store.seenActors()) {
           if (entry.author.view !== null) {
             knownHandles.set(entry.author.by.actor, entry.author.view.handle);
@@ -709,10 +732,10 @@ export function createTasksRoutes(
           if (!matched) continue;
         }
         if (query.owner !== undefined) {
-          const matched =
-            task.owner === query.owner ||
-            (root.by.principal === task.owner &&
-              root.author?.handle === query.owner);
+          const matched = matchesActorFilter(query.owner, {
+            id: task.owner,
+            handle: ownerHandleOf(root, task.owner, knownHandles),
+          });
           if (!matched) continue;
         }
         if (query.for !== undefined) {
@@ -852,22 +875,28 @@ export function createTasksRoutes(
             }
           }
         }
-        const adopted = store.adoptTask(input.re, {
-          owner: identity.principalId,
-          actor: identity.actorId,
-          by: author.by,
-          needs,
-          for: forWho,
+        const threadId = input.re;
+        return store.together(() => {
+          const adopted = store.adoptTask(threadId, {
+            owner: identity.principalId,
+            actor: identity.actorId,
+            by: author.by,
+            needs,
+            for: forWho,
+          });
+          if (!adopted.ok) throw refusalToError(adopted.refusal);
+          if (!claiming) return { task: viewOf(adopted.value) };
+          const taken = store.claimTask(adopted.value.id, {
+            token: newClaimToken(input.token),
+            actor: identity.actorId,
+            leaseSeconds,
+          });
+          if (!taken.ok) throw refusalToError(taken.refusal);
+          return {
+            task: viewOf(taken.value.message),
+            claim: taken.value.claim,
+          };
         });
-        if (!adopted.ok) throw refusalToError(adopted.refusal);
-        if (!claiming) return { task: viewOf(adopted.value) };
-        const taken = store.claimTask(adopted.value.id, {
-          token: newClaimToken(input.token),
-          actor: identity.actorId,
-          leaseSeconds,
-        });
-        if (!taken.ok) throw refusalToError(taken.refusal);
-        return { task: viewOf(taken.value.message), claim: taken.value.claim };
       }
       if (input.channel === undefined) {
         throw badRequest("a task needs a channel, or a thread to make one of");
@@ -897,6 +926,28 @@ export function createTasksRoutes(
       options.validateBlocks?.(text);
       const claiming = input.claim === true;
       if (claiming) ensureClaimPermission(identity, channel);
+      ensureClientId(caller, input.id, identity.principalId);
+      // A retry of one that landed gets the task without its claim, whatever
+      // became since of what it needs.
+      if (input.id !== undefined) {
+        const found = store.findByClient(input.id);
+        if (found.ok) {
+          const message = viewOf(found.value);
+          if (
+            wroteAs(identity, message.by) &&
+            message.re === null &&
+            message.task !== undefined &&
+            message.channel === channel
+          ) {
+            return { task: message };
+          }
+          throw conflictError(
+            "duplicate_id",
+            "that id was already used for a different write",
+          );
+        }
+      }
+
       const needs = checkedNeeds(identity, input.needs ?? [], null);
       const forWho = ensureFor(input.for ?? null, identity.principalId);
       if (
@@ -925,27 +976,6 @@ export function createTasksRoutes(
         }
       }
 
-      ensureClientId(caller, input.id, identity.principalId);
-      // A retry of one that landed gets the task without it.
-      if (input.id !== undefined) {
-        const found = store.findByClient(input.id);
-        if (found.ok) {
-          const message = viewOf(found.value);
-          if (
-            wroteAs(identity, message.by) &&
-            message.re === null &&
-            message.task !== undefined &&
-            message.channel === channel
-          ) {
-            return { task: message };
-          }
-          throw conflictError(
-            "duplicate_id",
-            "that id was already used for a different write",
-          );
-        }
-      }
-
       const base: CreateTaskInput = {
         channel,
         text,
@@ -959,17 +989,19 @@ export function createTasksRoutes(
         for: forWho,
       };
       // A claim rides its own fenced write, so its journal row and epoch are
-      // the claim's own: made ready first, claimed second, all in one turn.
-      const made = store.createTask({ ...base, claim: false });
-      if (!made.ok) throw refusalToError(made.refusal);
-      if (!claiming) return { task: viewOf(made.value.message) };
-      const taken = store.claimTask(made.value.message.id, {
-        token: newClaimToken(input.token),
-        actor: identity.actorId,
-        leaseSeconds,
+      // the claim's own: made ready first, claimed second, both or neither.
+      return store.together(() => {
+        const made = store.createTask({ ...base, claim: false });
+        if (!made.ok) throw refusalToError(made.refusal);
+        if (!claiming) return { task: viewOf(made.value.message) };
+        const taken = store.claimTask(made.value.message.id, {
+          token: newClaimToken(input.token),
+          actor: identity.actorId,
+          leaseSeconds,
+        });
+        if (!taken.ok) throw refusalToError(taken.refusal);
+        return { task: viewOf(taken.value.message), claim: taken.value.claim };
       });
-      if (!taken.ok) throw refusalToError(taken.refusal);
-      return { task: viewOf(taken.value.message), claim: taken.value.claim };
     },
 
     /**
@@ -1176,7 +1208,13 @@ export function createTasksRoutes(
     ): Promise<Protocol["createdTasks"]["output"]> {
       const identity = identityOf(caller);
       const found = store.findBatch(input.id);
-      if (!found.ok || found.value.principal !== identity.principalId) {
+      if (
+        !found.ok ||
+        !wroteAs(identity, {
+          actor: found.value.actor ?? found.value.principal,
+          principal: found.value.principal,
+        })
+      ) {
         throw batchNotFound(input.id);
       }
       if (
@@ -1188,6 +1226,14 @@ export function createTasksRoutes(
           "duplicate_id",
           "that id was already used for a different write",
         );
+      }
+      // One batch is in one channel: a caller narrowed out of it sees no batch.
+      if (
+        found.value.tasks.some(
+          (task) => !identity.access.readable(task.channel),
+        )
+      ) {
+        throw batchNotFound(input.id);
       }
       return { tasks: found.value.tasks.map(viewOf) };
     },
@@ -1212,6 +1258,13 @@ export function createTasksRoutes(
       const leaseSeconds = leaseOrThrow(input.lease);
       if ((input.from?.length ?? 0) > FROM_MAX) {
         throw badRequest(`a claim names ${FROM_MAX} owners in from at most`);
+      }
+      for (const owner of input.from ?? []) {
+        if (ACTOR_ID.test(owner)) continue;
+        throw badRequest(
+          `from: ${owner} is a handle, which several can share: name the owner by ID`,
+          "invalid_from",
+        );
       }
       const owners = new Set<string>([
         identity.principalId,

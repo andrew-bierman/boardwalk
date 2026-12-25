@@ -39,6 +39,7 @@ export interface R2BucketLike {
         contentType?: string;
       };
       sha256?: ArrayBuffer | string;
+      onlyIf?: { etagDoesNotMatch?: string };
     },
   ): Promise<R2ObjectLike | null>;
   get(key: string): Promise<R2ObjectBodyLike | null>;
@@ -63,6 +64,11 @@ export interface BlobPutOptions {
   maxBytes?: number;
   /** Optional exact expected byte length (checked before SHA-256 when supported). */
   exactBytes?: number;
+  /**
+   * Store only while nothing is under the key, checked as the write commits;
+   * otherwise throws `BlobExistsError` and leaves what is there alone.
+   */
+  ifAbsent?: boolean;
 }
 
 export interface BlobStore {
@@ -91,6 +97,14 @@ export class BlobSizeError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "BlobSizeError";
+  }
+}
+
+/** Thrown by an `ifAbsent` put when the key already holds an object. */
+export class BlobExistsError extends Error {
+  constructor(message = "an object is already stored under this key") {
+    super(message);
+    this.name = "BlobExistsError";
   }
 }
 
@@ -211,6 +225,10 @@ export class MemoryBlobStore implements BlobStore {
         );
       }
     }
+    // Nothing awaits between this check and the write, so two puts can't both pass it.
+    if (options?.ifAbsent === true && this.objects.has(this.fullKey(key))) {
+      throw new BlobExistsError();
+    }
     const copy = bytes.slice();
     this.objects.set(this.fullKey(key), { data: copy, contentType });
     return { size: copy.byteLength };
@@ -282,6 +300,9 @@ export class R2BlobStore implements BlobStore {
       stored = await this.bucket.put(this.fullKey(key), data, {
         httpMetadata: { contentType },
         ...(options?.sha256 !== undefined ? { sha256: options.sha256 } : {}),
+        ...(options?.ifAbsent === true
+          ? { onlyIf: { etagDoesNotMatch: "*" } }
+          : {}),
       });
     } catch (error) {
       if (
@@ -298,6 +319,10 @@ export class R2BlobStore implements BlobStore {
         throw new BlobChecksumError(error.message);
       }
       throw error;
+    }
+    // R2 answers null, storing nothing, when the condition fails.
+    if (stored === null && options?.ifAbsent === true) {
+      throw new BlobExistsError();
     }
     const size =
       stored?.size ?? (data instanceof Uint8Array ? data.byteLength : 0);

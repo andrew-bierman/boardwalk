@@ -138,7 +138,7 @@ describe("D1 BoardDirectory over drizzle-orm/d1", () => {
     }
   });
 
-  test("deleteById removes only the row holding that id, never a board re-created under its slug", async () => {
+  test("updateById and deleteById touch only the row holding that id, never a board re-created under its slug", async () => {
     const d1 = new ShimD1Database(":memory:");
     try {
       await applyDirectoryMigrations(d1);
@@ -161,7 +161,13 @@ describe("D1 BoardDirectory over drizzle-orm/d1", () => {
         status: 404,
         code: "board_not_found",
       });
-      expect((await dir.getBySlug("alpha"))?.id).toBe("board-3");
+      await expect(
+        dir.updateById(first.id, { title: "Stale" }),
+      ).rejects.toMatchObject({ status: 404, code: "board_not_found" });
+      expect(await dir.getBySlug("alpha")).toEqual(second);
+      expect(await dir.updateById(second.id, { title: "Fresh" })).toMatchObject(
+        { id: "board-3", slug: "alpha", title: "Fresh" },
+      );
       expect((await dir.list()).boards.map((b) => b.slug)).toEqual([
         "alpha",
         "beta",

@@ -356,6 +356,23 @@ describe("sync routes", () => {
     );
   });
 
+  test("an import's mentions stay as they came where naming them would take the text past a message's limit", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const mention = "@[conformance:user:run-cc]";
+    const text = `${mention}${"x".repeat(10_000 - mention.length)}`;
+    const imported = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      channel: "dev",
+      text,
+      origin,
+    });
+    const read = fx.store.getMessage(imported.message!);
+    expect(read.ok && read.value.text).toBe(text);
+  });
+
   test("an import replays by its id, and a second root on the platform thread is refused", async () => {
     const fx = makeFixture();
     await registerSync(fx);
@@ -686,6 +703,17 @@ describe("sync routes", () => {
     expect(deleted.message).toBe(id);
     const tomb = fx.store.getMessage(id);
     expect(tomb.ok && tomb.value.deleted).toBe(true);
+
+    // A deleted message takes no more edits, and the refusal says why.
+    await expect(
+      fx.routes.syncImport(fx.caller, {
+        op: "edit",
+        author,
+        from: "conformance",
+        origin: { thread: origin.thread, message: origin.message },
+        text: "conformance: too late",
+      }),
+    ).rejects.toMatchObject({ status: 400, code: "message_deleted" });
 
     // An edit for an origin the board never synced answers null, not an error.
     const stray = await fx.routes.syncImport(fx.caller, {

@@ -40,7 +40,9 @@ async function createAccessFixture(aud: string) {
     for (const b of bytes) bin += String.fromCharCode(b);
     return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   };
-  const signJwt = async (claims: { sub: string; email: string }) => {
+  const signJwt = async (
+    claims: { sub: string; email: string } | { common_name: string },
+  ) => {
     const header = b64url(
       JSON.stringify({ alg: "RS256", kid: "authz-k1", typ: "JWT" }),
     );
@@ -933,6 +935,89 @@ describe("@boardwalk/template-swarm", () => {
       );
       expect(remoteCookie.status).toBe(403);
       expect(upstreamCalls).toBe(0);
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("an Access service token launches work without an Origin, while a person's session still needs one", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const access = await createAccessFixture("swarm-aud");
+      const worker = createSwarmWorker({
+        transportFor: cluster.transportFor,
+        jwksFetch: access.jwksFetch,
+      });
+      const env: SwarmEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "swarm-operator-token",
+        CF_ACCESS_TEAM_DOMAIN: "team.cloudflareaccess.com",
+        CF_ACCESS_AUD: "swarm-aud",
+      };
+      const post = async (jwt: string) =>
+        (
+          await worker.fetch(
+            new Request("https://swarm.example/api/runs", {
+              method: "POST",
+              headers: {
+                "cf-access-jwt-assertion": jwt,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({ repo: "acme/web", goal: "ship" }),
+            }),
+            env,
+          )
+        ).status;
+      expect(
+        await post(await access.signJwt({ common_name: "ci.access" })),
+      ).toBe(201);
+      expect(
+        await post(
+          await access.signJwt({ sub: "user-ada", email: "ada@example.com" }),
+        ),
+      ).toBe(403);
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("answers what the board refuses instead of throwing, and records no run for text it cannot hold", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const swarm = createSwarmWorker({ transportFor: cluster.transportFor });
+      const env: SwarmEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "swarm-secret",
+      };
+      const headers = {
+        authorization: "Bearer swarm-secret",
+        "content-type": "application/json",
+      };
+      const launch = (body: Record<string, unknown>) =>
+        swarm.fetch(
+          new Request("https://swarm.example/api/runs", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ repo: "acme/web", goal: "ship", ...body }),
+          }),
+          env,
+        );
+      for (const refused of [
+        { goal: "nul \0 inside" },
+        { goal: "lone \ud83d surrogate" },
+        // An area becomes a label value, which holds no control character.
+        { scenario: "review", areas: ["src/a", "src/b\nsrc/c"] },
+        // Escaped into the run's thread, this outgrows a message.
+        { goal: "\u0001".repeat(4_000) },
+      ]) {
+        const res = await launch(refused);
+        expect(res.status).toBe(400);
+      }
+      const list = await swarm.fetch(
+        new Request("https://swarm.example/api/runs", { headers }),
+        env,
+      );
+      expect(((await list.json()) as { runs: unknown[] }).runs).toEqual([]);
     } finally {
       cluster.closeAll();
     }

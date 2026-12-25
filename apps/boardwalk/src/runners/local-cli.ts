@@ -166,16 +166,21 @@ if (import.meta.main) {
       `🏖️ Boardwalk local runner (push mode) listening on ${url} — expose via cloudflared tunnel`,
     );
     const shutdown = () => {
-      stop();
-      process.exit(0);
+      void stop().finally(() => process.exit(0));
     };
     process.on("SIGINT", shutdown);
     process.on("SIGTERM", shutdown);
+    // Agents run in process groups of their own, so a closed terminal reaches
+    // only the daemon.
+    process.on("SIGHUP", shutdown);
   } else {
     const controller = new AbortController();
     const shutdown = () => controller.abort();
     process.on("SIGINT", shutdown);
     process.on("SIGTERM", shutdown);
+    // Agents run in process groups of their own, so a closed terminal reaches
+    // only the daemon.
+    process.on("SIGHUP", shutdown);
 
     const pullConfig: LocalPullConfig = {
       mode: "pull",

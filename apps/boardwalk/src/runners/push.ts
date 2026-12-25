@@ -346,7 +346,9 @@ export class PushRunner implements Runner {
           : `HTTP ${response.status}`;
 
     return {
-      ok: response.ok && payload?.ok !== false,
+      // Only the daemon's own answer is a dispatch: a proxy or sign-in page
+      // can say 200 for a job nobody took.
+      ok: response.ok && payload?.ok === true,
       runner: this.kind,
       mode: this.mode,
       runId,

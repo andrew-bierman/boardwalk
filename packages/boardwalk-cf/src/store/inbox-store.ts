@@ -685,6 +685,11 @@ export class InboxStore {
                 typeof payload.channel === "string" ? payload.channel : null;
               const msg = this.reads.message(id);
               const channel = msg?.channel ?? createdChannel;
+              // Who it named as it was written; rows from before that was
+              // kept have only what the text says now.
+              const mentioned = Array.isArray(payload.mentions)
+                ? payload.mentions
+                : extractMentionedActors(msg?.text ?? "");
 
               if (byActor === reader) {
                 if (createdChannel !== null) {
@@ -700,13 +705,13 @@ export class InboxStore {
                   this.readThroughRaw(reader, id, id, entry.seq);
                 }
               } else {
-                // When a task was created directly (not adopted) and not deleted, check mentions/channel on its root text.
+                // When a task was created directly (not adopted) and not deleted, check mentions/channel as the root was written.
                 const msgReasons =
                   createdChannel !== null && msg !== null && !msg.deleted
                     ? mergeReasons(
                         [],
                         [
-                          ...(extractMentionedActors(msg.text).includes(reader)
+                          ...(mentioned.includes(reader)
                             ? (["mention"] as const)
                             : []),
                           ...(this.followsThreadRaw(reader, id)

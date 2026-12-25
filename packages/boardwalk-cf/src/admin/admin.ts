@@ -884,8 +884,14 @@ function validateMessageAuthor(value: unknown, line: number): string {
   if (byRecord.profile !== null && typeof byRecord.profile !== "string") {
     throw invalidImport(line, "data.author.by.profile must be string or null");
   }
-  if (viewRecord !== null && !isPlainRecord(viewRecord)) {
-    throw invalidImport(line, "data.author.view must be object or null");
+  if (
+    viewRecord !== null &&
+    (!isPlainRecord(viewRecord) || typeof viewRecord.handle !== "string")
+  ) {
+    throw invalidImport(
+      line,
+      "data.author.view must be an object with a string handle, or null",
+    );
   }
   return raw;
 }
@@ -978,6 +984,15 @@ function validateGrantPrincipals(value: unknown, line: number): string {
             line,
             "oidc principal requires string issuer and claims object",
           );
+        }
+        for (const claim of Object.values(item.claims)) {
+          const values: unknown[] = Array.isArray(claim) ? claim : [claim];
+          if (!values.every((one) => typeof one === "string")) {
+            throw invalidImport(
+              line,
+              "oidc principal claims must be strings or string arrays",
+            );
+          }
         }
         break;
       case "all-projects":
@@ -2522,9 +2537,15 @@ function scrubJournalPayloadForMessage(
       changed = true;
     }
   }
-  if (Object.hasOwn(scrubbed, "unset")) {
-    scrubbed.unset = [];
+  if (Object.hasOwn(scrubbed, "was")) {
+    delete scrubbed.was;
     changed = true;
+  }
+  for (const key of ["unset", "mentions"] as const) {
+    if (Object.hasOwn(scrubbed, key)) {
+      scrubbed[key] = [];
+      changed = true;
+    }
   }
   if (Object.hasOwn(scrubbed, "by")) {
     const by = scrubbed.by;

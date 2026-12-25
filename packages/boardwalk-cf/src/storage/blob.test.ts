@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  BlobExistsError,
   dataKey,
   MemoryBlobStore,
   R2BlobStore,
@@ -19,8 +20,11 @@ class FakeR2Bucket implements R2BucketLike {
   async put(
     key: string,
     value: ReadableStream<Uint8Array> | ArrayBuffer | ArrayBufferView | string,
-    options?: { httpMetadata?: { contentType?: string } },
-  ): Promise<R2ObjectLike> {
+    options?: {
+      httpMetadata?: { contentType?: string };
+      onlyIf?: { etagDoesNotMatch?: string };
+    },
+  ): Promise<R2ObjectLike | null> {
     let bytes: Uint8Array;
     if (typeof value === "string") {
       bytes = new TextEncoder().encode(value);
@@ -35,6 +39,10 @@ class FakeR2Bucket implements R2BucketLike {
       );
     } else {
       bytes = await readAllBytes(value);
+    }
+    // R2 checks the condition as the write commits, and answers null when it fails.
+    if (options?.onlyIf?.etagDoesNotMatch === "*" && this.items.has(key)) {
+      return null;
     }
     const contentType = options?.httpMetadata?.contentType;
     this.items.set(key, { bytes, contentType });
@@ -180,6 +188,29 @@ describe("R2BlobStore", () => {
     await store.delete(key);
     expect(await store.head(key)).toBeNull();
     expect(await store.get(key)).toBeNull();
+  });
+
+  test("an ifAbsent put stores once and leaves what is there alone, on both stores", async () => {
+    const encode = (text: string) => new TextEncoder().encode(text);
+    for (const store of [
+      new MemoryBlobStore(),
+      new R2BlobStore(new FakeR2Bucket()),
+    ]) {
+      const key = dataKey("once");
+      const put = (text: string) =>
+        store.put(key, encode(text), "text/plain", { ifAbsent: true });
+      const raced = await Promise.allSettled([put("one"), put("two")]);
+      const lost = raced.filter((result) => result.status === "rejected");
+      expect(lost.map((result) => result.reason)).toEqual([
+        expect.any(BlobExistsError),
+      ]);
+      const winner = raced[0].status === "fulfilled" ? "one" : "two";
+      const found = await store.get(key);
+      expect(await readAllBytes(found!.data)).toEqual(encode(winner));
+
+      await store.delete(key);
+      expect(await put("three")).toEqual({ size: 5 });
+    }
   });
 
   test("scopes R2BlobStore keys by prefix and deleteAll cleans only that board's prefix", async () => {

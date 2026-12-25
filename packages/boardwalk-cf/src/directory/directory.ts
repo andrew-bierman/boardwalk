@@ -71,6 +71,11 @@ export interface BoardDirectory {
   getBySlug(slug: string): Promise<BoardDirectoryEntry | null>;
   create(input: CreateBoardInput): Promise<BoardDirectoryEntry>;
   update(slug: string, input: UpdateBoardInput): Promise<BoardDirectoryEntry>;
+  /**
+   * Updates the entry holding this immutable id, whatever its slug is now. A board
+   * re-created under the same slug has a fresh id, so it is never the row changed.
+   */
+  updateById(id: string, input: UpdateBoardInput): Promise<BoardDirectoryEntry>;
   delete(slug: string): Promise<{ ok: true; id: string; slug: string }>;
   /**
    * Removes the entry holding this immutable id, whatever its slug is now. A board
@@ -249,6 +254,22 @@ export function createBoardDirectory(
   const now = options.now ?? (() => new Date().toISOString());
   const nextId = options.id ?? (() => crypto.randomUUID());
 
+  const patchFrom = (
+    input: UpdateBoardInput,
+  ): Partial<{
+    title: string;
+    metadata: Record<string, unknown>;
+    updatedAt: string;
+  }> => ({
+    updatedAt: now(),
+    ...(input.title !== undefined
+      ? { title: validateTitle(input.title, "") }
+      : {}),
+    ...(input.metadata !== undefined
+      ? { metadata: validateMetadata(input.metadata) }
+      : {}),
+  });
+
   return {
     async list(listOptions: ListBoardsOptions = {}): Promise<ListBoardsResult> {
       const limit = clampListLimit(listOptions.limit);
@@ -322,22 +343,9 @@ export function createBoardDirectory(
       input: UpdateBoardInput,
     ): Promise<BoardDirectoryEntry> {
       const validSlug = validateBoardSlug(slug);
-      const patch: Partial<{
-        title: string;
-        metadata: Record<string, unknown>;
-        updatedAt: string;
-      }> = {
-        updatedAt: now(),
-      };
-      if (input.title !== undefined) {
-        patch.title = validateTitle(input.title, validSlug);
-      }
-      if (input.metadata !== undefined) {
-        patch.metadata = validateMetadata(input.metadata);
-      }
       const updated = await db
         .update(boards)
-        .set(patch)
+        .set(patchFrom(input))
         .where(eq(boards.slug, validSlug))
         .returning()
         .get();
@@ -347,6 +355,22 @@ export function createBoardDirectory(
           "board_not_found",
           `board not found: ${validSlug}`,
         );
+      }
+      return normalizeEntry(updated);
+    },
+
+    async updateById(
+      id: string,
+      input: UpdateBoardInput,
+    ): Promise<BoardDirectoryEntry> {
+      const updated = await db
+        .update(boards)
+        .set(patchFrom(input))
+        .where(eq(boards.id, id))
+        .returning()
+        .get();
+      if (updated === undefined) {
+        throw new HttpError(404, "board_not_found", `board not found: ${id}`);
       }
       return normalizeEntry(updated);
     },

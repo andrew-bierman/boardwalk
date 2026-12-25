@@ -367,11 +367,17 @@ function blindScheduleView(
 function nextSendMs(
   schedule: StoredSchedule,
   n: number,
-  at: number,
+  dueMs: number,
   nowMs: number,
 ): number | null {
   if (schedule.everyMs === null) return null;
   if (schedule.times !== null && n + 1 >= schedule.times) return null;
+  // A failed send is put off past its own time: count from the time it was for,
+  // so the ones after it keep theirs.
+  const at =
+    schedule.firstMs +
+    Math.floor((dueMs - schedule.firstMs) / schedule.everyMs) *
+      schedule.everyMs;
   const steps = Math.max(1, Math.floor((nowMs - at) / schedule.everyMs) + 1);
   const next = at + schedule.everyMs * steps;
   return schedule.untilMs !== null && next > schedule.untilMs ? null : next;

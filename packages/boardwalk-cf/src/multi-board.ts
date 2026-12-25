@@ -7,6 +7,7 @@ import {
 import {
   createLayeredAuthenticator,
   type AuthenticatedPrincipal,
+  type LayeredAuthenticator,
 } from "./auth/layered.ts";
 import { cf, type CfBinding, type CfTransport } from "./cf.ts";
 import type { UploadTicketAnswer } from "./do/core.ts";
@@ -24,6 +25,7 @@ import {
 import { DIRECT_UPLOAD_BYTES_MAX } from "./routes/attachments.ts";
 import {
   BlobChecksumError,
+  BlobExistsError,
   blobPrefixForId,
   BlobSizeError,
   dataKey,
@@ -152,6 +154,25 @@ function isBrowserSessionPrincipal(principal: AuthenticatedPrincipal): boolean {
   return (
     principal.id !== OPERATOR_PRINCIPAL_ID &&
     !principal.id.startsWith(ACCESS_SERVICE_PRINCIPAL_PREFIX)
+  );
+}
+
+/**
+ * Whether another site's page made this write on a person's session. Board leaves this
+ * check to whoever mounts it behind a cookie. Browsers mark every cross-site write with
+ * `Origin`, `Sec-Fetch-Site`, or both, so a write with neither comes from a client that
+ * is no browser and set the session itself.
+ */
+function isCrossSiteSessionWrite(
+  request: Request,
+  principal: AuthenticatedPrincipal,
+): boolean {
+  if (request.method === "GET" || request.method === "HEAD") return false;
+  if (!isBrowserSessionPrincipal(principal)) return false;
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if (fetchSite !== null && fetchSite !== "same-origin") return true;
+  return (
+    request.headers.get("origin") !== null && !isSameOriginAdminRequest(request)
   );
 }
 
@@ -530,15 +551,28 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
     const putOpts = {
       maxBytes: verified.size,
       exactBytes: verified.size,
+      ifAbsent: true,
       ...(verified.sha256 !== null ? { sha256: verified.sha256 } : {}),
     };
     // Stream directly to R2 / BlobStore when Content-Length matches the ticket,
-    // and verify the actual stored size + sha256, deleting on any mismatch.
+    // and verify the actual stored size + sha256. The ticket was checked before the body
+    // streamed in, so another PUT may have stored its bytes since, and the upload may be
+    // finished: this one stores only if the key is still empty, and deletes only its own.
     let written: { size: number };
     try {
       written = await blobStore.put(key, request.body, verified.type, putOpts);
     } catch (error) {
-      await blobStore.delete(key).catch(() => {});
+      if (error instanceof BlobExistsError) {
+        return Response.json(
+          {
+            error: {
+              code: "already_uploaded",
+              message: `the file for ${verified.id} is already uploaded: finish the upload`,
+            },
+          },
+          { status: 409 },
+        );
+      }
       if (error instanceof BlobSizeError) {
         return Response.json(
           {
@@ -688,6 +722,19 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         fetch: options.jwksFetch,
         now: options.now,
       });
+
+      /** `authenticate` for the board's own routes, which take writes straight from the request. */
+      const authenticateDirect: LayeredAuthenticator = async (caller) => {
+        const result = await authenticate(caller);
+        return !(result instanceof Response) &&
+          isCrossSiteSessionWrite(request, result)
+          ? adminErrorResponse(
+              403,
+              "forbidden",
+              "a page on another site can't write with your session",
+            )
+          : result;
+      };
 
       const requireAuth = async (): Promise<Response | null> => {
         const result = await authenticate({
@@ -993,7 +1040,8 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
             if (directoryDenied !== null) return directoryDenied;
             if (request.method === "PATCH") {
               const body = await readJsonBody(request);
-              const updated = await directory.update(slug, {
+              // By id: the slug may name another board since the check above.
+              const updated = await directory.updateById(entry.id, {
                 title: body.title as UpdateBoardInput["title"],
                 metadata: body.metadata as UpdateBoardInput["metadata"],
               });
@@ -1255,7 +1303,7 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
 
         const team = board({
           backend: makeBackend(env, entry.id, boardUrl),
-          authenticate,
+          authenticate: authenticateDirect,
           url: boardUrl,
         });
         return team.fetch(forwarded);
@@ -1346,7 +1394,7 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
       const boardUrl = env.BOARD_URL?.trim();
       const team = board({
         backend: makeBackend(env, resolveBoardName(env.BOARD_NAME), baseUrl),
-        authenticate,
+        authenticate: authenticateDirect,
         ...(boardUrl && boardUrl.length > 0 ? { url: boardUrl } : {}),
       });
       return team.fetch(request);

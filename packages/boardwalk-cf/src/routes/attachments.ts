@@ -10,7 +10,10 @@ import {
 } from "@vercel/board";
 import { accessOf } from "./events.ts";
 import { dataKey, sha256Hex, type BlobStore } from "../storage/blob.ts";
-import type { AttachmentsStore } from "../store/attachments-store.ts";
+import type {
+  AttachmentRecord,
+  AttachmentsStore,
+} from "../store/attachments-store.ts";
 import type { BoardStore } from "../store/store.ts";
 
 /** Maximum bytes for a single direct POST `/attachments` upload (4 MB). */
@@ -371,14 +374,22 @@ export function createAttachmentsRoutes(
         sha256,
         maxBytes: ATTACHMENT_BYTES_MAX,
       });
-      const record = store.putAttachment({
-        id,
-        name,
-        type,
-        size: input.data.byteLength,
-        sha256,
-        uploadedBy: principalIdOf(caller),
-      });
+      let record: AttachmentRecord;
+      try {
+        record = store.putAttachment({
+          id,
+          name,
+          type,
+          size: input.data.byteLength,
+          sha256,
+          uploadedBy: principalIdOf(caller),
+        });
+      } catch (error) {
+        // No row names these bytes (a full database, say), so nothing would ever
+        // find or delete them again.
+        await storeBlobs.delete(dataKey(id)).catch(() => {});
+        throw error;
+      }
       return { attachment: record.attachment };
     },
 
