@@ -7,11 +7,11 @@ import {
   type TypingResult,
   type TypingView,
 } from "@vercel/board";
-import { FULL_ACCESS, parseCan, type Access } from "@vercel/board/access";
+import type { Access } from "@vercel/board/access";
 import { createHash } from "node:crypto";
 import { redactTombstone } from "../model/messages.ts";
 import type { BoardStore } from "../store/store.ts";
-import { callerActorOf } from "./events.ts";
+import { accessOf, callerActorOf } from "./events.ts";
 
 const TYPING_LEASE_DEFAULT_S = 120;
 const TYPING_LEASE_MAX_S = 120;
@@ -49,10 +49,8 @@ function typingCallerOf(caller: Caller): {
       },
     };
   }
-  const access =
-    caller.can === undefined
-      ? FULL_ACCESS
-      : FULL_ACCESS.narrow(parseCan(caller.can));
+  // A `can` that does not parse is a 400 `invalid_scope`, as the feed answers it.
+  const access = accessOf(caller);
   // The id a post by this caller records, so the post clears this entry.
   const { id, handle } = callerActorOf(caller);
   return {

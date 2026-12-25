@@ -199,6 +199,15 @@ interface HeldMethod {
     input: Record<string, unknown>,
     output: Record<string, unknown>,
   ): Record<string, unknown>;
+  /**
+   * True when the legs so far carry a position the caller was never given.
+   * A transport failure on a later leg then answers the last page in hand, so
+   * the caller reads on from it instead of starting over and missing a gap.
+   */
+  keeps?(
+    input: Record<string, unknown>,
+    legInput: Record<string, unknown>,
+  ): boolean;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -210,7 +219,8 @@ const nonEmptyList = (value: unknown): boolean =>
 /**
  * A feed. A page with events is final, and so is an empty page whose cursor
  * moved: the caller gets its progress at once instead of losing it to a later
- * leg's failure. An empty page at the same cursor reads on from there.
+ * leg's failure. An empty page at the same cursor reads on from there. A read
+ * "from now" learns its cursor on the first leg, which the caller has not seen.
  */
 const FEED: HeldMethod = {
   settled: (output, input) =>
@@ -220,6 +230,8 @@ const FEED: HeldMethod = {
     typeof output.cursor === "string"
       ? { ...input, after: output.cursor }
       : input,
+  keeps: (input, legInput) =>
+    input.after === undefined && typeof legInput.after === "string",
 };
 
 /** The long polls a leg cap applies to, and how each continues. */
@@ -268,16 +280,24 @@ async function callHeld(
   }
   const deadline = Date.now() + Math.min(input.wait, WAIT_MAX_SECONDS) * 1000;
   let legInput: Record<string, unknown> = input;
+  let inHand: Record<string, unknown> | null = null;
   for (;;) {
     const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-    const output = reconstitute(
-      await transport(
+    let answer: BackendAnswer;
+    try {
+      answer = await transport(
         method,
         caller,
         { ...legInput, wait: Math.min(remaining, DO_HOLD_SECONDS) },
         signal,
-      ),
-    );
+      );
+    } catch (error) {
+      // The object went away mid-hold (an eviction, a deploy). A refusal the
+      // object answered is not caught here, and neither is the caller's abort.
+      if (inHand !== null && !signal.aborted) return inHand;
+      throw error;
+    }
+    const output = reconstitute(answer);
     if (
       !isRecord(output) ||
       held.settled(output, legInput) ||
@@ -287,6 +307,7 @@ async function callHeld(
       return output;
     }
     legInput = held.carry(legInput, output);
+    inHand = held.keeps?.(input, legInput) === true ? output : null;
   }
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { SelfCaller, VerifiedCaller } from "@vercel/board";
-import { FULL_ACCESS } from "@vercel/board/access";
+import { FULL_ACCESS, compileAccess } from "@vercel/board/access";
 import { createBackend } from "../backend.ts";
 import { ShimStorage } from "../storage/shim.ts";
 import { BoardStore } from "../store/store.ts";
@@ -156,6 +156,204 @@ describe("typing indicator routes", () => {
       } finally {
         storage.close();
       }
+    }
+  });
+
+  test("a held read wakes when a lease lapses, and a renewal carries the entry past its first lease", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const store = new BoardStore(storage);
+      const tracker = createTypingTracker(store);
+      const ada = makeCaller("vercel:user:1", "ada");
+      const signal = new AbortController().signal;
+      const posted = store.post({
+        channel: "dev",
+        text: "hello",
+        author: {
+          by: {
+            actor: "vercel:user:1",
+            principal: "vercel:user:1",
+            profile: null,
+          },
+          view: { kind: "person", handle: "ada", name: "ada", avatar: null },
+        },
+      });
+      if (!posted.ok) throw new Error("fixture post failed");
+      const id = posted.value.id;
+
+      await tracker.routes.typing(ada, { id, lease: 1 }, signal);
+      const typingNow = await tracker.routes.listTyping(ada, {}, signal);
+      expect(typingNow.typing).toHaveLength(1);
+
+      // Renewed before it lapses: the held read rides past the first lease's
+      // end without a change to report.
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      await tracker.routes.typing(ada, { id, lease: 2 }, signal);
+      const renewed = await tracker.routes.listTyping(
+        ada,
+        { after: typingNow.cursor, wait: 1 },
+        signal,
+      );
+      expect(renewed).toEqual(typingNow);
+
+      // Left alone, the lease lapses and the held read answers the clear
+      // well before its own wait runs out.
+      const started = Date.now();
+      const cleared = await tracker.routes.listTyping(
+        ada,
+        { after: typingNow.cursor, wait: 30 },
+        signal,
+      );
+      expect(cleared.typing).toEqual([]);
+      expect(cleared.cursor).not.toBe(typingNow.cursor);
+      expect(Date.now() - started).toBeLessThan(5_000);
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("typing in a channel a caller cannot read never reaches it: not the entry, the cursor, or an early wake", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const store = new BoardStore(storage);
+      const tracker = createTypingTracker(store);
+      const ada = makeCaller("vercel:user:1", "ada");
+      const narrowedTo = (
+        can: Parameters<typeof compileAccess>[0],
+      ): VerifiedCaller => {
+        const caller = makeCaller("vercel:user:2", "bob");
+        return {
+          ...caller,
+          identity: {
+            ...caller.identity,
+            principal: {
+              ...caller.identity.principal,
+              access: FULL_ACCESS.narrow(compileAccess(can)),
+            },
+          },
+        };
+      };
+      const signal = new AbortController().signal;
+      const author = {
+        by: {
+          actor: "vercel:user:1",
+          principal: "vercel:user:1",
+          profile: null,
+        },
+        view: {
+          kind: "person" as const,
+          handle: "ada",
+          name: "ada",
+          avatar: null,
+        },
+      };
+      const secret = store.post({ channel: "secret", text: "x", author });
+      const open = store.post({ channel: "dev", text: "y", author });
+      if (!secret.ok || !open.ok) throw new Error("fixture post failed");
+
+      const reader = narrowedTo({ "dev/": ["read"] });
+      const idle = await tracker.routes.listTyping(reader, {}, signal);
+      expect(idle.typing).toEqual([]);
+
+      const held = tracker.routes.listTyping(
+        reader,
+        { after: idle.cursor, wait: 0.3 },
+        signal,
+      );
+      const started = Date.now();
+      await tracker.routes.typing(ada, { id: secret.value.id }, signal);
+      // The hidden change wakes nothing the caller can observe.
+      expect(await held).toEqual(idle);
+      expect(Date.now() - started).toBeGreaterThanOrEqual(250);
+      // A channel filter does not widen what the caller may see either.
+      expect(
+        await tracker.routes.listTyping(reader, { channel: "secret" }, signal),
+      ).toEqual(idle);
+      expect(
+        (await tracker.routes.listTyping(ada, {}, signal)).typing,
+      ).toHaveLength(1);
+
+      // Typing where it cannot read looks like no message at all; reading
+      // without posting is a plain refusal.
+      await expect(
+        tracker.routes.typing(reader, { id: secret.value.id }, signal),
+      ).rejects.toMatchObject({ status: 404, code: "message_not_found" });
+      await expect(
+        tracker.routes.typing(reader, { id: open.value.id }, signal),
+      ).rejects.toMatchObject({ status: 403, code: "forbidden" });
+      expect(
+        (await tracker.routes.listTyping(ada, {}, signal)).typing,
+      ).toHaveLength(1);
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("a self caller's can that does not parse is 400 invalid_scope", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const store = new BoardStore(storage);
+      const tracker = createTypingTracker(store);
+      const signal = new AbortController().signal;
+      const malformed: SelfCaller = {
+        self: null,
+        can: "not a can",
+        origin: {},
+      };
+      await expect(
+        tracker.routes.listTyping(malformed, {}, signal),
+      ).rejects.toMatchObject({ status: 400, code: "invalid_scope" });
+      await expect(
+        tracker.routes.typing(malformed, { id: "1" }, signal),
+      ).rejects.toMatchObject({ status: 400, code: "invalid_scope" });
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("held reads past the cap are refused with retry guidance, and an abort frees every slot", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const store = new BoardStore(storage);
+      const tracker = createTypingTracker(store);
+      const ada = makeCaller("vercel:user:1", "ada");
+      const idle = await tracker.routes.listTyping(
+        ada,
+        {},
+        new AbortController().signal,
+      );
+      const gone = new AbortController();
+      const held = Array.from({ length: 64 }, () =>
+        tracker.routes.listTyping(
+          ada,
+          { after: idle.cursor, wait: 30 },
+          gone.signal,
+        ),
+      );
+      await expect(
+        tracker.routes.listTyping(
+          ada,
+          { after: idle.cursor, wait: 30 },
+          new AbortController().signal,
+        ),
+      ).rejects.toMatchObject({
+        status: 503,
+        code: "events_saturated",
+        retryAfter: 2,
+      });
+
+      gone.abort();
+      for (const page of await Promise.all(held)) expect(page).toEqual(idle);
+      // Every slot is free again: the next read holds instead of refusing.
+      expect(
+        await tracker.routes.listTyping(
+          ada,
+          { after: idle.cursor, wait: 0.05 },
+          new AbortController().signal,
+        ),
+      ).toEqual(idle);
+    } finally {
+      storage.close();
     }
   });
 });

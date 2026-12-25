@@ -15,7 +15,12 @@ import {
   type Method,
   HttpError,
 } from "@vercel/board";
-import { compileAccess, type Access } from "@vercel/board/access";
+import {
+  compileAccess,
+  InvalidCan,
+  parseCan,
+  type Access,
+} from "@vercel/board/access";
 import {
   attachmentMetaFor,
   createBackend,
@@ -565,6 +570,22 @@ export async function handleBackendRequest(
       code: "invalid_request",
       message: "invalid caller access",
     };
+  }
+  // A self caller's `can` is parsed by whichever route serves it. One that
+  // does not parse is the caller's mistake, so it is refused here, the same
+  // way for every method, instead of surfacing as a route's internal error.
+  if (!("identity" in caller) && caller.can !== undefined) {
+    try {
+      parseCan(caller.can);
+    } catch (error) {
+      return {
+        ok: false,
+        status: 400,
+        code: "invalid_scope",
+        message:
+          error instanceof InvalidCan ? error.message : "invalid caller scope",
+      };
+    }
   }
   let hydrated: { input: unknown; streamDirect: boolean };
   try {
