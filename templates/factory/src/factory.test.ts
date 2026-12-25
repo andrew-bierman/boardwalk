@@ -21,6 +21,54 @@ import {
   type SandboxNamespaceLike,
 } from "./worker.ts";
 
+/** Mints real RS256 Cloudflare Access JWTs (Web Crypto) plus the matching JWKS fetch. */
+async function createAccessFixture(aud: string) {
+  const keyPair = (await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+  const publicJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+  const b64url = (data: Uint8Array | string) => {
+    const bytes =
+      typeof data === "string" ? new TextEncoder().encode(data) : data;
+    let bin = "";
+    for (const b of bytes) bin += String.fromCharCode(b);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  };
+  const signJwt = async (claims: { sub: string; email: string }) => {
+    const header = b64url(
+      JSON.stringify({ alg: "RS256", kid: "authz-k1", typ: "JWT" }),
+    );
+    const payload = b64url(
+      JSON.stringify({
+        iss: "https://team.cloudflareaccess.com",
+        aud: [aud],
+        ...claims,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      }),
+    );
+    const sig = new Uint8Array(
+      await crypto.subtle.sign(
+        "RSASSA-PKCS1-v1_5",
+        keyPair.privateKey,
+        new TextEncoder().encode(`${header}.${payload}`),
+      ),
+    );
+    return `${header}.${payload}.${b64url(sig)}`;
+  };
+  const jwksFetch = (async () =>
+    Response.json({
+      keys: [{ ...publicJwk, kid: "authz-k1", use: "sig", alg: "RS256" }],
+    })) as unknown as typeof globalThis.fetch;
+  return { signJwt, jwksFetch };
+}
+
 function createInProcessCluster() {
   const boards = new Map<
     string,
@@ -951,6 +999,278 @@ describe("@boardwalk/template-factory", () => {
       );
       expect(staleCron.dispatchedTaskIds).toEqual([taskId]);
       expect(pushHits.length).toBe(2);
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("requires manage on * for every control route: restricted cookie principals and x-board-can bearers get 403, the operator bearer still works", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const access = await createAccessFixture("factory-aud");
+      const managerJwt = await access.signJwt({
+        sub: "user-grace",
+        email: "grace@example.com",
+      });
+      const viewerJwt = await access.signJwt({
+        sub: "user-viewer",
+        email: "viewer@example.com",
+      });
+      let githubCalls = 0;
+      const factory = createFactoryWorker({
+        transportFor: cluster.transportFor,
+        adminFor: cluster.adminFor,
+        jwksFetch: access.jwksFetch,
+        githubFetch: async () => {
+          githubCalls += 1;
+          return Response.json({ data: {} });
+        },
+      });
+      const env: FactoryEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "factory-operator-token",
+        GITHUB_TOKEN: "ghp_server_token",
+        CF_ACCESS_TEAM_DOMAIN: "team.cloudflareaccess.com",
+        CF_ACCESS_AUD: "factory-aud",
+        RUNNER_KIND: "local",
+        RUNNER_MODE: "pull",
+      };
+      const origin = "https://factory.example";
+      const cookiePost = (jwt: string, path: string, body: unknown) =>
+        factory.fetch(
+          new Request(`${origin}${path}`, {
+            method: "POST",
+            headers: {
+              cookie: `CF_Authorization=${jwt}`,
+              origin,
+              "sec-fetch-site": "same-origin",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify(body),
+          }),
+          env,
+        );
+
+      // A cookie principal holding manage on * dispatches a task.
+      const dispatched = await cookiePost(managerJwt, "/api/dispatch", {
+        text: "manager task",
+      });
+      expect(dispatched.status).toBe(201);
+      const taskId = ((await dispatched.json()) as { taskId: string }).taskId;
+
+      // Narrow the board's grant to read+post: no manage on * any more.
+      const storage = cluster.getBoard("factory").storage;
+      const originalCan = String(
+        storage.sql.exec("SELECT can FROM grants WHERE id = 1").toArray()[0]
+          ?.can,
+      );
+      storage.sql.exec(
+        "UPDATE grants SET can = ? WHERE id = 1",
+        JSON.stringify({ "*": ["read", "post"] }),
+      );
+      const messageCount = () =>
+        Number(
+          storage.sql.exec("SELECT COUNT(*) AS n FROM messages").toArray()[0]
+            ?.n,
+        );
+      const messagesBefore = messageCount();
+
+      // Restricted cookie principal: launcher reads and both mutations are refused.
+      for (const path of ["/", "/index.md"]) {
+        const res = await factory.fetch(
+          new Request(`${origin}${path}`, {
+            headers: { cookie: `CF_Authorization=${viewerJwt}` },
+          }),
+          env,
+        );
+        expect(res.status).toBe(403);
+      }
+      const restrictedDispatch = await cookiePost(viewerJwt, "/api/dispatch", {
+        text: "escalate",
+      });
+      expect(restrictedDispatch.status).toBe(403);
+      expect(
+        ((await restrictedDispatch.json()) as { error: { code: string } }).error
+          .code,
+      ).toBe("forbidden");
+      const restrictedSync = await cookiePost(viewerJwt, "/api/sync-project", {
+        taskId,
+        projectId: "PVT_attacker_chosen",
+        itemId: "PVTI_attacker_chosen",
+      });
+      expect(restrictedSync.status).toBe(403);
+
+      // The board passthrough still serves the restricted principal under its own grants.
+      const restrictedMe = await factory.fetch(
+        new Request(`${origin}/board/me`, {
+          headers: { cookie: `CF_Authorization=${viewerJwt}` },
+        }),
+        env,
+      );
+      expect(restrictedMe.status).toBe(200);
+
+      // A bearer narrowed with x-board-can / x-board-scope is refused on reads and writes.
+      for (const [method, path, header, body] of [
+        ["GET", "/index.md", "x-board-can", null],
+        ["HEAD", "/", "x-board-scope", null],
+        ["POST", "/api/dispatch", "x-board-can", { text: "narrowed" }],
+        [
+          "POST",
+          "/api/sync-project",
+          "x-board-can",
+          { taskId, projectId: "PVT_x", itemId: "PVTI_x" },
+        ],
+      ] as const) {
+        const res = await factory.fetch(
+          new Request(`${origin}${path}`, {
+            method,
+            headers: {
+              authorization: "Bearer factory-operator-token",
+              "content-type": "application/json",
+              [header]: "factory/=read",
+            },
+            ...(body !== null ? { body: JSON.stringify(body) } : {}),
+          }),
+          env,
+        );
+        expect(res.status).toBe(403);
+      }
+
+      // No task was created and the server's GitHub token was never used.
+      expect(messageCount()).toBe(messagesBefore);
+      expect(githubCalls).toBe(0);
+
+      // Grants bind the operator bearer too; restore manage on * before
+      // checking that it still reaches control routes.
+      storage.sql.exec("UPDATE grants SET can = ? WHERE id = 1", originalCan);
+
+      // The operator bearer still dispatches.
+      const operatorDispatch = await factory.fetch(
+        new Request(`${origin}/api/dispatch`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer factory-operator-token",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ text: "operator task" }),
+        }),
+        env,
+      );
+      expect(operatorDispatch.status).toBe(201);
+      expect(messageCount()).toBe(messagesBefore + 1);
+
+      // Against a remote board the Worker cannot see the caller's grants, so
+      // only the operator bearer reaches control routes.
+      let upstreamCalls = 0;
+      const remoteFactory = createFactoryWorker({
+        jwksFetch: access.jwksFetch,
+        fetch: async () => {
+          upstreamCalls += 1;
+          return Response.json({});
+        },
+      });
+      const remoteCookie = await remoteFactory.fetch(
+        new Request("https://remote-board.example/api/dispatch", {
+          method: "POST",
+          headers: {
+            cookie: `CF_Authorization=${managerJwt}`,
+            origin: "https://remote-board.example",
+            "sec-fetch-site": "same-origin",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ text: "remote escalate" }),
+        }),
+        {
+          BOARD_URL: "https://remote-board.example",
+          BOARD_TOKEN: "factory-operator-token",
+          CF_ACCESS_TEAM_DOMAIN: "team.cloudflareaccess.com",
+          CF_ACCESS_AUD: "factory-aud",
+        },
+      );
+      expect(remoteCookie.status).toBe(403);
+      expect(upstreamCalls).toBe(0);
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("never echoes unknown error messages: upstream failures map to a fixed internal error and sync failures to a fixed message", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      // Remote board whose transport fails with an internal-detail message.
+      const remoteFactory = createFactoryWorker({
+        fetch: async () => {
+          throw new Error("connect ECONNREFUSED 10.0.0.5:8787 (secret-host)");
+        },
+      });
+      const leaked = await remoteFactory.fetch(
+        new Request("https://remote-board.example/api/dispatch", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer factory-operator-token",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ threadId: "msg_1" }),
+        }),
+        {
+          BOARD_URL: "https://remote-board.example",
+          BOARD_TOKEN: "factory-operator-token",
+          RUNNER_KIND: "local",
+          RUNNER_MODE: "pull",
+        },
+      );
+      expect(leaked.status).toBe(500);
+      const leakedText = await leaked.text();
+      expect(JSON.parse(leakedText)).toEqual({
+        error: { code: "internal", message: "internal error" },
+      });
+      expect(leakedText).not.toContain("10.0.0.5");
+
+      // Typed board errors keep their own status, code, and message.
+      const factory = createFactoryWorker({
+        transportFor: cluster.transportFor,
+        adminFor: cluster.adminFor,
+        githubFetch: async () => Response.json({ data: {} }),
+      });
+      const env: FactoryEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "factory-operator-token",
+        GITHUB_TOKEN: "ghp_server_token",
+        RUNNER_KIND: "local",
+        RUNNER_MODE: "pull",
+      };
+      const post = (path: string, body: unknown) =>
+        factory.fetch(
+          new Request(`https://factory.example${path}`, {
+            method: "POST",
+            headers: {
+              authorization: "Bearer factory-operator-token",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify(body),
+          }),
+          env,
+        );
+      const missing = await post("/api/dispatch", { threadId: "no-such-id" });
+      expect(missing.status).toBe(404);
+      expect(
+        ((await missing.json()) as { error: { code: string } }).error.code,
+      ).not.toBe("internal");
+
+      // A sync that fails with an untyped error returns a fixed message.
+      const created = await post("/api/dispatch", { text: "sync me" });
+      expect(created.status).toBe(201);
+      const taskId = ((await created.json()) as { taskId: string }).taskId;
+      const syncFailed = await post("/api/sync-project", {
+        taskId,
+        projectId: "PVT_1",
+      });
+      expect(syncFailed.status).toBe(400);
+      const syncBody = (await syncFailed.json()) as {
+        error: { code: string; message: string };
+      };
+      expect(syncBody.error.code).toBe("sync_failed");
+      expect(syncBody.error.message).not.toContain("syncTaskToGitHubProject");
     } finally {
       cluster.closeAll();
     }

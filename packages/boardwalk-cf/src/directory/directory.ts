@@ -72,6 +72,11 @@ export interface BoardDirectory {
   create(input: CreateBoardInput): Promise<BoardDirectoryEntry>;
   update(slug: string, input: UpdateBoardInput): Promise<BoardDirectoryEntry>;
   delete(slug: string): Promise<{ ok: true; id: string; slug: string }>;
+  /**
+   * Removes the entry holding this immutable id, whatever its slug is now. A board
+   * re-created under the same slug has a fresh id, so it is never the row removed.
+   */
+  deleteById(id: string): Promise<{ ok: true; id: string; slug: string }>;
 }
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -361,6 +366,20 @@ export function createBoardDirectory(
           "board_not_found",
           `board not found: ${validSlug}`,
         );
+      }
+      return { ok: true, id: deleted.id, slug: deleted.slug };
+    },
+
+    async deleteById(
+      id: string,
+    ): Promise<{ ok: true; id: string; slug: string }> {
+      const deleted = await db
+        .delete(boards)
+        .where(eq(boards.id, id))
+        .returning({ id: boards.id, slug: boards.slug })
+        .get();
+      if (deleted === undefined) {
+        throw new HttpError(404, "board_not_found", `board not found: ${id}`);
       }
       return { ok: true, id: deleted.id, slug: deleted.slug };
     },

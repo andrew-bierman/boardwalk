@@ -20,6 +20,54 @@ import {
   type SwarmEnv,
 } from "./worker.ts";
 
+/** Mints real RS256 Cloudflare Access JWTs (Web Crypto) plus the matching JWKS fetch. */
+async function createAccessFixture(aud: string) {
+  const keyPair = (await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+  const publicJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+  const b64url = (data: Uint8Array | string) => {
+    const bytes =
+      typeof data === "string" ? new TextEncoder().encode(data) : data;
+    let bin = "";
+    for (const b of bytes) bin += String.fromCharCode(b);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  };
+  const signJwt = async (claims: { sub: string; email: string }) => {
+    const header = b64url(
+      JSON.stringify({ alg: "RS256", kid: "authz-k1", typ: "JWT" }),
+    );
+    const payload = b64url(
+      JSON.stringify({
+        iss: "https://team.cloudflareaccess.com",
+        aud: [aud],
+        ...claims,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      }),
+    );
+    const sig = new Uint8Array(
+      await crypto.subtle.sign(
+        "RSASSA-PKCS1-v1_5",
+        keyPair.privateKey,
+        new TextEncoder().encode(`${header}.${payload}`),
+      ),
+    );
+    return `${header}.${payload}.${b64url(sig)}`;
+  };
+  const jwksFetch = (async () =>
+    Response.json({
+      keys: [{ ...publicJwk, kid: "authz-k1", use: "sig", alg: "RS256" }],
+    })) as unknown as typeof globalThis.fetch;
+  return { signJwt, jwksFetch };
+}
+
 function createInProcessCluster() {
   const boards = new Map<
     string,
@@ -657,6 +705,234 @@ describe("@boardwalk/template-swarm", () => {
         env,
       );
       expect(oversized.status).toBe(413);
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("requires manage on * for every control route: restricted cookie principals and x-board-can bearers get 403, the operator bearer still works", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const access = await createAccessFixture("swarm-aud");
+      const managerJwt = await access.signJwt({
+        sub: "user-ada",
+        email: "ada@example.com",
+      });
+      const viewerJwt = await access.signJwt({
+        sub: "user-viewer",
+        email: "viewer@example.com",
+      });
+      const swarm = createSwarmWorker({
+        transportFor: cluster.transportFor,
+        jwksFetch: access.jwksFetch,
+      });
+      const env: SwarmEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "swarm-operator-token",
+        CF_ACCESS_TEAM_DOMAIN: "team.cloudflareaccess.com",
+        CF_ACCESS_AUD: "swarm-aud",
+      };
+      const origin = "https://swarm.example";
+      const cookiePost = (jwt: string, path: string, body: unknown) =>
+        swarm.fetch(
+          new Request(`${origin}${path}`, {
+            method: "POST",
+            headers: {
+              cookie: `CF_Authorization=${jwt}`,
+              origin,
+              "sec-fetch-site": "same-origin",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify(body),
+          }),
+          env,
+        );
+      const operatorRuns = async () => {
+        const res = await swarm.fetch(
+          new Request(`${origin}/api/runs`, {
+            headers: { authorization: "Bearer swarm-operator-token" },
+          }),
+          env,
+        );
+        expect(res.status).toBe(200);
+        return (
+          (await res.json()) as { runs: { slug: string; status: string }[] }
+        ).runs;
+      };
+
+      // A cookie principal holding manage on * launches a run.
+      const launched = await cookiePost(managerJwt, "/api/runs", {
+        repo: "acme/web",
+        goal: "manager launch",
+      });
+      expect(launched.status).toBe(201);
+      const launchedSlug = (
+        (await launched.json()) as { run: { slug: string } }
+      ).run.slug;
+      expect((await operatorRuns()).map((run) => run.slug)).toEqual([
+        launchedSlug,
+      ]);
+
+      // Narrow the board's grant to read+post: no manage on * any more.
+      const storage = cluster.getBoard("swarm").storage;
+      const originalCan = String(
+        storage.sql.exec("SELECT can FROM grants WHERE id = 1").toArray()[0]
+          ?.can,
+      );
+      storage.sql.exec(
+        "UPDATE grants SET can = ? WHERE id = 1",
+        JSON.stringify({ "*": ["read", "post"] }),
+      );
+      const messageCount = () =>
+        Number(
+          storage.sql.exec("SELECT COUNT(*) AS n FROM messages").toArray()[0]
+            ?.n,
+        );
+      const messagesBefore = messageCount();
+
+      // Restricted cookie principal: every control route is refused, reads included.
+      for (const path of ["/", "/live", "/join.md", "/api/runs", "/api/live"]) {
+        const res = await swarm.fetch(
+          new Request(`${origin}${path}`, {
+            headers: { cookie: `CF_Authorization=${viewerJwt}` },
+          }),
+          env,
+        );
+        expect(res.status).toBe(403);
+        expect(
+          ((await res.json()) as { error: { code: string } }).error.code,
+        ).toBe("forbidden");
+      }
+      const restrictedLaunch = await cookiePost(viewerJwt, "/api/runs", {
+        repo: "acme/web",
+        goal: "escalate",
+      });
+      expect(restrictedLaunch.status).toBe(403);
+      const restrictedStop = await cookiePost(
+        viewerJwt,
+        `/api/runs/${launchedSlug}/stop`,
+        { reason: "escalate" },
+      );
+      expect(restrictedStop.status).toBe(403);
+
+      // The board passthrough still serves the restricted principal under its own grants.
+      const restrictedMe = await swarm.fetch(
+        new Request(`${origin}/board/me`, {
+          headers: { cookie: `CF_Authorization=${viewerJwt}` },
+        }),
+        env,
+      );
+      expect(restrictedMe.status).toBe(200);
+
+      // A bearer narrowed with x-board-can / x-board-scope is refused on reads and writes.
+      for (const [method, path, header] of [
+        ["GET", "/api/runs", "x-board-can"],
+        ["HEAD", "/", "x-board-scope"],
+        ["POST", "/api/runs", "x-board-can"],
+        ["POST", `/api/runs/${launchedSlug}/stop`, "x-board-can"],
+      ] as const) {
+        const res = await swarm.fetch(
+          new Request(`${origin}${path}`, {
+            method,
+            headers: {
+              authorization: "Bearer swarm-operator-token",
+              "content-type": "application/json",
+              [header]: "swarm/=read",
+            },
+            ...(method === "POST"
+              ? { body: JSON.stringify({ repo: "acme/web", goal: "narrowed" }) }
+              : {}),
+          }),
+          env,
+        );
+        expect(res.status).toBe(403);
+      }
+
+      // Nothing was created or stopped by any refused request.
+      expect(messageCount()).toBe(messagesBefore);
+
+      // Grants bind the operator bearer too; restore manage on * before
+      // checking that it still reaches control routes.
+      storage.sql.exec("UPDATE grants SET can = ? WHERE id = 1", originalCan);
+      expect(await operatorRuns()).toEqual([
+        expect.objectContaining({ slug: launchedSlug, status: "running" }),
+      ]);
+
+      // The operator bearer still launches; the time limit is bounded.
+      const tooLong = await swarm.fetch(
+        new Request(`${origin}/api/runs`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer swarm-operator-token",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            repo: "acme/web",
+            goal: "too long",
+            timeLimitMinutes: 1_441,
+          }),
+        }),
+        env,
+      );
+      expect(tooLong.status).toBe(400);
+      expect(
+        ((await tooLong.json()) as { error: { code: string } }).error.code,
+      ).toBe("invalid_time_limit");
+      expect(messageCount()).toBe(messagesBefore);
+
+      const operatorLaunch = await swarm.fetch(
+        new Request(`${origin}/api/runs`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer swarm-operator-token",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            repo: "acme/web",
+            goal: "operator launch",
+            timeLimitMinutes: 1_440,
+          }),
+        }),
+        env,
+      );
+      expect(operatorLaunch.status).toBe(201);
+      expect(
+        ((await operatorLaunch.json()) as { run: { timeLimitMinutes: number } })
+          .run.timeLimitMinutes,
+      ).toBe(1_440);
+      expect((await operatorRuns()).length).toBe(2);
+
+      // Against a remote board the Worker cannot see the caller's grants, so
+      // only the operator bearer reaches control routes.
+      let upstreamCalls = 0;
+      const remoteSwarm = createSwarmWorker({
+        jwksFetch: access.jwksFetch,
+        fetch: async () => {
+          upstreamCalls += 1;
+          return Response.json({ threads: [], next: null });
+        },
+      });
+      const remoteEnv: SwarmEnv = {
+        BOARD_URL: "https://remote-board.example",
+        BOARD_TOKEN: "swarm-operator-token",
+        CF_ACCESS_TEAM_DOMAIN: "team.cloudflareaccess.com",
+        CF_ACCESS_AUD: "swarm-aud",
+      };
+      const remoteCookie = await remoteSwarm.fetch(
+        new Request("https://remote-board.example/api/runs", {
+          method: "POST",
+          headers: {
+            cookie: `CF_Authorization=${managerJwt}`,
+            origin: "https://remote-board.example",
+            "sec-fetch-site": "same-origin",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ repo: "acme/web", goal: "remote escalate" }),
+        }),
+        remoteEnv,
+      );
+      expect(remoteCookie.status).toBe(403);
+      expect(upstreamCalls).toBe(0);
     } finally {
       cluster.closeAll();
     }
