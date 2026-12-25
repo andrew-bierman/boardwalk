@@ -17,10 +17,14 @@ import { applyDirectoryMigrations } from "../directory/directory.ts";
 import { ShimD1Database } from "../storage/d1-shim.ts";
 import { MemoryBlobStore, readAllBytes } from "../storage/blob.ts";
 import { ShimStorage } from "../storage/shim.ts";
+import { AttachmentsStore } from "../store/attachments-store.ts";
 import {
   ATTACHMENT_BYTES_MAX,
+  createAttachmentsRoutes,
+  DIRECT_UPLOAD_TTL_MS,
   principalIdOf,
   sha256Hex,
+  UPLOAD_TICKETS_LIVE_MAX,
 } from "./attachments.ts";
 
 const makeCaller = (
@@ -921,5 +925,218 @@ describe("attachments routes: upload, download, validation, readability, and tas
     expect(
       ((await badRes.json()) as { error?: { code?: string } }).error?.code,
     ).toBe("do_transport_error");
+  });
+
+  test("caps a principal's live upload tickets with 429 and reaps their expired tickets and orphan blobs on uploadStart", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      expect(UPLOAD_TICKETS_LIVE_MAX).toBe(32);
+      let nowMs = Date.parse("2026-06-01T12:00:00.000Z");
+      const store = new AttachmentsStore(storage, {
+        now: () => new Date(nowMs).toISOString(),
+      });
+      const blobs = new MemoryBlobStore();
+      const routes = createAttachmentsRoutes(store, blobs, {
+        now: () => nowMs,
+        maxLiveUploadTickets: 3,
+      });
+      const signal = new AbortController().signal;
+      const alice = makeCaller("alice");
+      const bob = makeCaller("bob");
+      const start = (caller: VerifiedCaller) =>
+        routes.uploadStart(
+          caller,
+          { name: "a.bin", type: "application/octet-stream", size: 5 },
+          signal,
+        );
+      const ticketCount = () =>
+        Number(
+          storage.sql
+            .exec("SELECT COUNT(*) AS n FROM upload_tickets")
+            .toArray()[0]?.n,
+        );
+
+      const first = await start(alice);
+      nowMs += 60_000;
+      await start(alice);
+      await start(alice);
+      expect(ticketCount()).toBe(3);
+
+      // At the cap: refused without writing a row, with a retry hint timed to
+      // the earliest live ticket's expiry.
+      const refused = await expectHttp(
+        () => start(alice),
+        429,
+        "too_many_uploads",
+      );
+      expect(refused.retryAfter).toBe((DIRECT_UPLOAD_TTL_MS - 60_000) / 1000);
+      expect(ticketCount()).toBe(3);
+
+      // The cap is per principal.
+      await start(bob);
+      expect(ticketCount()).toBe(4);
+
+      // Bytes land for the first ticket but it is never finished.
+      const { dataKey } = await import("../storage/blob.ts");
+      await blobs.put(
+        dataKey(first.id),
+        new Uint8Array([1, 2, 3, 4, 5]),
+        "application/octet-stream",
+      );
+      expect(await blobs.head(dataKey(first.id))).not.toBeNull();
+
+      // Once the first ticket expires, the next uploadStart reaps it (and its
+      // orphan blob) and succeeds; the other principal's tickets are untouched.
+      nowMs = Date.parse(first.expiresAt) + 1;
+      const next = await start(alice);
+      expect(next.id).not.toBe(first.id);
+      expect(store.getTicket(first.id)).toBeNull();
+      expect(await blobs.head(dataKey(first.id))).toBeNull();
+      expect(ticketCount()).toBe(4);
+      await expectHttp(() => start(alice), 429, "too_many_uploads");
+
+      // After everything expires, one call clears the principal's backlog.
+      nowMs += DIRECT_UPLOAD_TTL_MS + 1;
+      await start(alice);
+      expect(
+        storage.sql
+          .exec(
+            "SELECT COUNT(*) AS n FROM upload_tickets WHERE uploaded_by = ?",
+            "vercel:user:alice",
+          )
+          .toArray()[0]?.n,
+      ).toBe(1);
+      expect(
+        storage.sql
+          .exec(
+            "SELECT COUNT(*) AS n FROM upload_tickets WHERE uploaded_by = ?",
+            "vercel:user:bob",
+          )
+          .toArray()[0]?.n,
+      ).toBe(1);
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("drops an expired ticket even when its orphan blob cannot be deleted, and still starts the next upload", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      let nowMs = Date.parse("2026-06-01T12:00:00.000Z");
+      const store = new AttachmentsStore(storage, {
+        now: () => new Date(nowMs).toISOString(),
+      });
+      class UndeletableBlobStore extends MemoryBlobStore {
+        override async delete(): Promise<void> {
+          throw new Error("blob store unavailable");
+        }
+      }
+      const routes = createAttachmentsRoutes(
+        store,
+        new UndeletableBlobStore(),
+        {
+          now: () => nowMs,
+          maxLiveUploadTickets: 1,
+        },
+      );
+      const signal = new AbortController().signal;
+      const alice = makeCaller("alice");
+      const input = {
+        name: "a.bin",
+        type: "application/octet-stream",
+        size: 5,
+      };
+      const first = await routes.uploadStart(alice, input, signal);
+      nowMs += DIRECT_UPLOAD_TTL_MS + 1;
+      const second = await routes.uploadStart(alice, input, signal);
+      expect(store.getTicket(first.id)).toBeNull();
+      expect(store.getTicket(second.id)).not.toBeNull();
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("a finish and a reap of the same expired upload never leave an attachment without its bytes", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      let nowMs = Date.parse("2026-06-01T12:00:00.000Z");
+      const store = new AttachmentsStore(storage, {
+        now: () => new Date(nowMs).toISOString(),
+      });
+      const signal = new AbortController().signal;
+      const alice = makeCaller("alice");
+      const input = {
+        name: "a.bin",
+        type: "application/octet-stream",
+        size: 5,
+      };
+      const bytes = new Uint8Array([1, 2, 3, 4, 5]);
+      // A store whose size lookup can be made to yield to another request,
+      // the way a real one does while a finish is checking the bytes.
+      let duringHead: (() => Promise<void>) | null = null;
+      class YieldingBlobStore extends MemoryBlobStore {
+        override async head(key: string): ReturnType<MemoryBlobStore["head"]> {
+          const found = await super.head(key);
+          const yielded = duringHead;
+          duringHead = null;
+          if (yielded !== null) await yielded();
+          return found;
+        }
+      }
+      const blobs = new YieldingBlobStore();
+      const routes = createAttachmentsRoutes(store, blobs, {
+        now: () => nowMs,
+      });
+      const { dataKey } = await import("../storage/blob.ts");
+
+      // Finish first, then reap: the attachment and its bytes stay.
+      const kept = await routes.uploadStart(alice, input, signal);
+      await blobs.put(dataKey(kept.id), bytes, input.type);
+      nowMs = Date.parse(kept.expiresAt) + 1;
+      const finished = await routes.uploadFinish(
+        alice,
+        { id: kept.id },
+        signal,
+      );
+      expect(finished.attachment.id).toBe(kept.id);
+      await routes.uploadStart(alice, input, signal);
+      expect(store.getAttachment(kept.id)).not.toBeNull();
+      expect(await blobs.head(dataKey(kept.id))).not.toBeNull();
+      // Finishing again still answers the same attachment.
+      expect(
+        (await routes.uploadFinish(alice, { id: kept.id }, signal)).attachment,
+      ).toEqual(finished.attachment);
+
+      // Reap first, then finish: not found, and nothing is published.
+      const reaped = await routes.uploadStart(alice, input, signal);
+      await blobs.put(dataKey(reaped.id), bytes, input.type);
+      nowMs = Date.parse(reaped.expiresAt) + 1;
+      await routes.uploadStart(alice, input, signal);
+      expect(await blobs.head(dataKey(reaped.id))).toBeNull();
+      await expectHttp(
+        () => routes.uploadFinish(alice, { id: reaped.id }, signal),
+        404,
+        "upload_not_found",
+      );
+      expect(store.getAttachment(reaped.id)).toBeNull();
+
+      // Reaped while the finish is between reading the ticket and publishing.
+      const raced = await routes.uploadStart(alice, input, signal);
+      await blobs.put(dataKey(raced.id), bytes, input.type);
+      nowMs = Date.parse(raced.expiresAt) + 1;
+      duringHead = async () => {
+        await routes.uploadStart(alice, input, signal);
+      };
+      await expectHttp(
+        () => routes.uploadFinish(alice, { id: raced.id }, signal),
+        404,
+        "upload_not_found",
+      );
+      expect(store.getAttachment(raced.id)).toBeNull();
+      expect(store.getTicket(raced.id)).toBeNull();
+      expect(await blobs.head(dataKey(raced.id))).toBeNull();
+    } finally {
+      storage.close();
+    }
   });
 });

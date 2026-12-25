@@ -70,6 +70,8 @@ const REASONS_ORDER: readonly InboxReason[] = [
 ];
 
 const UNREAD_CAP = 1000;
+/** The most channels (or subtrees) one reader follows at a time. */
+export const CHANNEL_FOLLOWS_MAX = 200;
 const JOURNAL_PAGE = 500;
 
 export interface InboxReads {
@@ -1312,8 +1314,11 @@ export class InboxStore {
     return item;
   }
 
-  /** Follows a channel (or `www/` subtree). Idempotent: returns existing follow as-is. */
-  followChannel(reader: string, channel: string): StoredChannelFollow {
+  /**
+   * Follows a channel (or `www/` subtree). Idempotent: returns existing follow
+   * as-is. Null when the reader already follows as many channels as it may.
+   */
+  followChannel(reader: string, channel: string): StoredChannelFollow | null {
     const nowMs = this.now();
     return this.storage.transactionSync(() => {
       const existing = this.storage.sql
@@ -1331,6 +1336,13 @@ export class InboxStore {
           orderSeq: Number(existing.order_seq),
         };
       }
+      const held = this.storage.sql
+        .exec(
+          "SELECT COUNT(*) AS n FROM inbox_follows WHERE reader = ? AND target_kind = 'channel'",
+          reader,
+        )
+        .toArray()[0];
+      if (Number(held?.n ?? 0) >= CHANNEL_FOLLOWS_MAX) return null;
       const orderSeq = this.bumpFollowSeq(reader);
       this.storage.sql.exec(
         `INSERT INTO inbox_follows (reader, target_kind, target, by_kind, posted_msg_id, at_ms, order_seq)

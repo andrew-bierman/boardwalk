@@ -44,9 +44,20 @@ export function messageRef(id: number): string {
   return String(id);
 }
 
-/** Parses a caller-supplied message ref; null when it names no stored id shape. */
+/** The most distinct emoji one message's reactions carry. */
+export const REACTION_EMOJI_MAX = 50;
+
+const MESSAGE_REF = /^(0|[1-9][0-9]*)$/;
+
+/**
+ * Parses a caller-supplied message ref; null when it names no stored id shape.
+ * Only the canonical decimal form parses — no leading zeros, nothing past the
+ * safe-integer range — so a ref and the id it resolves to always compare equal.
+ */
 export function parseMessageRef(raw: string): number | null {
-  return /^[0-9]+$/.test(raw) ? Number(raw) : null;
+  if (!MESSAGE_REF.test(raw)) return null;
+  const id = Number(raw);
+  return Number.isSafeInteger(id) ? id : null;
 }
 
 function parseJson(

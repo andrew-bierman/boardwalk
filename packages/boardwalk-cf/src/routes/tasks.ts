@@ -34,7 +34,7 @@ import {
 import { FULL_ACCESS, parseCan } from "@vercel/board/access";
 import type { Access, Permission } from "@vercel/board/access";
 import { matchesLabels, type LabelCondition } from "../model/filters.ts";
-import { createLabels } from "../model/labels.ts";
+import { LABELS_MAX, createLabels } from "../model/labels.ts";
 import {
   clientIdRefusal,
   messageRef,
@@ -138,6 +138,13 @@ export interface TasksRoutesOptions {
 
 function badRequest(message: string, code = "invalid_request"): HttpError {
   return new HttpError(400, code, message);
+}
+
+function tooManyLabels(): HttpError {
+  return badRequest(
+    `a message carries ${LABELS_MAX} labels at most`,
+    "too_many_labels",
+  );
 }
 
 function forbidden(message: string): HttpError {
@@ -887,6 +894,9 @@ export function createTasksRoutes(
       }
       const guarded = labelApi.guardCallerLabels(input.labels ?? {});
       if (!guarded.ok) throw labelRefusal(guarded.error);
+      if (Object.keys(input.labels ?? {}).length > LABELS_MAX) {
+        throw tooManyLabels();
+      }
       options.validateBlocks?.(text);
       const claiming = input.claim === true;
       if (claiming) ensureClaimPermission(identity, channel);
@@ -1066,6 +1076,9 @@ export function createTasksRoutes(
         options.validateBlocks?.(entry.text);
         const guarded = labelApi.guardCallerLabels(entry.labels ?? {});
         if (!guarded.ok) throw labelRefusal(guarded.error);
+        if (Object.keys(entry.labels ?? {}).length > LABELS_MAX) {
+          throw tooManyLabels();
+        }
         for (const ref of refs) {
           if (ref.kind === "id") checkNeed(identity, ref.ref);
         }

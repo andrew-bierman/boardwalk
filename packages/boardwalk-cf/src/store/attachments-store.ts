@@ -177,6 +177,12 @@ export class AttachmentsStore {
   /**
    * Atomically publishes an uploaded attachment and deletes its direct-upload
    * ticket in a single transaction so the ticket cannot overwrite live bytes later.
+   *
+   * The ticket row is the claim on the uploaded bytes: an attachment is only
+   * published while it still exists. Once the row is gone and nothing was
+   * published (the ticket expired and was reaped, its bytes deleted or about
+   * to be), this answers null rather than publish an attachment with no bytes.
+   * An upload already published answers its existing attachment.
    */
   finalizeUpload(input: {
     id: string;
@@ -185,7 +191,7 @@ export class AttachmentsStore {
     size: number;
     sha256: string | null;
     uploadedBy: string | null;
-  }): AttachmentRecord {
+  }): AttachmentRecord | null {
     const createdAt = this.now();
     return this.storage.transactionSync(() => {
       const existing = this.storage.sql
@@ -194,6 +200,9 @@ export class AttachmentsStore {
           input.id,
         )
         .toArray()[0];
+      const held = this.storage.sql
+        .exec("SELECT 1 FROM upload_tickets WHERE id = ?", input.id)
+        .toArray();
       this.storage.sql.exec(
         "DELETE FROM upload_tickets WHERE id = ?",
         input.id,
@@ -201,6 +210,7 @@ export class AttachmentsStore {
       if (existing !== undefined) {
         return decodeAttachment(existing);
       }
+      if (held.length === 0) return null;
       this.storage.sql.exec(
         `INSERT INTO attachments (id, name, type, size, sha256, uploaded_by, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -248,22 +258,123 @@ export class AttachmentsStore {
     uploadedBy: string;
     expiresAt: string;
   }): UploadTicketRecord {
+    return this.storage.transactionSync(() => this.insertTicket(input));
+  }
+
+  /** Inserts a ticket row; the caller owns the surrounding transaction. */
+  private insertTicket(input: {
+    id: string;
+    token: string;
+    name: string;
+    type: string;
+    size: number;
+    sha256: string | null;
+    uploadedBy: string;
+    expiresAt: string;
+  }): UploadTicketRecord {
     const createdAt = this.now();
+    this.storage.sql.exec(
+      `INSERT INTO upload_tickets (id, token, name, type, size, sha256, uploaded_by, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      input.id,
+      input.token,
+      input.name,
+      input.type,
+      input.size,
+      input.sha256,
+      input.uploadedBy,
+      input.expiresAt,
+      createdAt,
+    );
+    return { ...input, createdAt };
+  }
+
+  /**
+   * Records a direct upload ticket only while `uploadedBy` holds fewer than
+   * `cap` unexpired tickets, counting and inserting in one transaction. When
+   * the cap is reached nothing is written and the earliest expiry among the
+   * live tickets is returned so the caller can say when to retry.
+   *
+   * The count filters on `uploaded_by` without an index; the cap plus expiry
+   * reaping keep the table small enough that a scan stays cheap.
+   */
+  createTicketWithinCap(
+    input: {
+      id: string;
+      token: string;
+      name: string;
+      type: string;
+      size: number;
+      sha256: string | null;
+      uploadedBy: string;
+      expiresAt: string;
+    },
+    cap: number,
+    nowMs: number = Date.parse(this.now()),
+  ):
+    | { ok: true; ticket: UploadTicketRecord }
+    | { ok: false; live: number; earliestExpiresAt: string | null } {
+    const nowIso = new Date(nowMs).toISOString();
     return this.storage.transactionSync(() => {
-      this.storage.sql.exec(
-        `INSERT INTO upload_tickets (id, token, name, type, size, sha256, uploaded_by, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        input.id,
-        input.token,
-        input.name,
-        input.type,
-        input.size,
-        input.sha256,
-        input.uploadedBy,
-        input.expiresAt,
-        createdAt,
-      );
-      return { ...input, createdAt };
+      const row = this.storage.sql
+        .exec(
+          `SELECT COUNT(*) AS live, MIN(expires_at) AS earliest
+             FROM upload_tickets
+            WHERE uploaded_by = ? AND expires_at > ?`,
+          input.uploadedBy,
+          nowIso,
+        )
+        .toArray()[0];
+      const live = Number(row?.live ?? 0);
+      if (live >= cap) {
+        const earliest = row?.earliest;
+        return {
+          ok: false as const,
+          live,
+          earliestExpiresAt:
+            earliest === null || earliest === undefined
+              ? null
+              : String(earliest),
+        };
+      }
+      return { ok: true as const, ticket: this.insertTicket(input) };
+    });
+  }
+
+  /**
+   * Removes up to `limit` expired direct upload tickets held by `uploadedBy`
+   * in one transaction, oldest first, and returns the ids whose bytes were
+   * never published as an attachment: any blob behind one of those is now an
+   * orphan the caller deletes. Because the row goes first, a late finish for a
+   * reaped ticket finds nothing to publish and can never outlive its bytes.
+   */
+  reapExpiredTickets(
+    uploadedBy: string,
+    limit: number,
+    nowMs: number = Date.parse(this.now()),
+  ): string[] {
+    const nowIso = new Date(nowMs).toISOString();
+    return this.storage.transactionSync(() => {
+      const expired = this.storage.sql
+        .exec(
+          `SELECT t.id AS id,
+                  EXISTS (SELECT 1 FROM attachments a WHERE a.id = t.id) AS finalized
+             FROM upload_tickets t
+            WHERE t.uploaded_by = ? AND t.expires_at <= ?
+            ORDER BY t.expires_at ASC
+            LIMIT ?`,
+          uploadedBy,
+          nowIso,
+          limit,
+        )
+        .toArray();
+      const orphaned: string[] = [];
+      for (const row of expired) {
+        const id = String(row.id);
+        this.storage.sql.exec("DELETE FROM upload_tickets WHERE id = ?", id);
+        if (Number(row.finalized) === 0) orphaned.push(id);
+      }
+      return orphaned;
     });
   }
 

@@ -9,10 +9,11 @@ import {
   type Method,
   HttpError,
 } from "@vercel/board";
+import type { Access } from "@vercel/board/access";
 import { BoardStore } from "./store/store.ts";
 import { SchemasStore } from "./store/schemas-store.ts";
 import { InboxStore } from "./store/inbox-store.ts";
-import { ScheduleStore } from "./store/schedule-store.ts";
+import { ScheduleStore, type ScheduleCreator } from "./store/schedule-store.ts";
 import { AttachmentsStore } from "./store/attachments-store.ts";
 import { GrantsStore } from "./store/grants-store.ts";
 import { SyncStore } from "./store/sync-store.ts";
@@ -24,7 +25,12 @@ import { createEventsRoutes } from "./routes/events.ts";
 import { assertValidBlocks, createSchemasRoutes } from "./routes/schemas.ts";
 import { createInboxRoutes } from "./routes/inbox.ts";
 import { createSchedulesRoutes } from "./routes/schedules.ts";
-import { createGrantsRoutes } from "./routes/grants.ts";
+import {
+  buildGrantFacts,
+  createGrantsRoutes,
+  evaluateAccess,
+  isOwner,
+} from "./routes/grants.ts";
 import { createTasksRoutes } from "./routes/tasks.ts";
 import { createWatchersRoutes } from "./routes/watchers.ts";
 import { createSyncRoutes } from "./routes/sync.ts";
@@ -351,9 +357,42 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
       : {}),
   });
   const typingTracker = createTypingTracker(store, { binding });
+  /**
+   * What a schedule's creator may do now, for the send that is due. Bound,
+   * board() answers. Unbound (inside the Durable Object, where alarms fire) the
+   * stored grants answer wherever they can alone: for people, and for tokens
+   * whose claims a grant matches. Where the answer needs what only the binding
+   * knows it is left undecided, and the send goes ahead: a local board's owner,
+   * a principal with no claims a grant could match, and a deployment while a
+   * grant names all-projects, which asks whether the project is the team's.
+   */
+  const scheduleCreatorAccess = async (
+    creator: ScheduleCreator,
+  ): Promise<Access | null | undefined> => {
+    const principal = creator.principal;
+    if (principal === undefined) return undefined;
+    const live = binding();
+    if (live !== null) return live.accessNow(principal);
+    if (isOwner(principal)) return undefined;
+    const grants = grantsStore.storedGrants();
+    const facts = buildGrantFacts(principal, grants, null);
+    if (facts === null) return undefined;
+    if (
+      facts !== "fixed" &&
+      facts.caller.kind === "project" &&
+      grants.some((grant) =>
+        grant.principals.some((named) => named.kind === "all-projects"),
+      )
+    ) {
+      return undefined;
+    }
+    return evaluateAccess(principal, grants, null);
+  };
   const schedulesController = createSchedulesRoutes(store, scheduleStore, {
     alarm: options.alarm ?? storage.alarm,
     onPost: typingTracker.clearOnPost,
+    validateBlocks,
+    accessFor: scheduleCreatorAccess,
   });
   const threads = createThreadsRoutes(store, {
     binding,

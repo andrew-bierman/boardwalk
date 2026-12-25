@@ -1,4 +1,5 @@
 import type { ActorView, ScheduleView } from "@vercel/board";
+import type { Known } from "@vercel/board/access";
 import type { BoardAuthor, BoardLabels } from "../model/types.ts";
 import type { SqlRow, Storage } from "../storage/interface.ts";
 
@@ -33,10 +34,22 @@ const SCHEDULE_TABLES: readonly string[] = [
 export type ScheduleCancelReason =
   "canceled" | "thread_deleted" | "dropped" | "revoked";
 
+/** A creator's verified identity: its ID, claims, and scope, never its credential or its access. */
+export type ScheduleCreatorPrincipal = Pick<
+  Known,
+  "id" | "kind" | "handle" | "facts" | "scope"
+>;
+
 export interface ScheduleCreator {
   by: BoardAuthor;
   author: ActorView;
   blind: boolean;
+  /**
+   * Who made the schedule, as verified then, so each send can work out what it
+   * may do now. Absent for the board's own callers and on rows written before
+   * the board kept it; those send as they always have.
+   */
+  principal?: ScheduleCreatorPrincipal;
 }
 
 export interface StoredSchedule {
@@ -288,6 +301,18 @@ export class ScheduleStore {
     return Number(row.next_ms);
   }
 
+  /** The earliest pending send strictly after `afterMs`, or null when there is none. */
+  nextAlarmMsAfter(afterMs: number): number | null {
+    const row = this.storage.sql
+      .exec(
+        "SELECT MIN(next_ms) AS next_ms FROM schedules WHERE next_ms IS NOT NULL AND next_ms > ?",
+        afterMs,
+      )
+      .toArray()[0];
+    if (!row || row.next_ms === null || row.next_ms === undefined) return null;
+    return Number(row.next_ms);
+  }
+
   cancel(
     id: number,
     by: BoardAuthor,
@@ -309,7 +334,11 @@ export class ScheduleStore {
     });
   }
 
-  /** Defers a schedule's next execution timestamp after a transient failure to avoid tight alarm loops. */
+  /**
+   * Defers a schedule's next execution timestamp after a failed send to avoid
+   * tight alarm loops. Fenced on `expectedSent`: a send that landed in the
+   * meantime moved the count on, and its own next slot is left alone.
+   */
   deferNext(
     id: number,
     expectedSent: number,

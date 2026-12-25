@@ -3,6 +3,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BoardStore } from "./store.ts";
+import { ScheduleStore } from "./schedule-store.ts";
+import { LABELS_MAX } from "../model/labels.ts";
+import { PAYLOAD_LIMIT_BYTES, REACTION_EMOJI_MAX } from "../model/messages.ts";
 import { ShimStorage } from "../storage/shim.ts";
 import { commit, fenceless } from "./commit.ts";
 import type { AuthorBlob } from "../model/types.ts";
@@ -1911,6 +1914,311 @@ describe("task state reporting and edit claim invalidation", () => {
         emoji: "",
         by: redactedBy,
         from: null,
+      });
+    } finally {
+      store.close();
+    }
+  });
+});
+
+describe("per-message caps", () => {
+  const rootIn = (store: BoardStore, labels?: Record<string, string>) => {
+    const made = store.post({
+      channel: "dev",
+      text: "capped",
+      author: AUTHOR,
+      ...(labels !== undefined ? { labels } : {}),
+    });
+    if (!made.ok) throw new Error("fixture post failed");
+    return made.value.id;
+  };
+
+  test("a capped label write refuses the label past the cap, and still sheds and rewrites", () => {
+    const store = new BoardStore(new ShimStorage(":memory:"), { now: clock });
+    try {
+      const id = rootIn(store);
+      for (let at = 0; at < LABELS_MAX; at++) {
+        const written = store.setLabels(id, {
+          set: { [`l${at}`]: "" },
+          actor: "ada",
+          capped: true,
+        });
+        expect(written.ok).toBe(true);
+      }
+      const over = store.setLabels(id, {
+        set: { extra: "" },
+        actor: "ada",
+        capped: true,
+      });
+      expect(over).toEqual({
+        ok: false,
+        refusal: {
+          code: "too_many_labels",
+          count: LABELS_MAX + 1,
+          limit: LABELS_MAX,
+        },
+      });
+      const before = store.getMessage(id);
+      if (!before.ok) throw new Error("message should read");
+      expect(Object.keys(before.value.labels)).toHaveLength(LABELS_MAX);
+      expect(before.value.labels.extra).toBeUndefined();
+
+      // Rewriting a label it already carries, and swapping one for another,
+      // leave the count where it was.
+      expect(
+        store.setLabels(id, {
+          set: { l0: "again" },
+          actor: "ada",
+          capped: true,
+        }).ok,
+      ).toBe(true);
+      expect(
+        store.setLabels(id, {
+          set: { extra: "" },
+          unset: ["l1"],
+          actor: "ada",
+          capped: true,
+        }).ok,
+      ).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("a task's state label and an uncapped write sit outside the count", () => {
+    const store = new BoardStore(new ShimStorage(":memory:"), { now: clock });
+    try {
+      const full: Record<string, string> = {};
+      for (let at = 0; at < LABELS_MAX; at++) full[`l${at}`] = "";
+      const made = store.createTask({
+        channel: "dev",
+        text: "a task at the cap",
+        labels: full,
+        author: AUTHOR,
+        owner: "prj_1",
+      });
+      if (!made.ok) throw new Error("fixture task failed");
+      const id = made.value.message.id;
+      // board.task rides along as a 65th stored label, and doesn't count.
+      expect(
+        store.setLabels(id, {
+          set: { l3: "x" },
+          actor: "ada",
+          capped: true,
+        }).ok,
+      ).toBe(true);
+
+      // A write that doesn't ask for the cap isn't counted, and a message
+      // left over the cap can still shed labels through a capped write.
+      const uncapped = store.setLabels(id, {
+        set: { "github.a": "1", "github.b": "2" },
+        actor: "sync",
+      });
+      expect(uncapped.ok).toBe(true);
+      expect(
+        store.setLabels(id, {
+          set: { more: "" },
+          actor: "ada",
+          capped: true,
+        }),
+      ).toMatchObject({ ok: false, refusal: { code: "too_many_labels" } });
+      expect(
+        store.setLabels(id, { unset: ["l0"], actor: "ada", capped: true }).ok,
+      ).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("a label merge past the payload guard answers too_large and writes nothing", () => {
+    const store = new BoardStore(new ShimStorage(":memory:"), { now: clock });
+    try {
+      const id = rootIn(store);
+      const chunk = "v".repeat(Math.ceil(PAYLOAD_LIMIT_BYTES / 4));
+      for (const name of ["a", "b", "c"]) {
+        expect(
+          store.setLabels(id, { set: { [name]: chunk }, actor: "ada" }).ok,
+        ).toBe(true);
+      }
+      const over = store.setLabels(id, { set: { d: chunk }, actor: "ada" });
+      expect(over).toMatchObject({
+        ok: false,
+        refusal: { code: "too_large", limit: PAYLOAD_LIMIT_BYTES },
+      });
+      const read = store.getMessage(id);
+      if (!read.ok) throw new Error("message should read");
+      expect(Object.keys(read.value.labels)).toEqual(["a", "b", "c"]);
+      expect(read.value.version).toBe(4);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("a capped reaction refuses a new emoji at the cap; a held one still toggles", () => {
+    const store = new BoardStore(new ShimStorage(":memory:"), { now: clock });
+    try {
+      const id = rootIn(store);
+      for (let at = 0; at < REACTION_EMOJI_MAX; at++) {
+        expect(
+          store.react(id, { emoji: `e${at}`, actor: "ada", capped: true }).ok,
+        ).toBe(true);
+      }
+      expect(
+        store.react(id, { emoji: "one_more", actor: "ada", capped: true }),
+      ).toEqual({
+        ok: false,
+        refusal: {
+          code: "too_many_reactions",
+          count: REACTION_EMOJI_MAX,
+          limit: REACTION_EMOJI_MAX,
+        },
+      });
+      const joined = store.react(id, {
+        emoji: "e0",
+        actor: "bob",
+        capped: true,
+      });
+      expect(joined).toMatchObject({
+        ok: true,
+        value: { reactions: { e0: ["ada", "bob"] } },
+      });
+      // Removing the last actor frees a slot for a new emoji.
+      expect(
+        store.react(id, {
+          emoji: "e1",
+          actor: "ada",
+          remove: true,
+          capped: true,
+        }).ok,
+      ).toBe(true);
+      const fresh = store.react(id, {
+        emoji: "one_more",
+        actor: "ada",
+        capped: true,
+      });
+      expect(fresh.ok).toBe(true);
+      if (!fresh.ok) return;
+      expect(Object.keys(fresh.value.reactions)).toHaveLength(
+        REACTION_EMOJI_MAX,
+      );
+    } finally {
+      store.close();
+    }
+  });
+
+  test("an emoji named like an object's own machinery is just another emoji", () => {
+    const store = new BoardStore(new ShimStorage(":memory:"), { now: clock });
+    try {
+      const id = rootIn(store);
+      const added = store.react(id, { emoji: "constructor", actor: "ada" });
+      expect(added).toMatchObject({
+        ok: true,
+        value: { reactions: { constructor: ["ada"] } },
+      });
+      expect(
+        store.react(id, { emoji: "constructor", actor: "ada", remove: true }),
+      ).toMatchObject({ ok: true, value: { reactions: {} } });
+    } finally {
+      store.close();
+    }
+  });
+});
+
+describe("renaming a channel with schedules", () => {
+  test("a channel's schedules move with it, so a later fire can't bring the old path back", () => {
+    const storage = new ShimStorage(":memory:");
+    const store = new BoardStore(storage, { now: clock });
+    try {
+      const schedules = new ScheduleStore(storage, { now: clock });
+      const root = store.post({ channel: "dev", text: "root", author: AUTHOR });
+      if (!root.ok) throw new Error("fixture post failed");
+      store.post({ channel: "ops", text: "elsewhere", author: AUTHOR });
+      const as = {
+        by: AUTHOR.by,
+        author: {
+          kind: "person" as const,
+          handle: "ada",
+          name: "Ada",
+          avatar: null,
+        },
+        blind: false,
+      };
+      const timing = {
+        labels: {},
+        noSync: false,
+        firstMs: Date.UTC(2027, 0, 1),
+        everyMs: 60_000,
+        untilMs: null,
+        times: null,
+        as,
+      };
+      const pending = schedules.create({
+        ...timing,
+        channel: "dev",
+        re: null,
+        text: "standup",
+      });
+      const inThread = schedules.create({
+        ...timing,
+        channel: "dev",
+        re: Number(root.value.id),
+        text: "nudge",
+      });
+      const finished = schedules.create({
+        ...timing,
+        channel: "dev",
+        re: null,
+        text: "over",
+      });
+      schedules.cancel(finished.id, AUTHOR.by, "canceled");
+      const other = schedules.create({
+        ...timing,
+        channel: "ops",
+        re: null,
+        text: "untouched",
+      });
+
+      const renamed = store.renameChannel("dev", "eng", AUTHOR.by);
+      expect(renamed).toMatchObject({ ok: true, value: { path: "eng" } });
+
+      expect(schedules.get(pending.id)?.channel).toBe("eng");
+      expect(schedules.get(pending.id)?.nextMs).toBe(pending.nextMs);
+      expect(schedules.get(inThread.id)?.channel).toBe("eng");
+      expect(schedules.get(finished.id)?.channel).toBe("eng");
+      expect(schedules.get(finished.id)?.nextMs).toBeNull();
+      expect(schedules.get(other.id)?.channel).toBe("ops");
+
+      // The fire posts into whatever channel the schedule's row names.
+      const due = schedules.get(pending.id);
+      if (!due) throw new Error("schedule should read");
+      const fired = store.post({
+        channel: due.channel,
+        text: due.text,
+        author: AUTHOR,
+      });
+      expect(fired).toMatchObject({ ok: true, value: { channel: "eng" } });
+      const listed = store.channelsPage();
+      if (!listed.ok) throw new Error("channels should list");
+      expect(listed.value.channels.map((channel) => channel.path)).toEqual([
+        "eng",
+        "ops",
+      ]);
+      expect(store.channelView("eng")).toMatchObject({
+        messages: 2,
+        threads: 2,
+      });
+    } finally {
+      store.close();
+    }
+  });
+
+  test("a board that never made a schedule renames without one", () => {
+    const store = new BoardStore(new ShimStorage(":memory:"), { now: clock });
+    try {
+      store.post({ channel: "dev", text: "root", author: AUTHOR });
+      expect(store.renameChannel("dev", "eng", AUTHOR.by)).toMatchObject({
+        ok: true,
+        value: { path: "eng", messages: 1 },
       });
     } finally {
       store.close();

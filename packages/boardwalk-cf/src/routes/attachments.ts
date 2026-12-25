@@ -19,6 +19,10 @@ export const ATTACHMENT_BYTES_MAX = 4 * 1024 * 1024;
 export const DIRECT_UPLOAD_BYTES_MAX = 100 * 1024 * 1024;
 /** Direct upload ticket lifetime (30 minutes). */
 export const DIRECT_UPLOAD_TTL_MS = 30 * 60 * 1000;
+/** Maximum unexpired direct-upload tickets one principal may hold at once. */
+export const UPLOAD_TICKETS_LIVE_MAX = 32;
+/** Expired tickets reaped per `uploadStart` call, bounding the extra work. */
+const UPLOAD_TICKETS_REAP_BATCH = 64;
 /** Maximum files carried by one message (direct attachments + link snapshot files). */
 export const MESSAGE_ATTACHMENTS_MAX = 10;
 
@@ -36,6 +40,11 @@ export interface AttachmentsRoutesOptions {
   uploadBaseUrl?: string;
   /** Clock in ms; defaults to Date.now(). */
   now?: () => number;
+  /**
+   * Unexpired direct-upload tickets one principal may hold at once; defaults
+   * to `UPLOAD_TICKETS_LIVE_MAX`.
+   */
+  maxLiveUploadTickets?: number;
 }
 
 export type SyncImportLinkInput = NonNullable<
@@ -179,6 +188,30 @@ export function createAttachmentsRoutes(
   options: AttachmentsRoutesOptions = {},
 ): AttachmentsRoutes {
   const now = options.now ?? (() => Date.now());
+  const maxLiveUploadTickets =
+    options.maxLiveUploadTickets ?? UPLOAD_TICKETS_LIVE_MAX;
+
+  /**
+   * Drops a principal's expired upload tickets so abandoned ones do not pile
+   * up between retention sweeps. The rows go first, in one transaction, and
+   * only then the bytes behind the ones never published: a finish racing this
+   * finds no ticket and answers not-found instead of publishing an attachment
+   * whose bytes are being deleted. A blob delete that fails leaves an orphan
+   * blob, never a broken attachment.
+   */
+  const reapExpiredTickets = async (
+    storeBlobs: BlobStore,
+    principalId: string,
+  ): Promise<void> => {
+    const orphaned = store.reapExpiredTickets(
+      principalId,
+      UPLOAD_TICKETS_REAP_BATCH,
+      now(),
+    );
+    for (const id of orphaned) {
+      await storeBlobs.delete(dataKey(id)).catch(() => {});
+    }
+  };
 
   const requireBlobs = (): BlobStore => {
     if (blobs === null) throw noFiles();
@@ -382,7 +415,7 @@ export function createAttachmentsRoutes(
     },
 
     async uploadStart(caller, input): Promise<UploadTicket> {
-      requireBlobs();
+      const storeBlobs = requireBlobs();
       const access = accessOf(caller);
       if (!access.anywhere("post") && !access.anywhere("sync")) {
         throw new HttpError(
@@ -412,19 +445,41 @@ export function createAttachmentsRoutes(
       const name = uploadName(input.name ?? null);
       const type = mediaType(input.type ?? null);
       const sha256 = normalizeSha256(input.sha256);
+      const principalId = principalIdOf(caller);
+      await reapExpiredTickets(storeBlobs, principalId);
       const id = generateAttachmentId();
       const token = generateUploadToken();
-      const expiresAt = new Date(now() + DIRECT_UPLOAD_TTL_MS).toISOString();
-      store.createTicket({
-        id,
-        token,
-        name,
-        type,
-        size: input.size,
-        sha256,
-        uploadedBy: principalIdOf(caller),
-        expiresAt,
-      });
+      const nowMs = now();
+      const expiresAt = new Date(nowMs + DIRECT_UPLOAD_TTL_MS).toISOString();
+      const created = store.createTicketWithinCap(
+        {
+          id,
+          token,
+          name,
+          type,
+          size: input.size,
+          sha256,
+          uploadedBy: principalId,
+          expiresAt,
+        },
+        maxLiveUploadTickets,
+        nowMs,
+      );
+      if (!created.ok) {
+        const earliestMs =
+          created.earliestExpiresAt === null
+            ? Number.NaN
+            : Date.parse(created.earliestExpiresAt);
+        const retryAfter = Number.isFinite(earliestMs)
+          ? Math.max(1, Math.ceil((earliestMs - nowMs) / 1000))
+          : Math.ceil(DIRECT_UPLOAD_TTL_MS / 1000);
+        throw new HttpError(
+          429,
+          "too_many_uploads",
+          `you have ${created.live} unfinished uploads; finish one or wait for it to expire before starting another`,
+          { retryAfter },
+        );
+      }
       const base = (
         options.uploadBaseUrl ??
         options.binding?.()?.url() ??
@@ -482,6 +537,10 @@ export function createAttachmentsRoutes(
         sha256: ticket.sha256,
         uploadedBy: ticket.uploadedBy,
       });
+      if (record === null) {
+        // The ticket expired and was reaped while the bytes were being checked.
+        throw new HttpError(404, "upload_not_found", `no upload: ${id}`);
+      }
       return { attachment: record.attachment };
     },
   };

@@ -9,7 +9,7 @@ import {
 } from "@vercel/board";
 import { FULL_ACCESS, InvalidCan, parseCan } from "@vercel/board/access";
 import type { Access, Permission } from "@vercel/board/access";
-import { createLabels } from "../model/labels.ts";
+import { LABELS_MAX, createLabels } from "../model/labels.ts";
 import {
   guardJsonBytes,
   messageRef,
@@ -21,6 +21,8 @@ import type { AlarmScheduler } from "../storage/interface.ts";
 import {
   parseScheduleRef,
   scheduleRef,
+  type ScheduleCreator,
+  type ScheduleCreatorPrincipal,
   type ScheduleStore,
   type StoredSchedule,
 } from "../store/schedule-store.ts";
@@ -35,6 +37,13 @@ const TIMER_MAX_MS = 2 ** 31 - 1;
 const PENDING_SCHEDULES_MAX = 500;
 const DUE_BATCH_LIMIT = 50;
 const TRANSIENT_RETRY_MS = 5_000;
+/**
+ * How long a schedule whose send threw waits for its next attempt. A thrown
+ * send usually means the database is full, which does not clear in seconds, so
+ * this is slower than the transient retry to keep a stuck board from waking
+ * every 5 s.
+ */
+const FAILED_PASS_RETRY_MS = 60_000;
 
 const CHANNEL_PATH_MAX = 2048;
 const CHANNEL_PATH = /^[a-z0-9][a-z0-9_-]*(\/[a-z0-9][a-z0-9_-]*)*$/;
@@ -80,6 +89,16 @@ export interface SchedulesRoutesOptions {
   maxPending?: number;
   /** Maximum due schedules fired per pass. Defaults to 50. */
   batchLimit?: number;
+  /** Refuses text whose schema blocks don't validate, as a posted message's are. */
+  validateBlocks?: (text: string) => void;
+  /**
+   * What a schedule's creator may do now, asked at each send: null once it may
+   * do nothing, undefined where that can't be worked out (the send goes ahead
+   * as it did when the schedule was made). Omitted, no send is re-checked.
+   */
+  accessFor?: (
+    creator: ScheduleCreator,
+  ) => Promise<Access | null | undefined> | Access | null | undefined;
 }
 
 export interface SchedulesController {
@@ -99,6 +118,8 @@ interface ScheduleIdentity {
   access: Access;
   by: BoardAuthor;
   author: ActorView;
+  /** The verified principal behind the caller; absent for the board's own callers. */
+  principal?: ScheduleCreatorPrincipal;
 }
 
 type PostScheduleOutcome =
@@ -233,6 +254,13 @@ function identityOf(caller: Caller): ScheduleIdentity {
         avatar: actor.avatar ?? null,
         ...(actor.via !== undefined ? { via: actor.via } : {}),
         ...(actor.platform !== undefined ? { platform: actor.platform } : {}),
+      },
+      principal: {
+        id: principal.id,
+        kind: principal.kind,
+        handle: principal.handle,
+        ...(principal.facts !== undefined ? { facts: principal.facts } : {}),
+        ...(principal.scope !== undefined ? { scope: principal.scope } : {}),
       },
     };
   }
@@ -384,8 +412,8 @@ export function createSchedulesRoutes(
     }
   }
 
-  async function syncAlarm(): Promise<void> {
-    const nextMs = scheduleStore.nextAlarmMs();
+  /** Arms the alarm (or the in-process timer) for `nextMs`, or clears it on null. */
+  async function armAlarm(nextMs: number | null): Promise<void> {
     if (options.alarm !== undefined) {
       if (nextMs !== null) {
         await options.alarm.setAlarm(Math.max(nextMs, now()));
@@ -406,6 +434,32 @@ export function createSchedulesRoutes(
       };
       timerWithUnref.unref?.();
     }
+  }
+
+  /** Arms the next alarm from what is pending. */
+  async function syncAlarm(): Promise<void> {
+    await armAlarm(scheduleStore.nextAlarmMs());
+  }
+
+  /**
+   * Arms the alarm when a failed send could not be moved to its retry time, so
+   * it still looks due: no later than `retryAtMs`, sooner when another pending
+   * schedule comes due first, and never for a time already past, which would
+   * fire the alarm in a tight loop against the send that keeps failing.
+   */
+  async function armAfterStuckFailure(
+    retryAtMs: number,
+    afterMs: number,
+  ): Promise<void> {
+    let upcoming: number | null;
+    try {
+      upcoming = scheduleStore.nextAlarmMsAfter(afterMs);
+    } catch {
+      upcoming = null;
+    }
+    await armAlarm(
+      upcoming === null ? retryAtMs : Math.min(retryAtMs, upcoming),
+    );
   }
 
   function channelNowOf(schedule: StoredSchedule): string {
@@ -525,51 +579,125 @@ export function createSchedulesRoutes(
     return { ok: false, kind: "transient", reason: "newer_message" };
   }
 
-  async function runDuePass(targetNow: number): Promise<number> {
-    const dueList = scheduleStore.due(targetNow, batchLimit);
-    let fired = 0;
+  /** What the creator may do now, or undefined where the send isn't re-checked. */
+  async function creatorAccessNow(
+    creator: ScheduleCreator,
+  ): Promise<Access | null | undefined> {
+    if (
+      options.accessFor === undefined ||
+      creator.principal === undefined ||
+      creator.principal.id.startsWith("board:")
+    ) {
+      return undefined;
+    }
+    return options.accessFor(creator);
+  }
 
-    for (const candidate of dueList) {
-      const current = scheduleStore.get(candidate.id);
-      if (
-        current === null ||
-        current.nextMs === null ||
-        current.nextMs > targetNow
-      ) {
-        continue;
-      }
+  function mayStillSend(
+    access: Access | null,
+    schedule: StoredSchedule,
+    channel: string,
+  ): boolean {
+    if (access === null || !access.can("post", channel)) return false;
+    if (schedule.re !== null && !access.readable(channel)) return false;
+    return (
+      Object.keys(schedule.labels).length === 0 || access.can("label", channel)
+    );
+  }
 
-      let channel = current.channel;
-      if (current.re !== null) {
-        const root = store.getMessage(messageRef(current.re));
-        if (!root.ok || root.value.deleted) {
-          scheduleStore.cancel(current.id, SYSTEM_AUTHOR, "thread_deleted");
-          continue;
-        }
-        channel = root.value.channel;
-      }
+  /** Sends one due schedule. True when a message landed; throws leave it due. */
+  async function fireCandidate(
+    candidate: StoredSchedule,
+    targetNow: number,
+  ): Promise<boolean> {
+    // The only await: everything after it reads and writes the schedule in one turn.
+    const access = await creatorAccessNow(candidate.as);
 
-      const clientId = `bc-schedule-${current.nonce}-${current.sent}`;
-      const posted = postScheduledMessage(current, channel, clientId);
-      if (!posted.ok) {
-        if (posted.kind === "thread_deleted") {
-          scheduleStore.cancel(current.id, SYSTEM_AUTHOR, "thread_deleted");
-        } else if (posted.kind === "dropped") {
-          scheduleStore.cancel(current.id, SYSTEM_AUTHOR, "dropped");
-        } else {
-          const retryAt = Math.max(targetNow, now()) + TRANSIENT_RETRY_MS;
-          scheduleStore.deferNext(current.id, current.sent, retryAt);
-        }
-        continue;
-      }
-
-      const next = nextSendMs(current, current.sent, current.nextMs, targetNow);
-      scheduleStore.recordFired(current.id, current.sent, posted.id, next);
-      options.onPost?.(posted.thread, current.as.by.actor);
-      fired++;
+    const current = scheduleStore.get(candidate.id);
+    if (
+      current === null ||
+      current.nextMs === null ||
+      current.nextMs > targetNow
+    ) {
+      return false;
     }
 
-    await syncAlarm();
+    let channel = current.channel;
+    if (current.re !== null) {
+      const root = store.getMessage(messageRef(current.re));
+      if (!root.ok || root.value.deleted) {
+        scheduleStore.cancel(current.id, SYSTEM_AUTHOR, "thread_deleted");
+        return false;
+      }
+      channel = root.value.channel;
+    }
+
+    if (access !== undefined && !mayStillSend(access, current, channel)) {
+      scheduleStore.cancel(current.id, SYSTEM_AUTHOR, "revoked");
+      return false;
+    }
+
+    const clientId = `bc-schedule-${current.nonce}-${current.sent}`;
+    const posted = postScheduledMessage(current, channel, clientId);
+    if (!posted.ok) {
+      if (posted.kind === "thread_deleted") {
+        scheduleStore.cancel(current.id, SYSTEM_AUTHOR, "thread_deleted");
+      } else if (posted.kind === "dropped") {
+        scheduleStore.cancel(current.id, SYSTEM_AUTHOR, "dropped");
+      } else {
+        const retryAt = Math.max(targetNow, now()) + TRANSIENT_RETRY_MS;
+        scheduleStore.deferNext(current.id, current.sent, retryAt);
+      }
+      return false;
+    }
+
+    const next = nextSendMs(current, current.sent, current.nextMs, targetNow);
+    scheduleStore.recordFired(current.id, current.sent, posted.id, next);
+    options.onPost?.(posted.thread, current.as.by.actor);
+    return true;
+  }
+
+  async function runDuePass(targetNow: number): Promise<number> {
+    let fired = 0;
+    // True while a failed send may still look due: the list of due schedules
+    // could not be read, or a failed one could not be moved to its retry time.
+    let stuck = true;
+    try {
+      const dueList = scheduleStore.due(targetNow, batchLimit);
+      stuck = false;
+      for (const candidate of dueList) {
+        try {
+          if (await fireCandidate(candidate, targetNow)) fired++;
+        } catch (error) {
+          // One schedule's failure (a full database, say) neither ends the pass
+          // for the rest nor loses the alarm: it is tried again later, behind
+          // the schedules that are due meanwhile, so it cannot starve them.
+          console.error(
+            `[boardwalk] schedule ${scheduleRef(candidate.id)} failed to send and will be retried: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+          try {
+            // Fenced on the count the pass read: a send that did land (and
+            // threw afterwards) keeps the next slot it recorded.
+            scheduleStore.deferNext(
+              candidate.id,
+              candidate.sent,
+              Math.max(targetNow, now()) + FAILED_PASS_RETRY_MS,
+            );
+          } catch {
+            stuck = true;
+          }
+        }
+      }
+    } finally {
+      if (stuck) {
+        const from = Math.max(targetNow, now());
+        await armAfterStuckFailure(from + FAILED_PASS_RETRY_MS, from);
+      } else {
+        await syncAlarm();
+      }
+    }
     return fired;
   }
 
@@ -604,6 +732,7 @@ export function createSchedulesRoutes(
       if (text.trim().length === 0) {
         throw badRequest("a scheduled message needs text");
       }
+      options.validateBlocks?.(text);
       if ((input.attachments?.length ?? 0) > ATTACHMENTS_MAX) {
         throw badRequest(
           `attachments: a message carries at most ${ATTACHMENTS_MAX}`,
@@ -620,6 +749,12 @@ export function createSchedulesRoutes(
       const labels = input.labels ?? {};
       const guarded = labelApi.guardCallerLabels(labels);
       if (!guarded.ok) throw labelRefusal(guarded.error);
+      if (Object.keys(labels).length > LABELS_MAX) {
+        throw badRequest(
+          `a message carries ${LABELS_MAX} labels at most`,
+          "too_many_labels",
+        );
+      }
 
       const oversized = guardJsonBytes({ text, labels });
       if (oversized !== null) {
@@ -755,6 +890,9 @@ export function createSchedulesRoutes(
           by: identity.by,
           author: identity.author,
           blind: !identity.access.readable(channel),
+          ...(identity.principal !== undefined
+            ? { principal: identity.principal }
+            : {}),
         },
       });
 
@@ -767,7 +905,9 @@ export function createSchedulesRoutes(
 
     async schedules(caller, query): Promise<Protocol["schedules"]["output"]> {
       const identity = identityOf(caller);
-      await fireDueSchedules();
+      // Listing is a read: it still answers when the sends it would have
+      // caught up on can't be written. They stay due for the next alarm.
+      await fireDueSchedules().catch(() => {});
 
       let rootFilter: number | undefined;
       if (query.re !== undefined) {

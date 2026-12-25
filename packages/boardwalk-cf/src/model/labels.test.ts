@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createLabels } from "./labels.ts";
+import { LABELS_MAX, createLabels } from "./labels.ts";
 
 const labels = createLabels();
 
@@ -65,5 +65,21 @@ describe("the caller label guard", () => {
         "board.task": "ready",
       }),
     ).toEqual({ "board.task": "ready", triage: "" });
+  });
+});
+
+describe("the label count", () => {
+  test("only caller-writable labels count toward the cap", () => {
+    expect(LABELS_MAX).toBe(64);
+    expect(
+      labels.countCallerLabels({
+        triage: "",
+        "github.issue": "12",
+        "board.author.mood": "fine",
+        "board.task": "ready",
+        "bc.secret": "1",
+      }),
+    ).toBe(3);
+    expect(labels.countCallerLabels({})).toBe(0);
   });
 });

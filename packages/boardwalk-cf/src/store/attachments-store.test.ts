@@ -154,4 +154,137 @@ describe("AttachmentsStore", () => {
       storage.close();
     }
   });
+
+  test("caps live tickets per uploader atomically and only ever deletes expired tickets", () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const store = new AttachmentsStore(storage, {
+        now: () => "2026-06-01T12:00:00.000Z",
+      });
+      const nowMs = Date.parse("2026-06-01T12:00:00.000Z");
+      const ticket = (id: string, uploadedBy: string, expiresAt: string) => ({
+        id,
+        token: `token-${id}`,
+        name: "a.bin",
+        type: "application/octet-stream",
+        size: 5,
+        sha256: null,
+        uploadedBy,
+        expiresAt,
+      });
+      const alice = "vercel:user:alice";
+      const bob = "vercel:user:bob";
+
+      // Already-expired tickets do not count toward the cap.
+      store.createTicket(ticket("old_1", alice, "2026-06-01T11:00:00.000Z"));
+      store.createTicket(ticket("old_2", alice, "2026-06-01T12:00:00.000Z"));
+      // A finalized-but-expired ticket row left behind by a legacy path.
+      store.createTicket(ticket("old_done", alice, "2026-06-01T11:30:00.000Z"));
+      store.putAttachment({
+        id: "old_done",
+        name: "a.bin",
+        type: "application/octet-stream",
+        size: 5,
+        sha256: null,
+        uploadedBy: alice,
+      });
+
+      expect(
+        store.createTicketWithinCap(
+          ticket("live_1", alice, "2026-06-01T12:20:00.000Z"),
+          2,
+          nowMs,
+        ).ok,
+      ).toBe(true);
+      expect(
+        store.createTicketWithinCap(
+          ticket("live_2", alice, "2026-06-01T12:30:00.000Z"),
+          2,
+          nowMs,
+        ).ok,
+      ).toBe(true);
+      expect(
+        store.createTicketWithinCap(
+          ticket("live_3", alice, "2026-06-01T12:30:00.000Z"),
+          2,
+          nowMs,
+        ),
+      ).toEqual({
+        ok: false,
+        live: 2,
+        earliestExpiresAt: "2026-06-01T12:20:00.000Z",
+      });
+      expect(store.getTicket("live_3")).toBeNull();
+      // Another uploader has their own allowance.
+      expect(
+        store.createTicketWithinCap(
+          ticket("bob_1", bob, "2026-06-01T12:30:00.000Z"),
+          2,
+          nowMs,
+        ).ok,
+      ).toBe(true);
+
+      // Reaping drops expired rows oldest first, up to the limit, and
+      // answers only the ones never published: their bytes are orphans.
+      expect(store.reapExpiredTickets(bob, 10, nowMs)).toEqual([]);
+      expect(store.reapExpiredTickets(alice, 2, nowMs)).toEqual(["old_1"]);
+      expect(store.getTicket("old_1")).toBeNull();
+      expect(store.getTicket("old_done")).toBeNull();
+      expect(store.getTicket("old_2")).not.toBeNull();
+      expect(store.getTicket("live_1")).not.toBeNull();
+      expect(store.getTicket("bob_1")).not.toBeNull();
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("publishes an upload only while its ticket is held, and answers a published one again", () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const store = new AttachmentsStore(storage, {
+        now: () => "2026-06-01T12:00:00.000Z",
+      });
+      const alice = "vercel:user:alice";
+      const upload = (id: string) => ({
+        id,
+        name: "a.bin",
+        type: "application/octet-stream",
+        size: 5,
+        sha256: null,
+        uploadedBy: alice,
+      });
+      const hold = (id: string, expiresAt: string) =>
+        store.createTicket({
+          ...upload(id),
+          token: `token-${id}`,
+          expiresAt,
+        });
+      const afterExpiry = Date.parse("2026-06-01T13:00:00.000Z");
+
+      // Finished, then reaped: the attachment stays and is not an orphan.
+      hold("done", "2026-06-01T12:30:00.000Z");
+      const published = store.finalizeUpload(upload("done"));
+      expect(published?.attachment.id).toBe("done");
+      expect(store.getTicket("done")).toBeNull();
+      expect(store.reapExpiredTickets(alice, 10, afterExpiry)).toEqual([]);
+      expect(store.getAttachment("done")).not.toBeNull();
+      // A repeated finish answers the attachment it already published.
+      expect(store.finalizeUpload(upload("done"))).toEqual(published);
+
+      // Reaped, then finished: nothing is published.
+      hold("late", "2026-06-01T12:30:00.000Z");
+      expect(store.reapExpiredTickets(alice, 10, afterExpiry)).toEqual([
+        "late",
+      ]);
+      expect(store.finalizeUpload(upload("late"))).toBeNull();
+      expect(store.getAttachment("late")).toBeNull();
+
+      // A live ticket is never reaped.
+      hold("live", "2026-06-01T14:00:00.000Z");
+      expect(store.reapExpiredTickets(alice, 10, afterExpiry)).toEqual([]);
+      expect(store.getTicket("live")).not.toBeNull();
+    } finally {
+      storage.close();
+    }
+  });
 });
