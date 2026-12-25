@@ -176,6 +176,8 @@ export async function createAccessJwtFixture(options: {
   const signJwt = async (claims: {
     email?: string;
     sub?: string;
+    /** Signs a service-token JWT: Access names the token and sends no email or sub. */
+    commonName?: string;
     expSeconds?: number;
   }): Promise<string> => {
     const encoder = new TextEncoder();
@@ -190,8 +192,12 @@ export async function createAccessJwtFixture(options: {
           aud: [options.aud],
           exp: claims.expSeconds ?? nowSec + 3600,
           iat: nowSec - 10,
-          sub: claims.sub ?? "user-123",
-          email: claims.email ?? "ada@example.com",
+          ...(claims.commonName !== undefined
+            ? { common_name: claims.commonName }
+            : {
+                sub: claims.sub ?? "user-123",
+                email: claims.email ?? "ada@example.com",
+              }),
         }),
       ),
     );

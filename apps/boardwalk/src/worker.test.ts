@@ -262,6 +262,87 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
     }
   });
 
+  test("an Access service token mutates app routes without an Origin, while a person's session still needs one", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const teamDomain = "myteam.cloudflareaccess.com";
+      const aud = "boardwalk-aud-tag";
+      const jwtFixture = await createAccessJwtFixture({ teamDomain, aud });
+      const serviceJwt = await jwtFixture.signJwt({
+        commonName: "ci-runner.access",
+      });
+      const personJwt = await jwtFixture.signJwt({
+        email: "ada@example.com",
+        sub: "user-ada",
+      });
+      const app = createBoardwalkApp({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+        jwksFetch: jwtFixture.jwksFetch,
+      });
+      const env: BoardwalkAppEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "top-secret",
+        BOARD_URL: "https://boardwalk.example",
+        CF_ACCESS_TEAM_DOMAIN: teamDomain,
+        CF_ACCESS_AUD: aud,
+      };
+      const launch = (headers: Record<string, string>): Promise<Response> =>
+        app.fetch(
+          new Request("https://boardwalk.example/swarm/api/runs", {
+            method: "POST",
+            headers: { "content-type": "application/json", ...headers },
+            body: JSON.stringify({ repo: "acme/app", goal: "nightly sweep" }),
+          }),
+          env,
+        );
+
+      // A machine client sends the service token itself, and no Origin: there is
+      // no browser session for another site to ride on.
+      const service = await launch({ "cf-access-jwt-assertion": serviceJwt });
+      expect(service.status).toBe(201);
+      const dispatch = await app.fetch(
+        new Request("https://boardwalk.example/factory/dispatch", {
+          method: "POST",
+          headers: {
+            "cf-access-jwt-assertion": serviceJwt,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ repo: "acme/app", prompt: "do thing" }),
+        }),
+        env,
+      );
+      expect(dispatch.status).toBe(201);
+
+      // A narrowed service token is refused like any other narrowed caller.
+      const narrowed = await launch({
+        "cf-access-jwt-assertion": serviceJwt,
+        "x-board-can": "*=all",
+      });
+      expect(narrowed.status).toBe(403);
+
+      // A person's session is still a browser session, however the JWT arrives.
+      for (const headers of [
+        { cookie: `CF_Authorization=${personJwt}` },
+        { "cf-access-jwt-assertion": personJwt },
+        {
+          "cf-access-jwt-assertion": personJwt,
+          origin: "https://evil.example",
+        },
+      ] as Array<Record<string, string>>) {
+        const refused = await launch(headers);
+        expect(refused.status).toBe(403);
+        expect(refused.headers.get("cache-control")).toBe("no-store");
+        expect(
+          ((await refused.json()) as { error: { code: string } }).error.code,
+        ).toBe("forbidden");
+      }
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
   test("launches, lists, streams SSE, recovers stuck dispatches, reconciles, and stops swarm runs across pull and sandbox runners", async () => {
     const cluster = createInProcessCluster();
     let clockMs = 1_760_000_000_000;
@@ -844,6 +925,96 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
       expect(health.bindings.assets).toBe(true);
     } finally {
       d1.close();
+      cluster.closeAll();
+    }
+  });
+
+  test("keeps one sync webhook router per board and configuration, so import keys register once and not per request", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      // Every call the app's board makes on the real in-process backend.
+      const calls: string[] = [];
+      const app = createBoardwalkApp({
+        transportFor: (name) => {
+          const transport = cluster.transportFor(name);
+          return (method, caller, input, signal) => {
+            calls.push(`${name}:${method}`);
+            return transport(method, caller, input, signal);
+          };
+        },
+        blobsFor: cluster.blobsFor,
+      });
+      const count = (call: string): number =>
+        calls.filter((entry) => entry === call).length;
+      const ghSecret = "gh-webhook-secret-one";
+      const env: BoardwalkAppEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "flagship-token",
+        BOARD_URL: "https://boardwalk.example",
+        GITHUB_WEBHOOK_SECRET: ghSecret,
+        GITHUB_WEBHOOK_MODE: "import",
+      };
+      const pingBody = JSON.stringify({ zen: "Keep it coastal" });
+      const ping = async (
+        target: BoardwalkAppEnv,
+        secret: string,
+      ): Promise<Response> =>
+        app.fetch(
+          new Request("https://boardwalk.example/webhooks/github", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-github-event": "ping",
+              "x-hub-signature-256": `sha256=${await computeHmacSha256Hex(secret, pingBody)}`,
+            },
+            body: pingBody,
+          }),
+          target,
+        );
+      const unsigned = (target: BoardwalkAppEnv): Promise<Response> =>
+        app.fetch(
+          new Request("https://boardwalk.example/webhooks/github", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-github-event": "ping",
+            },
+            body: pingBody,
+          }),
+          target,
+        );
+
+      expect((await ping(env, ghSecret)).status).toBe(200);
+      expect(count("general:register")).toBe(1);
+      const settled = calls.length;
+
+      // Later requests to the webhook path, signed or not, ask the board nothing.
+      for (let i = 0; i < 3; i++) {
+        expect((await unsigned(env)).status).toBe(401);
+        const get = await app.fetch(
+          new Request("https://boardwalk.example/webhooks/github"),
+          env,
+        );
+        expect(get.status).not.toBe(200);
+        expect((await ping(env, ghSecret)).status).toBe(200);
+      }
+      expect(calls.slice(settled)).toEqual([]);
+
+      // A rotated secret is not served by the router built for the old one.
+      const rotated: BoardwalkAppEnv = {
+        ...env,
+        GITHUB_WEBHOOK_SECRET: "gh-webhook-secret-two",
+      };
+      expect((await ping(rotated, ghSecret)).status).toBe(401);
+      expect((await ping(rotated, "gh-webhook-secret-two")).status).toBe(200);
+      expect((await ping(env, ghSecret)).status).toBe(200);
+
+      // Another board is registered on its own, never through the first one's router.
+      const other: BoardwalkAppEnv = { ...env, BOARD_NAME: "other" };
+      expect((await ping(other, ghSecret)).status).toBe(200);
+      expect(count("other:register")).toBe(1);
+      expect(count("general:register")).toBe(1);
+    } finally {
       cluster.closeAll();
     }
   });

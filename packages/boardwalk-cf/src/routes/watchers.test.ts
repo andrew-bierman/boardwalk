@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { VerifiedCaller } from "@vercel/board";
+import type { SelfCaller, VerifiedCaller } from "@vercel/board";
 import { FULL_ACCESS, compileAccess } from "@vercel/board/access";
 import { createWaiters, type Waiters } from "../events/waiters.ts";
 import { BoardStore } from "../store/store.ts";
@@ -603,5 +603,68 @@ describe("watchers routes", () => {
     await expect(
       fx.routes.ack(fx.caller, { id: match.id, lease: match.lease }),
     ).resolves.toEqual({ ok: true });
+  });
+
+  test("a self caller's can that does not parse is 400 invalid_scope on every watcher route", async () => {
+    const fx = makeFixture();
+    const routes = createWatchersRoutes(fx.store, fx.sync, createWaiters());
+    const malformed: SelfCaller = { self: null, can: "not a can", origin: {} };
+    await refuses(
+      routes.watchers(malformed, {}, signal()),
+      400,
+      "invalid_scope",
+    );
+    await refuses(
+      routes.register(malformed, { watch: {} }, signal()),
+      400,
+      "invalid_scope",
+    );
+    await refuses(
+      routes.matches(malformed, {}, signal()),
+      400,
+      "invalid_scope",
+    );
+    await refuses(
+      routes.ack(malformed, { id: "1-w", lease: "l" }, signal()),
+      400,
+      "invalid_scope",
+    );
+  });
+
+  test("an ack needs its own lease and its own principal, and is spent once", async () => {
+    const fx = makeFixture();
+    await fx.routes.register(fx.caller, { watch: { all: { tail: "dev" } } });
+    await fx.routes.register(bobCaller(), { watch: { all: { tail: "dev" } } });
+    await post(fx, "dev", "one");
+    const pulled = await fx.routes.matches(fx.caller, { wait: 1 });
+    expect(pulled.matches).toHaveLength(1);
+    const match = pulled.matches[0]!;
+
+    // A lease that is not the one handed out acks nothing.
+    await refuses(
+      fx.routes.ack(fx.caller, {
+        id: match.id,
+        lease: "1999-01-01T00:00:00.000Z",
+      }),
+      409,
+      "stale_lease",
+    );
+    // Another principal's same-named watcher cannot spend it, lease in hand or not.
+    await refuses(
+      fx.routes.ack(bobCaller(), { id: match.id, lease: match.lease }),
+      404,
+      "no_match",
+    );
+    await expect(
+      fx.routes.ack(fx.caller, { id: match.id, lease: match.lease }),
+    ).resolves.toEqual({ ok: true });
+    await refuses(
+      fx.routes.ack(fx.caller, { id: match.id, lease: match.lease }),
+      404,
+      "no_match",
+    );
+    // The acked match is never handed out again, and bob's is still his.
+    expect((await fx.routes.matches(fx.caller, {})).matches).toEqual([]);
+    expect((await fx.routes.matches(bobCaller(), {})).matches).toHaveLength(1);
   });
 });

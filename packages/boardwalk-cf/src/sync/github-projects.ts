@@ -401,7 +401,9 @@ export class GitHubProjectsClient {
       );
     }
 
-    if (parsed === null || parsed.data === undefined) {
+    // A `data` of null with no error beside it is no answer either: handing it
+    // on would fail later as a bare TypeError instead of this typed error.
+    if (parsed === null || !isRecord(parsed.data)) {
       throw new GitHubGraphQLError(
         "GitHub GraphQL response did not include a data object",
         response.status,

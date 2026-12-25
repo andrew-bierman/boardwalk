@@ -116,7 +116,12 @@ export interface SyncThreadRecord {
   channel: string;
   targets: string[];
   external: Record<string, string>;
+  /** What each target was attached as, where the attach said. */
+  kinds: Record<string, TargetKind>;
 }
+
+/** What a sync target is: a platform channel to start a thread in, or a thread to join. */
+export type TargetKind = "channel" | "thread";
 
 /** Where a message's copy lives, as a read-back answers it. */
 export type ExternalCopy = { thread: string; message: string } & {
@@ -131,8 +136,12 @@ export interface RecordReceiptInput {
   /** The sync keys the recording caller speaks for; only its own copies land. */
   entries: readonly string[];
   external?: { thread: string; message: string } | null;
-  files?: readonly string[] | null;
-  error?: string;
+  /**
+   * The platform's ids for the message's files, or null when it refused them.
+   * A delivery that says nothing of its files leaves them as they were.
+   */
+  files?: readonly string[] | null | undefined;
+  error?: string | undefined;
 }
 
 export interface ClaimOriginInput {
@@ -197,6 +206,12 @@ const MATCHED_TYPES: ReadonlySet<string> = new Set([
 const LEASE_MS = 5 * 60 * 1000;
 /** After an error ack, a match or event waits this long before the next pull. */
 const RETRY_MS = 1000;
+/**
+ * How many times one inbox event is handed out before the inbox gives up on
+ * it. An event whose every try fails or times out would otherwise hold its
+ * platform thread's lane forever.
+ */
+export const INBOX_ATTEMPTS_MAX = 5;
 
 /**
  * At most this many unacked events wait in one principal's sync key inbox. A
@@ -365,6 +380,10 @@ function watcherRowId(owner: string, name: string): string {
 /** The platform thread key a sync-find row is stored under. */
 const findKey = (externalThread: string, externalMessage: string): string =>
   `${externalThread}\u001f${externalMessage}`;
+
+/** `slack:C0123:1727.1` is a platform thread; `slack:C0123` and `github:owner/repo` are channels. */
+const isThreadTarget = (target: string): boolean =>
+  target.slice(target.indexOf(":") + 1).includes(":");
 
 /** The lease stamp, and whether one still holds, on ISO strings. */
 function liveUntil(raw: SqlValue, nowMs: number): boolean {
@@ -979,15 +998,31 @@ export class SyncStore {
             input.externalThread,
             input.boardThread,
           );
-          // A thread arrives on a platform with its sync record made: its
-          // root and channel are known from birth, its targets from receipts.
-          if (this.readThreadRecord(input.boardThread) === null) {
+          // A thread that arrives from a platform syncs with its platform
+          // thread from birth: that thread is a target it joined, so what
+          // the board says in it goes back there. Receipts add the rest.
+          const record = this.readThreadRecord(input.boardThread) ?? {
+            thread: messageRef(input.boardThread),
+            root: messageRef(input.boardThread),
+            channel: input.channel,
+            targets: [],
+            external: {},
+            kinds: {},
+          };
+          if (
+            !record.targets.includes(input.externalThread) ||
+            record.external[input.externalThread] !== input.externalThread
+          ) {
             this.writeThreadRecord(input.boardThread, {
-              thread: messageRef(input.boardThread),
-              root: messageRef(input.boardThread),
-              channel: input.channel,
-              targets: [],
-              external: {},
+              ...record,
+              targets: record.targets.includes(input.externalThread)
+                ? record.targets
+                : [...record.targets, input.externalThread],
+              external: {
+                ...record.external,
+                [input.externalThread]: input.externalThread,
+              },
+              kinds: { ...record.kinds, [input.externalThread]: "thread" },
             });
           }
         }
@@ -1063,7 +1098,7 @@ export class SyncStore {
     boardThread: number,
     channel: string,
     target: string,
-    targetKind?: "channel" | "thread",
+    targetKind?: TargetKind,
   ): { ok: true; attached: boolean } | { ok: false; refusal: SyncRefusal } {
     return this.storage.transactionSync(() => {
       if (targetKind === "thread") {
@@ -1101,6 +1136,10 @@ export class SyncStore {
         channel: row === null ? channel : row.channel,
         targets,
         external,
+        kinds: {
+          ...(row === null ? {} : row.kinds),
+          ...(targetKind !== undefined ? { [target]: targetKind } : {}),
+        },
       });
       return { ok: true as const, attached: !already };
     });
@@ -1190,11 +1229,19 @@ export class SyncStore {
         data.thread = external.thread;
         data.message = external.message;
       }
-      if (input.kind === "message" || input.kind === "files") {
+      if (input.kind === "files") {
         data.files =
           input.files === null || input.files === undefined
             ? null
             : [...input.files];
+        delete data.error;
+      }
+      if (input.kind === "message") {
+        // Files are unset until they are sent: a delivery that went without
+        // them says nothing, and must not read as a platform's refusal.
+        if (input.files !== undefined)
+          data.files = input.files === null ? null : [...input.files];
+        else if (data.files === null) delete data.files;
         delete data.error;
       }
       if (input.kind === "failed" && input.error !== undefined)
@@ -1212,17 +1259,49 @@ export class SyncStore {
           input.boardThread,
           input.messageId,
         );
+        // A root that lands in a platform channel starts a platform thread
+        // there. The board thread syncs with it from then on: its replies
+        // go to it, and what the platform says in it comes back here.
+        const targetKind =
+          record.kinds[input.target] ??
+          (isThreadTarget(input.target) ? "thread" : "channel");
+        if (
+          input.kind === "message" &&
+          input.messageId === input.boardThread &&
+          targetKind === "channel"
+        ) {
+          this.storage.sql.exec(
+            "INSERT OR IGNORE INTO sync_external_threads (external, thread) VALUES (?, ?)",
+            external.thread,
+            input.boardThread,
+          );
+          if (record.external[input.target] !== external.thread) {
+            this.writeThreadRecord(input.boardThread, {
+              ...record,
+              external: { ...record.external, [input.target]: external.thread },
+            });
+          }
+        }
       }
       return { ok: true as const };
     });
   }
 
-  /** One message's copies on the caller's own sync targets, by target. */
+  /**
+   * One message's copies on the caller's own sync targets, by target: where
+   * a receipt says it landed, and for a message a platform wrote, where it
+   * came from — the importing principal's alone, when `principal` names one.
+   */
   copiesOf(
     messageIds: readonly number[],
     entries: readonly string[],
+    principal?: string,
   ): Record<string, Record<string, ExternalCopy>> {
     const out: Record<string, Record<string, ExternalCopy>> = {};
+    const keyOf = (target: string): string => {
+      const keyAt = target.indexOf(":");
+      return keyAt === -1 ? target : target.slice(0, keyAt);
+    };
     for (const id of messageIds) {
       const rows = this.db
         .select({
@@ -1234,11 +1313,24 @@ export class SyncStore {
         .orderBy(asc(syncReceiptsTable.target))
         .all();
       const copies: Record<string, ExternalCopy> = {};
+      // An imported message is its platform message's copy already, so a
+      // change the board makes to it can reach the platform one.
+      const imported = this.reads.message(id);
+      const origin = imported?.origin ?? null;
+      if (
+        imported !== null &&
+        origin !== null &&
+        entries.includes(keyOf(origin.thread)) &&
+        (principal === undefined || imported.by.principal === principal)
+      ) {
+        copies[origin.thread] = {
+          thread: origin.subthread ?? origin.thread,
+          message: origin.message,
+        };
+      }
       for (const row of rows) {
         const target = row.target;
-        const keyAt = target.indexOf(":");
-        const key = keyAt === -1 ? target : target.slice(0, keyAt);
-        if (!entries.includes(key)) continue;
+        if (!entries.includes(keyOf(target))) continue;
         const data = decodeJson(row.data);
         if (!isRecord(data) || typeof data.thread !== "string") continue;
         const copy: ExternalCopy = {
@@ -1246,6 +1338,7 @@ export class SyncStore {
           message: String(data.message ?? ""),
         };
         if (Array.isArray(data.files)) copy.files = data.files as string[];
+        else if (data.files === null) copy.files = null;
         copies[target] = copy;
       }
       out[messageRef(id)] = copies;
@@ -1278,12 +1371,17 @@ export class SyncStore {
     const map: Record<string, string> = {};
     for (const [target, at] of Object.entries(external))
       if (typeof at === "string") map[target] = at;
+    const kinds: Record<string, TargetKind> = {};
+    if (isRecord(parsed.kinds))
+      for (const [target, kind] of Object.entries(parsed.kinds))
+        if (kind === "channel" || kind === "thread") kinds[target] = kind;
     return {
       thread: messageRef(boardThread),
       root,
       channel,
       targets: targets as string[],
       external: map,
+      kinds,
     };
   }
 
@@ -1296,6 +1394,7 @@ export class SyncStore {
       channel: record.channel,
       targets: record.targets,
       external: record.external,
+      ...(Object.keys(record.kinds).length > 0 ? { kinds: record.kinds } : {}),
     });
     this.db
       .insert(syncThreadsTable)
@@ -1460,6 +1559,16 @@ export class SyncStore {
         if (leased.length >= options.limit) break;
         const attempt = Number(head.attempt);
         if (liveUntil(head.lease_until ?? null, options.now)) continue;
+        // Every try it had ran out or failed: the inbox gives up on it, so
+        // the events behind it in its lane can go. The next pull takes them.
+        if (attempt >= INBOX_ATTEMPTS_MAX) {
+          this.storage.sql.exec(
+            "UPDATE inbox_events SET acked = 1 WHERE id = ? AND owner = ?",
+            String(head.id),
+            owner,
+          );
+          continue;
+        }
         if (!options.visible()) {
           this.storage.sql.exec(
             "DELETE FROM inbox_events WHERE id = ? AND owner = ?",
@@ -1515,10 +1624,14 @@ export class SyncStore {
         .toArray()[0];
       if (!row || row.acked === 1) return "gone" as const;
       if (row.lease_until !== input.lease) return "stale" as const;
-      if (typeof input.error === "string") {
+      if (
+        typeof input.error === "string" &&
+        Number(row.attempt) < INBOX_ATTEMPTS_MAX
+      ) {
         this.storage.sql.exec(
           // The try was counted when it was leased: an error only schedules
-          // the retry, so one failure is one attempt.
+          // the retry, so one failure is one attempt. The last try's failure
+          // schedules none: the event is done with, as an ack would leave it.
           "UPDATE inbox_events SET lease_until = ? WHERE id = ? AND owner = ? AND key = ?",
           new Date(now + RETRY_MS).toISOString(),
           id,

@@ -1610,4 +1610,27 @@ describe("per-message caps and canonical refs", () => {
       close();
     }
   });
+
+  test("a self caller's can that does not parse is 400 invalid_scope", async () => {
+    const { routes, close } = makeFixture("memory");
+    try {
+      const malformed: SelfCaller = {
+        self: null,
+        can: "not a can",
+        origin: {},
+      };
+      await refuses(
+        routes.post(malformed, { channel: "dev", text: "hello" }, signal()),
+        400,
+        "invalid_scope",
+      );
+      await refuses(
+        routes.threads(malformed, { channel: "dev" }, signal()),
+        400,
+        "invalid_scope",
+      );
+    } finally {
+      close();
+    }
+  });
 });

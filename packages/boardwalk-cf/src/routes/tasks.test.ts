@@ -2,7 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Caller, TaskClaim, VerifiedCaller } from "@vercel/board";
+import type {
+  Caller,
+  SelfCaller,
+  TaskClaim,
+  VerifiedCaller,
+} from "@vercel/board";
 import { FULL_ACCESS, compileAccess } from "@vercel/board/access";
 import type { AuthorBlob } from "../model/types.ts";
 import { BoardStore } from "../store/store.ts";
@@ -1610,6 +1615,37 @@ describe("task label caps", () => {
         signal(),
       );
       expect(all.tasks).toHaveLength(2);
+    } finally {
+      fixture.close();
+    }
+  });
+
+  test("a self caller's can that does not parse is 400 invalid_scope", async () => {
+    const fixture = makeFixture("memory");
+    try {
+      const malformed: SelfCaller = {
+        self: null,
+        can: "not a can",
+        origin: {},
+      };
+      await refuses(
+        fixture.routes.tasks(
+          malformed,
+          { channel: "dev", state: "all" },
+          signal(),
+        ),
+        400,
+        "invalid_scope",
+      );
+      await refuses(
+        fixture.routes.createTask(
+          malformed,
+          { channel: "dev", text: "a task" },
+          signal(),
+        ),
+        400,
+        "invalid_scope",
+      );
     } finally {
       fixture.close();
     }

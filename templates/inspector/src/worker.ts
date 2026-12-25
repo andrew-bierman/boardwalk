@@ -2,6 +2,7 @@
 // Kept separate from index.ts (which imports BoardBackendDO from cloudflare:workers)
 // so Bun tests can exercise the exact same handler in-process with zero mocks.
 import { board } from "@vercel/board";
+import { compileAccess, type AccessSummary } from "@vercel/board/access";
 import {
   boardUrlRequired,
   cf,
@@ -57,10 +58,29 @@ export interface InspectorWorkerOptions {
   jwksFetch?: typeof globalThis.fetch;
   /** Override clock in ms. */
   now?: () => number;
+  /** Override how long an upstream request may go unanswered, in ms (default 10 s). */
+  outboundTimeoutMs?: number;
 }
 
 const DEFAULT_BOARD_NAME = "general";
 const OUTBOUND_TIMEOUT_MS = 10_000;
+/** Longest hold a Board long poll may ask for with `wait`, in seconds. */
+const LONG_POLL_WAIT_MAX_SECONDS = 300;
+/** Principal id of a caller authenticated by the shared `BOARD_TOKEN` bearer. */
+const OPERATOR_PRINCIPAL_ID = "vercel:user:operator";
+/**
+ * First path segments a Boardwalk Worker answers itself, outside the Board
+ * protocol. The remote proxy carries the server-side token, so it never
+ * forwards to them: the page reaches one board's protocol and nothing else.
+ */
+const UPSTREAM_WORKER_NAMESPACES: ReadonlySet<string> = new Set([
+  "admin",
+  "boards",
+  "factory",
+  "inspect",
+  "swarm",
+  "uploads",
+]);
 const MULTI_BOARD_INSPECT_ROUTE = /^\/boards\/([^/]+)(\/inspect(?:\/.*)?)$/;
 const MULTI_BOARD_HEALTH_ROUTE = /^\/boards\/([^/]+)\/admin\/health$/;
 const INSPECT_STATIC_SUBPATHS: ReadonlySet<string> = new Set([
@@ -106,6 +126,31 @@ function combineTimeoutSignal(
     return AbortSignal.any([requestSignal, timeoutSignal]);
   }
   return requestSignal;
+}
+
+/**
+ * How long an upstream request may go unanswered. A long poll (`GET` with
+ * `wait` seconds) is held open by the board on purpose, so its hold is added
+ * to the deadline rather than cut short by it.
+ */
+function outboundDeadlineMs(request: Request, baseMs: number): number {
+  if (request.method !== "GET") return baseMs;
+  const rawWait = new URL(request.url).searchParams.get("wait");
+  if (rawWait === null || !/^\d+(?:\.\d+)?$/.test(rawWait)) return baseMs;
+  const waitSeconds = Math.min(Number(rawWait), LONG_POLL_WAIT_MAX_SECONDS);
+  return baseMs + Math.ceil(waitSeconds * 1000);
+}
+
+/** Whether a proxied path names one of the upstream Worker's own namespaces. */
+function isUpstreamWorkerNamespace(pathname: string): boolean {
+  const firstSegment = pathname.split("/")[1] ?? "";
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(firstSegment);
+  } catch {
+    return true;
+  }
+  return UPSTREAM_WORKER_NAMESPACES.has(decoded.toLowerCase());
 }
 
 function resolveDefaultBoardName(raw: string | undefined): string {
@@ -221,9 +266,17 @@ function createRemoteTeamFetch(options: {
   upstreamBaseUrl: string;
   upstreamToken: string;
   fetchFn: (request: Request) => Promise<Response>;
+  timeoutMs: number;
 }): (request: Request) => Promise<Response> {
   return async (request: Request): Promise<Response> => {
     const incomingUrl = new URL(request.url);
+    if (isUpstreamWorkerNamespace(incomingUrl.pathname)) {
+      return jsonError(
+        404,
+        "not_found",
+        "the inspector proxy reaches only the board's own protocol routes",
+      );
+    }
     const target = `${options.upstreamBaseUrl}${incomingUrl.pathname}${incomingUrl.search}`;
     const headers = new Headers();
     for (const name of SAFE_FORWARD_HEADERS) {
@@ -243,7 +296,10 @@ function createRemoteTeamFetch(options: {
         method: request.method,
         headers,
         redirect: "error",
-        signal: combineTimeoutSignal(request.signal),
+        signal: combineTimeoutSignal(
+          request.signal,
+          outboundDeadlineMs(request, options.timeoutMs),
+        ),
         ...(body !== undefined ? { body } : {}),
       }),
     );
@@ -263,6 +319,7 @@ export function createInspectorWorker(options: InspectorWorkerOptions = {}): {
 } {
   const fetchFn: (request: Request) => Promise<Response> =
     options.upstreamFetch ?? ((request: Request) => globalThis.fetch(request));
+  const outboundTimeoutMs = options.outboundTimeoutMs ?? OUTBOUND_TIMEOUT_MS;
 
   return {
     async fetch(request: Request, env: InspectorEnv): Promise<Response> {
@@ -353,6 +410,7 @@ export function createInspectorWorker(options: InspectorWorkerOptions = {}): {
             upstreamBaseUrl,
             upstreamToken,
             fetchFn,
+            timeoutMs: outboundTimeoutMs,
           });
         }
         const boardBinding = env.BOARD!;
@@ -387,7 +445,7 @@ export function createInspectorWorker(options: InspectorWorkerOptions = {}): {
                 accept: "application/json",
               },
               redirect: "error",
-              signal: combineTimeoutSignal(request.signal),
+              signal: combineTimeoutSignal(request.signal, outboundTimeoutMs),
             }),
           );
         } catch {
@@ -418,6 +476,95 @@ export function createInspectorWorker(options: InspectorWorkerOptions = {}): {
         });
       };
 
+      /**
+       * Whether the caller may be shown every board's name, by the rule a
+       * Boardwalk Worker applies to its directory: `manage` on the default
+       * board, and never through a narrowed token. In remote mode every caller
+       * already acts as the one server-side token.
+       */
+      const mayListBoards = async (): Promise<boolean> => {
+        if (
+          request.headers.get("x-board-can") !== null ||
+          request.headers.get("x-board-scope") !== null
+        ) {
+          return false;
+        }
+        if (useRemote || principal.id === OPERATOR_PRINCIPAL_ID) return true;
+        const meHeaders = new Headers();
+        for (const name of [
+          "authorization",
+          "cf-access-jwt-assertion",
+          "cookie",
+        ]) {
+          const value = request.headers.get(name);
+          if (value !== null) meHeaders.set(name, value);
+        }
+        try {
+          const meResponse = await buildTeamFetch(
+            defaultBoard,
+            null,
+          )(
+            new Request(new URL("/me", request.url), {
+              method: "GET",
+              headers: meHeaders,
+            }),
+          );
+          if (!meResponse.ok) {
+            await meResponse.body?.cancel().catch(() => {});
+            return false;
+          }
+          const me = (await meResponse.json()) as { can?: unknown };
+          if (
+            typeof me.can !== "object" ||
+            me.can === null ||
+            Array.isArray(me.can)
+          ) {
+            return false;
+          }
+          return compileAccess(me.can as AccessSummary).everywhere("manage");
+        } catch {
+          return false;
+        }
+      };
+
+      /**
+       * Switcher links for an HTML shell request. The page works without the
+       * switcher, so a caller who may not list boards, or a directory that
+       * cannot be read, leaves it out instead of failing the page.
+       */
+      const switcherLinksFor = async (
+        subpath: string,
+      ): Promise<InspectBoardLink[] | undefined> => {
+        if (!isInspectHtmlShellSubpath(subpath, request.method)) {
+          return undefined;
+        }
+        if (!(await mayListBoards())) return undefined;
+        try {
+          const links = await listSwitcherLinks(env);
+          return links.length > 0 ? links : undefined;
+        } catch {
+          return undefined;
+        }
+      };
+
+      /** The directory entry for a slug, or a 404/503 answer when there is none to serve. */
+      const resolveEntry = async (
+        rawSegment: string,
+      ): Promise<{ id: string; slug: string; title?: string } | Response> => {
+        const slug = decodeSlugSegment(rawSegment);
+        let entry: { id: string; slug: string; title?: string } | null;
+        try {
+          entry = slug ? await resolveBoardEntryBySlug(env, slug) : null;
+        } catch {
+          return jsonError(
+            503,
+            "directory_unavailable",
+            "the board directory could not be read",
+          );
+        }
+        return entry ?? jsonError(404, "board_not_found", "unknown board slug");
+      };
+
       // 3. Authenticated health endpoint for the header's Health link (no BOARDS_DB query).
       if (url.pathname === "/admin/health") {
         if (request.method !== "GET" && request.method !== "HEAD") {
@@ -441,11 +588,8 @@ export function createInspectorWorker(options: InspectorWorkerOptions = {}): {
         if (request.method !== "GET" && request.method !== "HEAD") {
           return jsonError(405, "method_not_allowed", "method not allowed");
         }
-        const slug = decodeSlugSegment(multiHealthMatch[1]!);
-        const entry = slug ? await resolveBoardEntryBySlug(env, slug) : null;
-        if (!entry) {
-          return jsonError(404, "board_not_found", "unknown board slug");
-        }
+        const entry = await resolveEntry(multiHealthMatch[1]!);
+        if (entry instanceof Response) return entry;
         if (useRemote) {
           return proxyRemoteHealth(
             `${remoteUrl}/boards/${encodeURIComponent(entry.slug)}/admin/health`,
@@ -464,21 +608,16 @@ export function createInspectorWorker(options: InspectorWorkerOptions = {}): {
       // 4. Multi-board Inspector routes: `/boards/:slug/inspect*`.
       const multiMatch = MULTI_BOARD_INSPECT_ROUTE.exec(url.pathname);
       if (multiMatch) {
-        const slug = decodeSlugSegment(multiMatch[1]!);
-        const entry = slug ? await resolveBoardEntryBySlug(env, slug) : null;
-        if (!entry) {
-          return jsonError(404, "board_not_found", "unknown board slug");
-        }
+        const entry = await resolveEntry(multiMatch[1]!);
+        if (entry instanceof Response) return entry;
         const encodedSlug = encodeURIComponent(entry.slug);
         const subpath = multiMatch[2]!.slice("/inspect".length) || "/";
-        const boards = isInspectHtmlShellSubpath(subpath, request.method)
-          ? await listSwitcherLinks(env)
-          : undefined;
+        const boards = await switcherLinksFor(subpath);
         const inspectHandler = createInspectHandler({
           basePath: `/boards/${encodedSlug}/inspect`,
           board: entry.slug,
           adminHealthPath: `/boards/${encodedSlug}/admin/health`,
-          boards: boards && boards.length > 0 ? boards : undefined,
+          boards,
           teamFetch: buildTeamFetch(entry.id, entry.slug),
           boardUrl: `${publicOrigin}/boards/${encodedSlug}`,
           assets: env.ASSETS,
@@ -490,14 +629,12 @@ export function createInspectorWorker(options: InspectorWorkerOptions = {}): {
       // 5. Default Inspector routes: `/inspect*` (skip D1 list on static JS & `/board/*` polls).
       if (url.pathname === "/inspect" || url.pathname.startsWith("/inspect/")) {
         const subpath = url.pathname.slice("/inspect".length) || "/";
-        const boards = isInspectHtmlShellSubpath(subpath, request.method)
-          ? await listSwitcherLinks(env)
-          : undefined;
+        const boards = await switcherLinksFor(subpath);
         const inspectHandler = createInspectHandler({
           basePath: "/inspect",
           board: defaultBoard,
           adminHealthPath: "/admin/health",
-          boards: boards && boards.length > 0 ? boards : undefined,
+          boards,
           teamFetch: buildTeamFetch(defaultBoard, null),
           boardUrl: publicOrigin,
           assets: env.ASSETS,

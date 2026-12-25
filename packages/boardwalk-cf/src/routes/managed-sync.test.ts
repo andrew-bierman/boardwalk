@@ -299,6 +299,38 @@ describe("managed syncs", () => {
     ).rejects.toMatchObject({ status: 404, code: "sync_not_found" });
   });
 
+  test("a caller who can neither sync in a channel nor read it can't tell whether it exists", async () => {
+    const { backend } = harness();
+    await channel(backend, "prs");
+    await channel(backend, "secret");
+    const reader = readerCaller();
+    const attempt = (path: string) =>
+      backend.createSync(
+        reader,
+        {
+          channel: path,
+          source: "connect",
+          connect: { connector: "github/acme" },
+        },
+        signal(),
+      );
+
+    // Out of the caller's sight, a channel that exists answers as one that doesn't.
+    const there = await attempt("secret").catch((error: unknown) => error);
+    const absent = await attempt("missing").catch((error: unknown) => error);
+    expect(there).toMatchObject({ status: 404, code: "channel_not_found" });
+    expect(absent).toMatchObject({ status: 404, code: "channel_not_found" });
+    expect((there as Error).message.replace("secret", "missing")).toBe(
+      (absent as Error).message,
+    );
+
+    // A channel the caller can read is no secret: there the refusal is the permission.
+    await expect(attempt("prs")).rejects.toMatchObject({
+      status: 403,
+      code: "forbidden",
+    });
+  });
+
   test("refuses a missing channel, a caller without sync, an unknown connector, and a service with no landing", async () => {
     const { backend, caller } = harness();
     await channel(backend, "prs");

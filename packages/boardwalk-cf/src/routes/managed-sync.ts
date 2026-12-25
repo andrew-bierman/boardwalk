@@ -142,11 +142,14 @@ export function createManagedSyncRoutes(
   return {
     async createSync(caller, body): Promise<Protocol["createSync"]["output"]> {
       const identity = identityOf(caller);
-      const channel = store.channelView(body.channel);
-      if (channel === null) {
+      // A caller who can neither sync in the channel nor read it gets the same
+      // not-found whether or not it exists: out of sight is not-found.
+      const maySync = identity.access.can("sync", body.channel);
+      const inSight = maySync || identity.access.readable(body.channel);
+      if (!inSight || store.channelView(body.channel) === null) {
         throw notFound("channel_not_found", `no channel ${body.channel}`);
       }
-      if (!identity.access.can("sync", body.channel)) {
+      if (!maySync) {
         throw forbidden(`this token can't sync in ${body.channel}`);
       }
 

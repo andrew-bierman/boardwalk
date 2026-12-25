@@ -21,7 +21,6 @@ import {
   type RegistrationView,
   type SelfCaller,
 } from "@vercel/board";
-import { FULL_ACCESS, parseCan } from "@vercel/board/access";
 import type { Access } from "@vercel/board/access";
 import { redactTombstone } from "../model/messages.ts";
 import type { JournalEntry, JsonValue } from "../model/types.ts";
@@ -35,6 +34,7 @@ import {
   type EventActors,
 } from "../events/view.ts";
 import { sleepUnheld, type Waiters } from "../events/waiters.ts";
+import { accessOf } from "./events.ts";
 
 /** The protocol's long-poll ceiling, in seconds. */
 const WAIT_CAP_SECONDS = 300;
@@ -91,10 +91,8 @@ export interface RouteIdentity {
 }
 
 function selfIdentity(caller: SelfCaller): RouteIdentity {
-  const access =
-    caller.can === undefined
-      ? FULL_ACCESS
-      : FULL_ACCESS.narrow(parseCan(caller.can));
+  // A `can` that does not parse is a 400 `invalid_scope`, as the feed answers it.
+  const access = accessOf(caller);
   const via = caller.origin.via?.kind;
   const actor =
     via === "watcher"

@@ -438,6 +438,16 @@ export function createSyncRoutes(
             [origin.channel, origin.thread, origin.subthread],
             body.from,
           );
+          // A subthread is the exact place inside its thread, never another's.
+          if (
+            origin.subthread !== null &&
+            origin.subthread !== undefined &&
+            !origin.subthread.startsWith(`${origin.thread}:`)
+          ) {
+            throw badRequest(
+              `an import's subthread is in its thread: ${origin.subthread} isn't in ${origin.thread}`,
+            );
+          }
         }
         const clientId =
           body.id === undefined
@@ -829,7 +839,12 @@ export function createSyncRoutes(
         target: body.target,
         entries: entriesOf(identity).map((one) => one.key),
         external: body.kind === "message" ? body.external : null,
-        files: body.kind === "files" ? (body.files ?? null) : null,
+        files:
+          body.kind === "files"
+            ? (body.files ?? null)
+            : body.kind === "message"
+              ? body.files
+              : undefined,
         error: body.kind === "failed" ? body.error : undefined,
       });
       if (!made.ok) throw locationRefusal(made.refusal);
@@ -912,7 +927,7 @@ export function createSyncRoutes(
         }
         ids.push(id);
       }
-      return { copies: sync.copiesOf(ids, entries) };
+      return { copies: sync.copiesOf(ids, entries, identity.principalId) };
     },
 
     /** Platform events into the caller's inbox, deduplicated by their platform ids. */
@@ -1088,7 +1103,9 @@ export function createSyncRoutes(
       const entries = entriesOf(identity).map((one) => one.key);
       const record = sync.threadRecord(Number(read.value.thread));
       const copies =
-        sync.copiesOf([Number(read.value.id)], entries)[read.value.id] ?? {};
+        sync.copiesOf([Number(read.value.id)], entries, identity.principalId)[
+          read.value.id
+        ] ?? {};
       return {
         targets: (record?.targets ?? []).map((target) => {
           const keyAt = target.indexOf(":");

@@ -1454,4 +1454,43 @@ describe("the events long-poll", () => {
       store.close();
     }
   });
+
+  test("more clients than slots each read every event exactly once, in order", async () => {
+    const fx = makeFixture({ maxWaiters: 4 });
+    try {
+      const start = fx.head();
+      const wanted = 6;
+      const clients = Array.from({ length: 12 }, async () => {
+        const seen: string[] = [];
+        let cursor = start;
+        const giveUp = Date.now() + 10_000;
+        while (seen.length < wanted && Date.now() < giveUp) {
+          const page = await fx.events(
+            CALLER,
+            { after: cursor, wait: 1 },
+            new AbortController().signal,
+          );
+          for (const event of page.events) {
+            if (event.type === "message.posted" && event.message) {
+              seen.push(event.message.id);
+            }
+          }
+          cursor = page.cursor;
+        }
+        return seen;
+      });
+      const ids: string[] = [];
+      for (let i = 0; i < wanted; i++) {
+        await sleep(15);
+        ids.push(post(fx.store, `burst ${i}`));
+      }
+      // Held or paced past the cap, every client ends with the same feed.
+      for (const seen of await Promise.all(clients)) {
+        expect(seen).toEqual(ids);
+      }
+      expect(fx.waiters.size).toBe(0);
+    } finally {
+      fx.store.close();
+    }
+  });
 });

@@ -27,7 +27,7 @@ import {
   type ThreadsPage,
   type ThreadView,
 } from "@vercel/board";
-import { FULL_ACCESS, parseCan } from "@vercel/board/access";
+import { accessOf } from "./events.ts";
 import type { Access, Permission } from "@vercel/board/access";
 import {
   decodeThreadBoundary,
@@ -312,10 +312,7 @@ function selfIdentity(caller: SelfCaller): RouteIdentity {
     actor = `${CLIENT_ACTOR}:${caller.self}`;
     handle = caller.self;
   }
-  const access =
-    caller.can === undefined
-      ? FULL_ACCESS
-      : FULL_ACCESS.narrow(parseCan(caller.can));
+  const access = accessOf(caller);
   return {
     actorId: actor,
     principalId: actor,

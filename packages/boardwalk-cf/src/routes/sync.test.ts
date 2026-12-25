@@ -1772,3 +1772,640 @@ describe("sync routes", () => {
     expect(attemptOf()).toBe(1);
   });
 });
+
+// ── records that keep a thread in step with its platform ──────────────────
+
+const adaBlob = {
+  by: { actor: "agent:ada", principal: "prj_run", profile: null },
+  view: {
+    kind: "agent" as const,
+    handle: "ada",
+    name: "Ada",
+    avatar: null,
+  },
+};
+
+/** A message written on the board itself, by no sync. */
+function boardPost(fx: Fixture, text: string, channel = "dev"): string {
+  const written = fx.store.post({ channel, text, author: adaBlob });
+  if (!written.ok) throw new Error(`post refused: ${written.refusal.code}`);
+  return written.value.id;
+}
+
+function boardReply(fx: Fixture, thread: string, text: string): string {
+  const written = fx.store.reply({
+    channel: "dev",
+    thread,
+    after: fx.store.getReplies(thread, { limit: 1 })[0]?.id ?? thread,
+    replyTo: null,
+    text,
+    author: adaBlob,
+  });
+  if (!written.ok) throw new Error(`reply refused: ${written.refusal.code}`);
+  return written.value.id;
+}
+
+const inboxEvent = (
+  thread: string,
+  n: number,
+): Parameters<SyncRoutes["inboxPush"]>[1]["events"][number] => ({
+  id: `${thread}-${n}`,
+  event: {
+    kind: "deleted",
+    channel: "conformance:lane",
+    thread: `conformance:lane:${thread}`,
+    subthread: null,
+    message: String(n),
+  },
+  raw: null,
+});
+
+describe("sync records", () => {
+  test("an imported thread syncs with its platform thread from birth, so a board reply's delivery there is taken", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const id = await importRoot(fx);
+
+    const synced = await fx.routes.syncThread(fx.caller, { thread: id });
+    expect(synced.targets).toEqual([origin.thread]);
+    expect(synced.external).toEqual({ [origin.thread]: origin.thread });
+
+    // What the board says in the thread goes back to its platform thread.
+    const reply = boardReply(fx, id, "said on the board");
+    await expect(
+      fx.routes.syncReceipt(fx.caller, {
+        kind: "message",
+        message: reply,
+        target: origin.thread,
+        external: { thread: origin.thread, message: "b1" },
+      }),
+    ).resolves.toEqual({ ok: true });
+    expect(
+      await fx.routes.syncFind(fx.caller, {
+        thread: origin.thread,
+        message: "b1",
+      }),
+    ).toEqual({ thread: id, message: reply });
+
+    // A reply's delivery claims no platform thread and adds no target.
+    const after = await fx.routes.syncThread(fx.caller, { thread: id });
+    expect(after.targets).toEqual([origin.thread]);
+    expect(after.external).toEqual({ [origin.thread]: origin.thread });
+  });
+
+  test("a replayed import whose records were lost gets its thread's target back", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const id = await importRoot(fx);
+    fx.storage.sql.exec("DELETE FROM sync_threads");
+    fx.storage.sql.exec("DELETE FROM sync_external_threads");
+    fx.storage.sql.exec("DELETE FROM sync_find");
+
+    expect(await importRoot(fx)).toBe(id);
+    const synced = await fx.routes.syncThread(fx.caller, { thread: id });
+    expect(synced.targets).toEqual([origin.thread]);
+    expect(synced.external).toEqual({ [origin.thread]: origin.thread });
+    // A second replay changes nothing more.
+    expect(await importRoot(fx)).toBe(id);
+    expect(
+      (await fx.routes.syncThread(fx.caller, { thread: id })).targets,
+    ).toEqual([origin.thread]);
+  });
+
+  test("a root delivered to a platform channel records the platform thread it started, so platform replies import", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const root = boardPost(fx, "a thread the board starts");
+    const target = "conformance:C1";
+    const started = { thread: "conformance:C1:100.1", message: "100.1" };
+
+    await expect(
+      fx.routes.syncReceipt(fx.caller, {
+        kind: "thread",
+        message: root,
+        target,
+        targetKind: "channel",
+        cause: "config",
+      }),
+    ).resolves.toEqual({ ok: true, attached: true });
+    // Attaching a channel claims no platform thread.
+    expect(
+      (await fx.routes.syncThread(fx.caller, { thread: root })).external,
+    ).toEqual({});
+
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "message",
+      message: root,
+      target,
+      external: started,
+    });
+    const synced = await fx.routes.syncThread(fx.caller, { thread: root });
+    expect(synced.targets).toEqual([target]);
+    expect(synced.external).toEqual({ [target]: started.thread });
+    expect(
+      await fx.routes.syncFind(fx.caller, { thread: started.thread }),
+    ).toEqual({ thread: root, message: null });
+    const where = await fx.routes.synced(fx.caller, { id: root });
+    expect(where.targets).toEqual([
+      {
+        target,
+        key: "conformance",
+        thread: started.thread,
+        message: started.message,
+        url: null,
+        undelivered: null,
+      },
+    ]);
+
+    // What the platform says in that thread comes back as a reply.
+    const reply = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      re: root,
+      text: "said on the platform",
+      noSync: true,
+      id: "platform-reply-1",
+      origin: {
+        channel: target,
+        thread: started.thread,
+        subthread: null,
+        message: "100.2",
+        context: null,
+      },
+    });
+    expect(reply.message).not.toBeNull();
+    // And the platform thread is this board thread's alone.
+    await refuses(
+      fx.routes.syncImport(fx.caller, {
+        op: "post",
+        author,
+        from: "conformance",
+        channel: "dev",
+        text: "a second root for the same platform thread",
+        noSync: true,
+        origin: {
+          channel: target,
+          thread: started.thread,
+          subthread: null,
+          message: "100.3",
+          context: null,
+        },
+      }),
+      409,
+      "already_synced",
+    );
+
+    // A reply's own delivery moves nothing: the thread stays where its root is.
+    const said = boardReply(fx, root, "said on the board");
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "message",
+      message: said,
+      target,
+      external: { thread: started.thread, message: "100.4" },
+    });
+    expect(
+      (await fx.routes.syncThread(fx.caller, { thread: root })).external,
+    ).toEqual({ [target]: started.thread });
+  });
+
+  test("a root's delivery to a thread target it joined keeps that thread as its own", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const root = boardPost(fx, "joins a platform thread");
+    const target = "conformance:C1:200.1";
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "thread",
+      message: root,
+      target,
+      targetKind: "thread",
+      cause: "request",
+    });
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "message",
+      message: root,
+      target,
+      external: { thread: target, message: "200.2" },
+    });
+    const synced = await fx.routes.syncThread(fx.caller, { thread: root });
+    expect(synced.external).toEqual({ [target]: target });
+  });
+
+  test("a root's delivery to a channel is refused when its platform thread is another board thread's", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const imported = await importRoot(fx);
+    const root = boardPost(fx, "another thread");
+    const target = "conformance:run";
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "thread",
+      message: root,
+      target,
+      targetKind: "channel",
+      cause: "config",
+    });
+    await refuses(
+      fx.routes.syncReceipt(fx.caller, {
+        kind: "message",
+        message: root,
+        target,
+        external: { thread: origin.thread, message: "77" },
+      }),
+      409,
+      "already_synced",
+    );
+    expect(
+      (await fx.routes.syncThread(fx.caller, { thread: root })).external,
+    ).toEqual({});
+    expect(
+      (await fx.routes.syncFind(fx.caller, { thread: origin.thread })).thread,
+    ).toBe(imported);
+  });
+
+  test("an imported message is its platform message's copy, for its importer alone", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const id = await importRoot(fx);
+    const reply = await fx.routes.syncImport(fx.caller, {
+      op: "post",
+      author,
+      from: "conformance",
+      re: id,
+      text: "a review comment",
+      noSync: true,
+      id: "copy-of-a-subthread-reply",
+      origin: {
+        ...origin,
+        subthread: `${origin.thread}:review:7`,
+        message: "8",
+      },
+    });
+    const native = boardReply(fx, id, "said on the board");
+
+    const mine = await fx.routes.syncCopies(fx.caller, {
+      message: [id, reply.message!, native],
+    });
+    expect(mine.copies[id]).toEqual({
+      [origin.thread]: { thread: origin.thread, message: origin.message },
+    });
+    // A message in a subthread says the exact place it is in.
+    expect(mine.copies[reply.message!]).toEqual({
+      [origin.thread]: { thread: `${origin.thread}:review:7`, message: "8" },
+    });
+    expect(mine.copies[native]).toEqual({});
+    const where = await fx.routes.synced(fx.caller, { id });
+    expect(where.targets).toEqual([
+      {
+        target: origin.thread,
+        key: "conformance",
+        thread: origin.thread,
+        message: origin.message,
+        url: null,
+        undelivered: null,
+      },
+    ]);
+
+    // Another principal that registers the same key is shown none of it.
+    await fx.watchers.register(bobCaller(), {
+      watch: {},
+      sync: [{ key: "conformance", platform: "conformance" }],
+    });
+    const theirs = await fx.routes.syncCopies(bobCaller(), { message: [id] });
+    expect(theirs.copies[id]).toEqual({});
+
+    // A tombstone still names its copy, so the delete can reach the platform.
+    await fx.routes.syncImport(fx.caller, {
+      op: "delete",
+      author,
+      from: "conformance",
+      message: reply.message!,
+    });
+    const gone = await fx.routes.syncCopies(fx.caller, {
+      message: [reply.message!],
+    });
+    expect(gone.copies[reply.message!]?.[origin.thread]?.message).toBe("8");
+  });
+
+  test("a delivery's files are kept as it says them: unset until sent, the platform's ids, or null when refused", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const id = await importRoot(fx);
+    const target = "conformance:run:2";
+    const external = { thread: target, message: "2" };
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "thread",
+      message: id,
+      target,
+      targetKind: "thread",
+      cause: "request",
+    });
+    const copy = async () =>
+      (await fx.routes.syncCopies(fx.caller, { message: [id] })).copies[id]?.[
+        target
+      ];
+    const stored = (): unknown =>
+      JSON.parse(
+        String(
+          fx.storage.sql
+            .exec(
+              "SELECT data FROM sync_receipts WHERE message_id = ? AND target = ?",
+              Number(id),
+              target,
+            )
+            .toArray()[0]?.data,
+        ),
+      );
+
+    // A delivery that went without files leaves them unset: still to send.
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "message",
+      message: id,
+      target,
+      external,
+    });
+    expect(await copy()).toEqual(external);
+    expect(stored()).toEqual(external);
+
+    // A delivery whose files went with it records them in the same receipt.
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "message",
+      message: id,
+      target,
+      external,
+      files: ["F1", "F2"],
+    });
+    expect(await copy()).toEqual({ ...external, files: ["F1", "F2"] });
+
+    // The same delivery said again without its files forgets none of them.
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "message",
+      message: id,
+      target,
+      external,
+    });
+    expect(await copy()).toEqual({ ...external, files: ["F1", "F2"] });
+
+    // A platform that refused the files is remembered as null, never unset.
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "files",
+      message: id,
+      target,
+      files: null,
+    });
+    expect(await copy()).toEqual({ ...external, files: null });
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "message",
+      message: id,
+      target,
+      external,
+      files: null,
+    });
+    expect(await copy()).toEqual({ ...external, files: null });
+    expect(stored()).toEqual({ ...external, files: null });
+  });
+
+  test("a files or failed receipt with no delivery before it shows no copy", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const id = boardPost(fx, "never delivered");
+    const target = "conformance:C9";
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "thread",
+      message: id,
+      target,
+      targetKind: "channel",
+      cause: "config",
+    });
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "failed",
+      message: id,
+      target,
+      error: "channel archived",
+    });
+    await fx.routes.syncReceipt(fx.caller, {
+      kind: "files",
+      message: id,
+      target,
+      files: ["F1"],
+    });
+    const copies = await fx.routes.syncCopies(fx.caller, { message: [id] });
+    expect(copies.copies[id]).toEqual({});
+    expect(
+      (await fx.routes.syncThread(fx.caller, { thread: id })).external,
+    ).toEqual({});
+  });
+
+  test("an import's subthread must be inside its thread", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    await refuses(
+      importRoot(fx, {
+        origin: { ...origin, subthread: "conformance:run:2:review:1" },
+      }),
+      400,
+      "invalid_request",
+    );
+    // Sharing a prefix is not being inside.
+    await refuses(
+      importRoot(fx, {
+        origin: { ...origin, subthread: `${origin.thread}0:review:1` },
+      }),
+      400,
+      "invalid_request",
+    );
+    expect(
+      await fx.routes.syncFind(fx.caller, { thread: origin.thread }),
+    ).toEqual({ thread: null, message: null });
+    await expect(
+      importRoot(fx, {
+        origin: { ...origin, subthread: `${origin.thread}:review:1` },
+      }),
+    ).resolves.toBeDefined();
+  });
+});
+
+describe("sync inbox leases", () => {
+  const OWNER = "prj_run";
+  const KEY = "conformance";
+  const T0 = Date.UTC(2030, 0, 1);
+  const MINUTE = 60_000;
+
+  test("an event whose every try times out is given up on after five, and the next in its lane goes", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    await fx.routes.inboxPush(fx.caller, {
+      key: KEY,
+      events: [inboxEvent("poison", 1), inboxEvent("poison", 2)],
+    });
+    const pull = (at: number) =>
+      fx.sync.nextInbox(OWNER, KEY, {
+        visible: () => true,
+        limit: 10,
+        now: at,
+      });
+
+    const leases: string[] = [];
+    for (let attempt = 0; attempt < 5; attempt++) {
+      // Each pull comes after the last lease ran out, and gets the same head.
+      const items = pull(T0 + attempt * 6 * MINUTE);
+      expect(items.map((item) => item.attempt)).toEqual([attempt]);
+      expect((items[0]!.event as { message?: string }).message).toBe("1");
+      leases.push(items[0]!.lease);
+      // While the lease holds, the lane hands out nothing.
+      expect(pull(T0 + attempt * 6 * MINUTE + MINUTE)).toEqual([]);
+    }
+    expect(new Set(leases).size).toBe(5);
+
+    // The fifth lease ran out too: the event is dropped, not handed out again.
+    expect(pull(T0 + 5 * 6 * MINUTE)).toEqual([]);
+    const next = pull(T0 + 5 * 6 * MINUTE);
+    expect(next.map((item) => item.attempt)).toEqual([0]);
+    expect((next[0]!.event as { message?: string }).message).toBe("2");
+    // Given up on is done with: its late ack finds nothing waiting.
+    expect(
+      fx.sync.ackInbox(OWNER, KEY, `${OWNER}\u001f${KEY}\u001fpoison-1`, {
+        lease: leases[4]!,
+      }),
+    ).toBe("gone");
+    // And a redelivery of it stays deduplicated.
+    await fx.routes.inboxPush(fx.caller, {
+      key: KEY,
+      events: [inboxEvent("poison", 1)],
+    });
+    expect(pull(T0 + 5 * 6 * MINUTE + 1)).toEqual([]);
+  });
+
+  test("an event that fails five tries is given up on at its fifth error ack", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    await fx.routes.inboxPush(fx.caller, {
+      key: KEY,
+      events: [inboxEvent("failing", 1), inboxEvent("failing", 2)],
+    });
+    const pull = async () =>
+      (await fx.routes.inboxNext(fx.caller, { key: KEY, limit: 10 })).items;
+    const messageOf = (item: LeasedSourceEvent): string | null =>
+      "message" in item.event ? String(item.event.message) : null;
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const items = await pull();
+      expect(items.map((item) => item.attempt)).toEqual([attempt]);
+      expect(messageOf(items[0]!)).toBe("1");
+      await expect(
+        fx.routes.inboxAck(fx.caller, {
+          key: KEY,
+          id: items[0]!.id,
+          lease: items[0]!.lease,
+          error: "platform said no",
+        }),
+      ).resolves.toEqual({ ok: true });
+    }
+    const next = await pull();
+    expect(next.map(messageOf)).toEqual(["2"]);
+    expect(next[0]!.attempt).toBe(0);
+  });
+
+  test("a lease that ran out is stale once the event is pulled again, and good until then", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    await fx.routes.inboxPush(fx.caller, {
+      key: KEY,
+      events: [inboxEvent("late", 1), inboxEvent("slow", 1)],
+    });
+    const pull = (at: number) =>
+      fx.sync.nextInbox(OWNER, KEY, {
+        visible: () => true,
+        limit: 10,
+        now: at,
+      });
+    const [late, slow] = pull(T0);
+    expect(late).toBeDefined();
+    expect(slow).toBeDefined();
+
+    // Nobody pulled it again: the slow worker's ack still lands, once.
+    expect(fx.sync.ackInbox(OWNER, KEY, slow!.id, { lease: slow!.lease })).toBe(
+      "acked",
+    );
+    expect(fx.sync.ackInbox(OWNER, KEY, slow!.id, { lease: slow!.lease })).toBe(
+      "gone",
+    );
+
+    // Pulled again after its lease ran out: the first lease is no one's.
+    const again = pull(T0 + 6 * MINUTE);
+    expect(again.map((item) => item.id)).toEqual([late!.id]);
+    expect(again[0]!.attempt).toBe(1);
+    expect(again[0]!.lease).not.toBe(late!.lease);
+    expect(fx.sync.ackInbox(OWNER, KEY, late!.id, { lease: late!.lease })).toBe(
+      "stale",
+    );
+    expect(
+      fx.sync.ackInbox(OWNER, KEY, late!.id, {
+        lease: late!.lease,
+        error: "too late to fail it either",
+      }),
+    ).toBe("stale");
+    // Another key's ack, or another principal's, finds nothing of it.
+    expect(
+      fx.sync.ackInbox(OWNER, "other", late!.id, { lease: again[0]!.lease }),
+    ).toBe("gone");
+    expect(
+      fx.sync.ackInbox("prj_other", KEY, late!.id, { lease: again[0]!.lease }),
+    ).toBe("gone");
+    expect(
+      fx.sync.ackInbox(OWNER, KEY, late!.id, { lease: again[0]!.lease }),
+    ).toBe("acked");
+    expect(pull(T0 + 12 * MINUTE)).toEqual([]);
+  });
+
+  test("an acked event's id stays deduplicated, and one batch's repeated id lands once", async () => {
+    const fx = makeFixture({ inboxUnackedMax: 2 });
+    await registerSync(fx);
+    const push = (events: ReturnType<typeof inboxEvent>[]) =>
+      fx.routes.inboxPush(fx.caller, { key: KEY, events });
+    const pull = async () =>
+      (await fx.routes.inboxNext(fx.caller, { key: KEY, limit: 10 })).items;
+
+    // The same id twice in one push is one event, and one slot of the cap.
+    await expect(
+      push([inboxEvent("dup", 1), inboxEvent("dup", 1), inboxEvent("dup", 2)]),
+    ).resolves.toEqual({ ok: true });
+    expect(
+      (await fx.routes.inbox(fx.caller, { key: KEY })).events,
+    ).toHaveLength(2);
+    const first = await pull();
+    expect(first).toHaveLength(1);
+    await fx.routes.inboxAck(fx.caller, {
+      key: KEY,
+      id: first[0]!.id,
+      lease: first[0]!.lease,
+    });
+    // Its redelivery after the ack lands nothing and is never handed out again.
+    await expect(push([inboxEvent("dup", 1)])).resolves.toEqual({ ok: true });
+    const second = await pull();
+    expect(second.map((item) => item.id)).not.toContain(first[0]!.id);
+    expect(second).toHaveLength(1);
+    await fx.routes.inboxAck(fx.caller, {
+      key: KEY,
+      id: second[0]!.id,
+      lease: second[0]!.lease,
+    });
+    expect(await pull()).toEqual([]);
+  });
+
+  test("an inbox pull's limit is a whole number of at least one", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    for (const limit of [0, -1, 1.5, Number.NaN]) {
+      await refuses(
+        fx.routes.inboxNext(fx.caller, { key: KEY, limit }),
+        400,
+        "invalid_request",
+      );
+      await refuses(
+        fx.routes.inbox(fx.caller, { key: KEY, limit }),
+        400,
+        "invalid_request",
+      );
+    }
+  });
+});

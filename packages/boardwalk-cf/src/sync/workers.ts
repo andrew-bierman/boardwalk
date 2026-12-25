@@ -57,6 +57,15 @@ const THREAD_SCAN_PAGE = 200;
 const THREAD_SCAN_PAGES_MAX = 10;
 /** How long a sender is asked to wait when its inbox is full. */
 const INBOX_FULL_RETRY_AFTER_SECONDS = 60;
+/** The longest text a board message holds, per the protocol. */
+const MESSAGE_TEXT_MAX = 10_000;
+/** The longest context an imported message's origin carries, per the protocol. */
+const ORIGIN_CONTEXT_MAX = 300;
+/** What an edit that leaves a message no text is imported as. */
+const NO_TEXT = "(no text)";
+/** A reaction name the board holds: Slack's short names fit it, less their modifiers. */
+const BOARD_EMOJI_PATTERN = /^[a-z0-9_+-]{1,64}$/;
+const SLACK_SKIN_TONE_PATTERN = /::skin-tone-\d+$/;
 const DEFAULT_ROUTER_BASE_PATH = "/webhooks";
 const DEFAULT_LINEAR_TOLERANCE_SECONDS = 300;
 
@@ -75,6 +84,40 @@ function asString(value: unknown): string | null {
 
 function asNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * A platform's text as a board message holds it: without NUL, a lone surrogate
+ * as U+FFFD, and cut to the board's limit with an ellipsis where the rest was.
+ * Platforms hold far longer bodies than the board does, and an import the
+ * board refuses for its text would lose the whole event.
+ */
+function fitText(raw: string): string {
+  const text = raw.replaceAll("\0", "").toWellFormed();
+  return text.length > MESSAGE_TEXT_MAX
+    ? `${text.slice(0, MESSAGE_TEXT_MAX - 1).toWellFormed()}…`
+    : text;
+}
+
+/**
+ * An edit's text as the board takes it. A board message never goes blank, so
+ * an edit that leaves a platform message none (only its files, say) says so.
+ */
+function fitEditText(raw: string): string {
+  const text = fitText(raw);
+  return text.trim().length > 0 ? text : NO_TEXT;
+}
+
+/**
+ * A Slack reaction as a board emoji: its short name without the skin-tone
+ * modifier Slack appends (`+1::skin-tone-4`), or null for a name the board
+ * has no emoji for, as a workspace's custom emoji can have.
+ */
+function slackReactionEmoji(reaction: string): string | null {
+  const name = reaction.replace(SLACK_SKIN_TONE_PATTERN, "");
+  return BOARD_EMOJI_PATTERN.test(name) && !(name in Object.prototype)
+    ? name
+    : null;
 }
 
 /**
@@ -373,6 +416,7 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
         };
       }
 
+      const text = fitText(ev.text);
       const origin = {
         channel: ev.channel,
         thread: ev.thread,
@@ -387,7 +431,7 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
           from: input.syncKey,
           author: ev.author,
           re: existing.thread,
-          text: ev.text,
+          text,
           labels: input.importLabels,
           origin,
           id: eventId,
@@ -415,7 +459,7 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
           from: input.syncKey,
           author: ev.author,
           channel: input.boardChannel,
-          text: ev.text,
+          text,
           labels: input.importLabels,
           origin,
           id: eventId,
@@ -448,7 +492,7 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
             from: input.syncKey,
             author: ev.author,
             re: raced.thread,
-            text: ev.text,
+            text,
             labels: input.importLabels,
             origin,
             id: eventId,
@@ -465,6 +509,7 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
     }
 
     case "edited": {
+      const text = fitEditText(ev.text);
       if (stamp !== null) {
         // The guard is best-effort. Only a finding that this event is stale
         // skips the edit; a guard the board refuses (no read or label
@@ -487,7 +532,7 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
             // same instant applies unless it would change nothing.
             if (
               order === "older" ||
-              (order === "same" && current.text === ev.text)
+              (order === "same" && current.text === text)
             ) {
               staleId = current.id;
             } else {
@@ -518,7 +563,7 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
           thread: ev.thread,
           message: ev.message,
         },
-        text: ev.text,
+        text,
       });
       return {
         mode: "import",
@@ -607,12 +652,14 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
         ...input.importLabels,
         ...ev.labels,
       };
-      const rootText = [
-        ev.url ? `[${ev.title}](${ev.url})` : ev.title,
-        ev.body ? `\n\n${ev.body}` : "",
-      ]
-        .join("")
-        .trim();
+      const rootText = fitText(
+        [
+          ev.url ? `[${ev.title}](${ev.url})` : ev.title,
+          ev.body ? `\n\n${ev.body}` : "",
+        ]
+          .join("")
+          .trim(),
+      );
       const rootOriginMessage = `root:${ev.thread}`;
 
       const markLabel = `${input.platform}.lifecycle_updated_at`;
@@ -624,6 +671,8 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
         // in the thread's history but no longer sets labels or retitles.
         let stale = false;
         let unchanged = false;
+        let sameStamp = false;
+        let threadRootText: string | null = null;
         if (stamp !== null) {
           // A read the board refuses leaves the event to apply unguarded.
           try {
@@ -632,6 +681,8 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
             ).message;
             const order = orderAgainst(stamp, root.labels[markLabel]);
             stale = order === "older";
+            sameStamp = order === "same";
+            threadRootText = root.deleted ? null : root.text;
             unchanged =
               order === "same" &&
               Object.entries(labels).every(
@@ -710,7 +761,30 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
             // The lifecycle root is named by its own origin message: when a
             // comment arrived first it is a reply, and the thread's root is
             // that comment, which a retitle must never overwrite.
-            if (!stale) {
+            // A redelivery from the same instant whose text the board already
+            // holds would be an edit that changes nothing.
+            let sameText = false;
+            const lifecycleRoot = rootCheck.message;
+            if (sameStamp && lifecycleRoot !== null) {
+              if (lifecycleRoot === existing.thread) {
+                sameText = threadRootText === rootText;
+              } else {
+                // A read the board refuses leaves the retitle to apply.
+                try {
+                  const current = await readThreadMessage(
+                    input.board,
+                    lifecycleRoot,
+                  );
+                  sameText =
+                    current !== null &&
+                    !current.deleted &&
+                    current.text === rootText;
+                } catch (error) {
+                  if (!isRefusal(error)) throw error;
+                }
+              }
+            }
+            if (!stale && !sameText) {
               const edited = await input.board.syncImport({
                 op: "edit",
                 from: input.syncKey,
@@ -779,7 +853,9 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
       }
 
       const initialText =
-        ev.reply && !ev.createRoot ? `${rootText}\n\n${ev.reply}` : rootText;
+        ev.reply && !ev.createRoot
+          ? fitText(`${rootText}\n\n${ev.reply}`)
+          : rootText;
       try {
         const imported = await input.board.syncImport({
           op: "post",
@@ -1102,11 +1178,17 @@ export function createGitHubWebhookHandler(
 
       const filePath = isReview ? asNonEmptyString(comment.path) : null;
       const line = isReview ? asNumber(comment.line) : null;
-      const context = filePath
+      // A path too long for a message's context keeps its end: the file's
+      // name and line, which say more than the directories above them.
+      const location = filePath
         ? line !== null
           ? `${filePath}:${line}`
           : filePath
         : null;
+      const context =
+        location !== null && location.length > ORIGIN_CONTEXT_MAX
+          ? `…${location.slice(1 - ORIGIN_CONTEXT_MAX).toWellFormed()}`
+          : location;
 
       if (action === "deleted") {
         event = {
@@ -1485,9 +1567,17 @@ export function createSlackWebhookHandler(
       }
       slackChannelId = asNonEmptyString(item.channel);
       const itemTs = asNonEmptyString(item.ts);
-      const emoji = asNonEmptyString(rawEvent.reaction);
-      if (slackChannelId === null || itemTs === null || emoji === null) {
+      const reaction = asNonEmptyString(rawEvent.reaction);
+      if (slackChannelId === null || itemTs === null || reaction === null) {
         return jsonResponse({ ok: false, error: "invalid_reaction" }, 400);
+      }
+      const emoji = slackReactionEmoji(reaction);
+      if (emoji === null) {
+        return jsonResponse({
+          ok: true,
+          ignored: true,
+          reason: "unsupported_reaction",
+        });
       }
       const userId = asNonEmptyString(rawEvent.user) ?? "unknown";
       const externalChannel = `${options.syncKey}:${slackChannelId}`;
@@ -1627,8 +1717,13 @@ function parseLinearAuthor(
     asNonEmptyString(actor.displayName) ??
     (email ? (email.split("@")[0] ?? name) : name);
   const avatar = asNonEmptyString(actor.avatarUrl);
-  const actorType = asNonEmptyString(actor.type);
-  const isBot = actorType === "application" || actorType === "integration";
+  // Linear names an actor's kind in `type` without fixing its casing: a
+  // person is a user, and an integration or an OAuth client is not.
+  const actorType = asNonEmptyString(actor.type)?.toLowerCase() ?? null;
+  const isBot =
+    actorType === "application" ||
+    actorType === "integration" ||
+    actorType === "oauthclient";
 
   return {
     actorId: rawId,
@@ -1860,8 +1955,18 @@ export function createLinearWebhookHandler(
       issueId =
         asNonEmptyString(data.issueId) ??
         (nestedIssue ? asNonEmptyString(nestedIssue.id) : null);
-      if (commentId === null || issueId === null) {
+      if (commentId === null) {
         return jsonResponse({ ok: false, error: "missing_comment_ids" }, 400);
+      }
+      // Linear also comments on project updates, documents and initiative
+      // updates. Such a comment has no issue thread to land in, and it is
+      // acknowledged: anything but a 200 has Linear send it again.
+      if (issueId === null) {
+        return jsonResponse({
+          ok: true,
+          ignored: true,
+          reason: "unsupported_comment_parent",
+        });
       }
 
       const actorMeta = parseLinearAuthor(options.syncKey, parsed, data.user);

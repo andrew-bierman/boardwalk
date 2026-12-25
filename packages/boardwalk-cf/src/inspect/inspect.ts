@@ -104,15 +104,41 @@ function isRelativeTraversal(path: string): boolean {
   return /(^|\/)\.\.?(\/|$)|\\/.test(decoded);
 }
 
-const SAFE_LOCAL_PATH = /^\/(?!\/)/;
+/**
+ * A root-relative path a browser keeps on this origin. Browsers read `\` as `/`
+ * and drop tabs and newlines before resolving a URL, so `/\host` and `/<tab>/host`
+ * both leave the origin just as `//host` does: none of them is a local path.
+ */
+function isSafeLocalPath(value: string): boolean {
+  if (!value.startsWith("/") || value.startsWith("//")) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || code === 0x5c) return false;
+  }
+  return true;
+}
 
 function assertSafeLocalPath(value: string, label: string): string {
-  if (!SAFE_LOCAL_PATH.test(value)) {
+  if (!isSafeLocalPath(value)) {
     throw new RangeError(
       `${label} must be a same-origin root-relative path starting with "/"`,
     );
   }
   return value;
+}
+
+/**
+ * Whether an `If-None-Match` header names `etag`, by the weak comparison a
+ * conditional `GET` uses: `W/` prefixes are ignored and `*` matches anything.
+ */
+function matchesEtag(header: string | null, etag: string): boolean {
+  if (header === null) return false;
+  const opaque = (value: string): string => value.trim().replace(/^W\//, "");
+  const wanted = opaque(etag);
+  return header.split(",").some((candidate) => {
+    const trimmed = candidate.trim();
+    return trimmed === "*" || opaque(trimmed) === wanted;
+  });
 }
 
 function isSameOrigin(request: Request): boolean {
@@ -647,18 +673,25 @@ export function createInspectHandler(
         );
       }
       const etag = assetResponse.headers.get("etag");
+      const assetHeaders = {
+        "content-type": "text/javascript; charset=utf-8",
+        "cache-control": "private, no-cache",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+        ...(etag !== null ? { etag } : {}),
+      };
+      // `no-cache` makes the browser revalidate on every load: answer the copy it
+      // already holds with 304 instead of sending the whole bundle again.
+      if (
+        etag !== null &&
+        matchesEtag(request.headers.get("if-none-match"), etag)
+      ) {
+        await assetResponse.body?.cancel().catch(() => {});
+        return new Response(null, { status: 304, headers: assetHeaders });
+      }
       return new Response(
         request.method === "HEAD" ? null : assetResponse.body,
-        {
-          status: 200,
-          headers: {
-            "content-type": "text/javascript; charset=utf-8",
-            "cache-control": "private, no-cache",
-            "x-content-type-options": "nosniff",
-            "referrer-policy": "no-referrer",
-            ...(etag !== null ? { etag } : {}),
-          },
-        },
+        { status: 200, headers: assetHeaders },
       );
     }
 

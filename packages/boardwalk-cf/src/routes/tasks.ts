@@ -31,7 +31,7 @@ import {
   type TasksPage,
   type ThreadSummaryView,
 } from "@vercel/board";
-import { FULL_ACCESS, parseCan } from "@vercel/board/access";
+import { accessOf } from "./events.ts";
 import type { Access, Permission } from "@vercel/board/access";
 import { matchesLabels, type LabelCondition } from "../model/filters.ts";
 import { LABELS_MAX, createLabels } from "../model/labels.ts";
@@ -302,10 +302,7 @@ function selfIdentity(caller: SelfCaller): RouteIdentity {
     actor = `board:client:${caller.self}`;
     handle = caller.self;
   }
-  const access =
-    caller.can === undefined
-      ? FULL_ACCESS
-      : FULL_ACCESS.narrow(parseCan(caller.can));
+  const access = accessOf(caller);
   return {
     actorId: actor,
     principalId: actor,

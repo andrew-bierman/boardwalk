@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { HttpError } from "@vercel/board";
 import { createBackend } from "../src/backend.ts";
 import { cf, DO_HOLD_SECONDS } from "../src/cf.ts";
 import type { CfBinding, CfTransport } from "../src/cf.ts";
@@ -160,6 +161,90 @@ describe("long polls through cf() hold the Durable Object in capped legs", () =>
       ),
     ).rejects.toMatchObject({ status: 403, code: "forbidden" });
     expect(calls).toBe(2);
+  });
+
+  test("a transport failure after a from-now feed learned its cursor answers that position, not the failure", async () => {
+    let calls = 0;
+    const transport: CfTransport = async () => {
+      calls += 1;
+      if (calls === 1) return { ok: true, output: { events: [], cursor: "7" } };
+      throw new HttpError(503, "do_transport_error", "the object went away");
+    };
+    // The caller never held "7": losing it would restart the feed from a
+    // later "now" and skip whatever landed in between.
+    const page = await cf(fakeBinding(), { name: "dev", transport }).events(
+      caller,
+      { wait: 300 },
+      signal(),
+    );
+    expect(page).toEqual({ events: [], cursor: "7" });
+    expect(calls).toBe(2);
+  });
+
+  test("a transport failure the caller can replay from its own cursor stays the failure it is", async () => {
+    let calls = 0;
+    const transport: CfTransport = async () => {
+      calls += 1;
+      if (calls === 1) return { ok: true, output: { events: [], cursor: "7" } };
+      throw new HttpError(503, "do_transport_error", "the object went away", {
+        retryAfter: 1,
+      });
+    };
+    const proxy = cf(fakeBinding(), { name: "dev", transport });
+    await expect(
+      proxy.events(caller, { after: "7", wait: 300 }, signal()),
+    ).rejects.toMatchObject({
+      status: 503,
+      code: "do_transport_error",
+      retryAfter: 1,
+    });
+    expect(calls).toBe(2);
+
+    // A first-leg failure has no position in hand, from now or not.
+    const dead: CfTransport = async () => {
+      throw new HttpError(503, "do_transport_error", "unreachable");
+    };
+    await expect(
+      cf(fakeBinding(), { name: "dev", transport: dead }).events(
+        caller,
+        { wait: 300 },
+        signal(),
+      ),
+    ).rejects.toMatchObject({ status: 503, code: "do_transport_error" });
+
+    // Polls without a cursor to hand back keep failing as they did.
+    let pulls = 0;
+    const flaky: CfTransport = async () => {
+      pulls += 1;
+      if (pulls === 1) return { ok: true, output: { matches: [] } };
+      throw new HttpError(503, "do_transport_error", "the object went away");
+    };
+    await expect(
+      cf(fakeBinding(), { name: "dev", transport: flaky }).matches(
+        caller,
+        { wait: 60 },
+        signal(),
+      ),
+    ).rejects.toMatchObject({ status: 503 });
+  });
+
+  test("the caller's own abort on a later leg is never swallowed into a page", async () => {
+    const controller = new AbortController();
+    const reason = new Error("client went away");
+    let calls = 0;
+    const transport: CfTransport = async () => {
+      calls += 1;
+      if (calls === 1) return { ok: true, output: { events: [], cursor: "7" } };
+      controller.abort(reason);
+      throw reason;
+    };
+    await expect(
+      cf(fakeBinding(), { name: "dev", transport }).events(
+        caller,
+        { wait: 300 },
+        controller.signal,
+      ),
+    ).rejects.toBe(reason);
   });
 
   test("against the real backend, a capped leg's cursor continues the feed without loss", async () => {

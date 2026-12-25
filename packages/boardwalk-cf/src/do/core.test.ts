@@ -293,6 +293,60 @@ describe("isBackendRequest and invalid request guards", () => {
     });
   });
 
+  test("a self caller's can that does not parse is 400 invalid_scope for every method, never a 500", async () => {
+    const backend = createBackend();
+    const posted = await handleBackendRequest(backend, {
+      method: "post",
+      caller: SELF_CALLER,
+      input: { channel: "dev", text: "hello" },
+    });
+    if (!posted.ok) throw new Error("fixture post failed");
+    const id = (posted.output as { message: { id: string } }).message.id;
+    const malformed: SelfCaller = {
+      self: null,
+      can: "not a can",
+      origin: {},
+    };
+    const calls: Array<[Method, unknown]> = [
+      ["events", { after: "0" }],
+      ["typing", { id }],
+      ["listTyping", {}],
+      ["watchers", {}],
+      ["register", { watch: {} }],
+      ["matches", {}],
+      ["ack", { id: "1-w", lease: "l" }],
+      ["channelMessages", { channel: "dev" }],
+      ["tasks", {}],
+      ["message", { id }],
+    ];
+    for (const [method, input] of calls) {
+      const answer = await handleBackendRequest(
+        backend,
+        JSON.parse(
+          JSON.stringify({ method, caller: malformed, input }),
+        ) as BackendRequest,
+      );
+      expect({ method, ok: answer.ok }).toEqual({ method, ok: false });
+      if (answer.ok) continue;
+      expect({ method, status: answer.status, code: answer.code }).toEqual({
+        method,
+        status: 400,
+        code: "invalid_scope",
+      });
+    }
+
+    // A can that parses still narrows: nothing here reads past it.
+    const narrowed = await handleBackendRequest(backend, {
+      method: "events",
+      caller: { self: null, can: "ops/=read", origin: {} },
+      input: { after: "0" },
+    });
+    expect(narrowed.ok).toBe(true);
+    if (narrowed.ok) {
+      expect((narrowed.output as { events: unknown[] }).events).toEqual([]);
+    }
+  });
+
   test("accepts valid wire shapes including unknown method names", () => {
     expect(
       isBackendRequest({
