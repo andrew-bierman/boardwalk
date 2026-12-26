@@ -452,6 +452,40 @@ describe("watchers routes", () => {
     if ("labels" in payload) expect(payload.labels).toEqual({});
   });
 
+  test("watcher matches blank a deleted message's origin", async () => {
+    const fx = makeFixture();
+    await fx.routes.register(fx.caller, {
+      watch: { allDev: { tail: "dev" } },
+    });
+    const written = fx.store.post({
+      channel: "dev",
+      text: "from a platform",
+      author: {
+        by: { actor: "agent:ada", principal: "prj_run", profile: null },
+        view: { kind: "agent", handle: "ada", name: "Ada", avatar: null },
+      },
+      origin: {
+        channel: "slk:C1",
+        thread: "slk:T1",
+        subthread: null,
+        message: "slk:M1",
+        context: "SECRET_ORIGIN_CONTEXT",
+      },
+    });
+    if (!written.ok) throw new Error(`post refused: ${written.refusal.code}`);
+    fx.store.deleteMessage(written.value.id, { actor: "agent:ada" });
+
+    const pulled = await fx.routes.matches(fx.caller, { wait: 0 });
+    expect(JSON.stringify(pulled)).not.toContain("SECRET_ORIGIN_CONTEXT");
+    const match = pulled.matches.find(
+      (one) => one.event.message?.id === written.value.id,
+    );
+    expect(match?.event.message?.origin).toBeNull();
+    expect(
+      (match?.event.payload as { origin?: unknown } | undefined)?.origin,
+    ).toBeNull();
+  });
+
   test("33 watchers in one call is a protocol error", async () => {
     const fx = makeFixture();
     const watch: Record<string, { tail: string }> = {};

@@ -146,8 +146,11 @@ function blocksFromText(text: string): BlockView[] {
  */
 export function rowToMessage(row: SqlRow): ReadResult<MessageView> {
   const author = decodeAuthor(row.author);
-  const decodedLabels = decodeLabels(row.labels);
-  const reactions = decodeReactions(row.reactions);
+  const deleted = row.deleted === 1;
+  // A tombstone's removed columns are never read: a legacy row's malformed
+  // labels or reactions can't hide the tombstone or resurrect its body.
+  const decodedLabels = deleted ? {} : decodeLabels(row.labels);
+  const reactions = deleted ? {} : decodeReactions(row.reactions);
   if (author === null || decodedLabels === null || reactions === null) {
     return { ok: false, code: "not_found" };
   }
@@ -157,7 +160,6 @@ export function rowToMessage(row: SqlRow): ReadResult<MessageView> {
     row.reply_to === null || row.reply_to === undefined
       ? null
       : Number(row.reply_to);
-  const deleted = row.deleted === 1;
   const visible = deleted ? {} : labelApi.fromStoredLabels(decodedLabels);
   const text = deleted ? "" : String(row.text);
   const from =
@@ -178,6 +180,8 @@ export function rowToMessage(row: SqlRow): ReadResult<MessageView> {
       reactions: deleted ? {} : reactions,
       by: author.by,
       noSync: row.no_sync === 1,
+      // Origin stays readable on a tombstone: sync uses it to route the
+      // delete back to the platform copy. Events and watcher views redact it.
       origin: decodeOrigin(row.origin),
       from,
       createdAt: String(row.created_at),
@@ -255,6 +259,7 @@ export function redactTombstone(message: MessageView): MessageView {
         blocks: [],
         attachments: [],
         links: [],
+        origin: null,
       }
     : message;
 }
