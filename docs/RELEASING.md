@@ -1,19 +1,29 @@
 # 🏖️ Releasing `boardwalk-cf`
 
-Runbook for cutting and verifying a `0.x` release (such as `v0.1.0`) of `boardwalk-cf` (Boardwalk) to npm with provenance.
+Runbook for publishing a `0.x` version of `boardwalk-cf` (Boardwalk) to npm with provenance.
+
+Nobody edits a version number. When a pull request merges to `main`, the [`version`](../.github/workflows/version.yml) workflow works out the next version from its commits and pushes an annotated tag `vX.Y.Z`:
+
+- `✨ feat` and breaking changes raise the minor number, and everything else that ships raises the patch number.
+- A merge with only docs, tests or CI commits gets no tag.
+- On `main` every version field reads `0.0.0`. The tag points at a child of the merged commit in which [the declared files](../.github/version.json) hold the real number.
+- To choose the next number yourself, raise `start` in [`.github/version.json`](../.github/version.json) in a pull request.
+
+**A tag publishes nothing.** Publishing is a separate step that a person starts on a tag, as described below.
 
 ## 1. Prerequisites
 
-Before cutting a release tag:
+Before publishing a tag:
 
-- All feature and CI gate PRs for the release are merged to `main`.
-- The `ci` workflow ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) is green on the `main` commit you intend to tag.
-- `packages/boardwalk-cf/package.json` `version` matches the target release version (for example `"0.1.0"` for `v0.1.0`). Versions remain `0.x` until the surface is proven.
-- Your local `main` branch is fast-forwarded to `origin/main` with a clean working tree:
+- The tag you want exists. `git fetch --tags && git tag --sort=-v:refname | head` lists the newest first.
+- The `ci` workflow ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) is green on the `main` commit it was made from (`git rev-parse vX.Y.Z^`).
+- Versions remain `0.x` until the surface is proven.
+
+Check the tag out in a clean working tree:
 
 ```bash
-git checkout main
-git pull --rebase origin main
+git fetch origin --tags
+git checkout vX.Y.Z
 git status -sb
 ```
 
@@ -80,7 +90,7 @@ receipts and package report with the commit SHA recorded above.
 
 [`.github/workflows/release.yml`](../.github/workflows/release.yml) runs `npm publish --provenance` with `permissions: id-token: write` and `NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}`, then creates the GitHub Release using `contents: write` (`gh release create "${GITHUB_REF_NAME}" --generate-notes --verify-tag`).
 
-Verify the repository secret is configured before pushing a tag:
+Verify the repository secret is configured before publishing:
 
 ```bash
 gh secret list
@@ -98,39 +108,33 @@ bunx wrangler whoami
 
 For non-interactive environments, export `CLOUDFLARE_API_TOKEN` (and `CLOUDFLARE_ACCOUNT_ID` if multiple accounts are accessible) before running `wrangler` commands.
 
-## 4. Tagging and publishing `v0.1.0` on `main`
+## 4. Publishing a tag
 
 Once prerequisites, local verification, and credentials are confirmed:
 
-1. Create an annotated tag on `main`:
+1. Start [`.github/workflows/release.yml`](../.github/workflows/release.yml) on the tag. It refuses to run on a branch:
 
    ```bash
-   git tag -a v0.1.0 -m "v0.1.0"
+   gh workflow run release.yml --ref vX.Y.Z
    ```
 
-2. Push the tag to `origin` to trigger [`.github/workflows/release.yml`](../.github/workflows/release.yml):
-
-   ```bash
-   git push origin v0.1.0
-   ```
-
-3. Monitor the `release` workflow run until all steps (install, format check, typecheck, Worker template typecheck, tests, conformance, workerd receipt, build, Worker dry-run bundle, package verification, `npm publish --provenance`, and GitHub Release creation) succeed:
+2. Monitor the `release` workflow run until all steps (tag check, install, format check, lint, build, typecheck, Worker template typecheck, tests, conformance, workerd receipt, Worker dry-run bundle, package verification, `npm publish --provenance`, and GitHub Release creation) succeed:
 
    ```bash
    gh run list --workflow=release.yml --limit 5
    gh run watch
    ```
 
-4. Verify the published package on npm and the GitHub Release:
+3. Verify the published package on npm and the GitHub Release:
 
    ```bash
-   npm view boardwalk-cf@0.1.0
-   gh release view v0.1.0
+   npm view boardwalk-cf@X.Y.Z
+   gh release view vX.Y.Z
    ```
 
 ## 5. Manual operator fallback
 
-If headless automation lacks permission to merge PRs, push tags to `origin`, or access `NPM_TOKEN`:
+If headless automation lacks permission to merge PRs, start workflows, or access `NPM_TOKEN`:
 
 1. **Merge pending PRs manually** once CI is green:
 
@@ -139,27 +143,22 @@ If headless automation lacks permission to merge PRs, push tags to `origin`, or 
    gh pr merge <pr-number> --merge --delete-branch
    ```
 
-2. **Sync `main`** from a clean checkout.
+2. **Wait for the version tag** that the merge produces, and check it out.
 
    ```bash
-   git checkout main
-   git pull --rebase origin main
+   git fetch origin --tags
+   git checkout vX.Y.Z
    ```
 
    Complete [Pre-release local verification](#2-pre-release-local-verification) before proceeding.
 
 3. **Configure `NPM_TOKEN` if missing** in GitHub repository settings (**Settings → Secrets and variables → Actions**) or via `gh secret set NPM_TOKEN`.
 
-4. **Tag and push manually** (or publish manually with provenance disabled only if CI cannot run):
+4. **Publish the tag** (or publish manually without provenance only if CI cannot run):
 
-   - Preferred (triggers CI provenance publish):
+   - Preferred (CI provenance publish): start the `release` workflow on the tag, from the Actions tab or with `gh workflow run release.yml --ref vX.Y.Z`.
 
-     ```bash
-     git tag -a v0.1.0 -m "v0.1.0"
-     git push origin v0.1.0
-     ```
-
-   - Direct local fallback (only if GitHub Actions is unavailable; requires `npm login` or `NPM_TOKEN` in the local environment):
+   - Direct local fallback (only if GitHub Actions is unavailable; requires `npm login` or `NPM_TOKEN` in the local environment). Run it from the checked-out tag, never from `main`, where the version reads `0.0.0`:
 
      ```bash
      (cd packages/boardwalk-cf && npm publish --access public)
@@ -168,7 +167,7 @@ If headless automation lacks permission to merge PRs, push tags to `origin`, or 
 5. **Verify publication**:
 
    ```bash
-   npm view boardwalk-cf@0.1.0
+   npm view boardwalk-cf@X.Y.Z
    ```
 
 ## 6. Historical release verification
@@ -191,5 +190,5 @@ The eight local checks below and the CI workflow check passed on the early pre-m
 
 For a new release candidate, follow
 [Pre-release local verification](#2-pre-release-local-verification),
-[Tagging and publishing](#4-tagging-and-publishing-v010-on-main), and the
+[Publishing a tag](#4-publishing-a-tag), and the
 [Manual operator fallback](#5-manual-operator-fallback) if needed.
