@@ -136,6 +136,7 @@ export const watcherMatches = sqliteTable(
     leaseUntil: text("lease_until"),
     acked: integer("acked").notNull().default(0),
     createdAt: text("created_at").notNull(),
+    attempt: integer("attempt").notNull().default(0),
   },
   (table) => [
     primaryKey({ columns: [table.watcher, table.seq] }),

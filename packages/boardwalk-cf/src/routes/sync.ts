@@ -715,6 +715,8 @@ export function createSyncRoutes(
           text: text!,
           ...(revision !== undefined ? { revision } : {}),
           actor: actorId,
+          by: authorBlob.by,
+          from: body.from,
         });
         if (!written.ok) throw storeRefusalToError(written.refusal);
         store.refreshActor(authorBlob);

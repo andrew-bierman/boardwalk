@@ -89,7 +89,7 @@ function isLabelMap(value: unknown): value is BoardLabels {
 export interface EventPayloadContext {
   /** The row's actor column, the writer for rows stored before payloads carried `by`. */
   actor: string | null;
-  /** The message's thread ref, for label rows stored before payloads carried `thread`. */
+  /** The message's thread ref, for rows whose payload doesn't carry `thread`. */
   thread: string | null;
   /** Known authors by actor id, so a legacy row recovers its principal and profile. */
   authors?: ReadonlyMap<string, BoardAuthor>;
@@ -118,12 +118,56 @@ function protocolAuthor(value: JsonValue | undefined): BoardAuthor | null {
   };
 }
 
-/** Rewrites legacy label and reaction rows into the protocol's payload shapes. */
+/** The task events the board itself writes, which name no one. */
+const UNSIGNED_TASK_EVENTS: ReadonlySet<string> = new Set([
+  "task.ready",
+  "task.expired",
+]);
+
+/**
+ * Task and edit rows, with the thread each is in and, for those stored before
+ * payloads carried it, who did it. A row whose writer was never kept stays
+ * without one: no name is better than a made-up one.
+ */
+function normalizeSignedPayload(
+  type: string,
+  payload: Record<string, JsonValue>,
+  context: EventPayloadContext,
+): JsonValue {
+  const normalized = { ...payload };
+  if (!Object.hasOwn(normalized, "thread") && context.thread !== null) {
+    normalized.thread = context.thread;
+  }
+  if (
+    !UNSIGNED_TASK_EVENTS.has(type) &&
+    !Object.hasOwn(normalized, "by") &&
+    context.actor !== null
+  ) {
+    const by = resolveAuthor(context.actor, context.authors);
+    normalized.by = {
+      actor: by.actor,
+      principal: by.principal,
+      profile: by.profile,
+    };
+  }
+  if (type === "message.edited" && !Object.hasOwn(normalized, "from")) {
+    normalized.from = null;
+  }
+  return normalized;
+}
+
+/** Rewrites stored rows into the protocol's payload shapes. */
 function normalizeEventPayload(
   type: string,
   payload: JsonValue,
   context: EventPayloadContext,
 ): JsonValue {
+  if (
+    isRecord(payload) &&
+    (type === "message.edited" || type.startsWith("task."))
+  ) {
+    return normalizeSignedPayload(type, payload, context);
+  }
   if (
     type !== "labels.changed" &&
     type !== "reaction.added" &&
@@ -196,7 +240,7 @@ export function eventActor(
 
 /**
  * A stored journal row's payload as a protocol event carries it, normalizing
- * rows written before label and reaction payloads carried `by`.
+ * rows written before payloads carried `by` and `thread`.
  */
 export function toEventPayload(
   type: string,

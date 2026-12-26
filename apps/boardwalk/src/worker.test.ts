@@ -607,6 +607,79 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
     }
   });
 
+  test("dispatching an existing task to the pull queue tells its runner which repo to work in", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const app = createBoardwalkApp({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+      });
+      const env: BoardwalkAppEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "pull-token",
+        BOARD_URL: "https://boardwalk.example",
+      };
+      const send = (path: string, body: unknown): Promise<Response> =>
+        app.fetch(
+          new Request(`https://boardwalk.example${path}`, {
+            method: "POST",
+            headers: {
+              authorization: "Bearer pull-token",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify(body),
+          }),
+          env,
+        );
+      type Claimed = { task: { id: string; labels: Record<string, string> } };
+
+      const made = (await (
+        await send("/tasks", {
+          channel: "factory",
+          text: "fix the flaky spec",
+          labels: { "factory.role": "review" },
+        })
+      ).json()) as Claimed;
+
+      const dispatched = await send("/factory/dispatch", {
+        taskId: made.task.id,
+        repo: "acme/app",
+      });
+      expect(dispatched.status).toBe(201);
+
+      // A pull runner knows only what the claimed task says.
+      const claimed = (await (
+        await send("/tasks/claim", { channel: "factory" })
+      ).json()) as Claimed;
+      expect(claimed.task.id).toBe(made.task.id);
+      expect(claimed.task.labels["factory.repo"]).toBe("acme/app");
+      // The role it had stands when the dispatch names none.
+      expect(claimed.task.labels["factory.role"]).toBe("review");
+
+      const renamed = await send("/factory/dispatch", {
+        taskId: made.task.id,
+        repo: "acme/other",
+        role: "build",
+      });
+      expect(renamed.status).toBe(201);
+      const listed = (await (
+        await app.fetch(
+          new Request(`https://boardwalk.example/messages/${made.task.id}`, {
+            headers: { authorization: "Bearer pull-token" },
+          }),
+          env,
+        )
+      ).json()) as { message: { labels: Record<string, string> } };
+      expect(listed.message.labels).toMatchObject({
+        "factory.repo": "acme/other",
+        "factory.role": "build",
+      });
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
   test("handles invalid RUNNER_PUSH_URL cleanly without crashing launch/scheduled, and validates /factory/dispatch errors", async () => {
     const cluster = createInProcessCluster();
     try {

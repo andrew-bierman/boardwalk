@@ -667,4 +667,71 @@ describe("watchers routes", () => {
     expect((await fx.routes.matches(fx.caller, {})).matches).toEqual([]);
     expect((await fx.routes.matches(bobCaller(), {})).matches).toHaveLength(1);
   });
+
+  /** Ends whatever holds the pending matches back: a lease, or a wait after an error. */
+  const lapse = (fx: Fixture): void => {
+    fx.storage.sql.exec(
+      "UPDATE watcher_matches SET lease_until = '2020-01-01T00:00:00.000Z' WHERE acked = 0",
+    );
+  };
+
+  test("a match that fails every try is given up on after the fifth, and its thread goes on", async () => {
+    const fx = makeFixture();
+    await fx.routes.register(fx.caller, { watch: { all: { tail: "dev" } } });
+    const root = await post(fx, "dev", "breaks its watcher");
+    const edited = fx.store.edit(root, {
+      text: "the next change in the thread",
+      actor: "agent:ada",
+    });
+    expect(edited.ok).toBe(true);
+
+    const waits: number[] = [];
+    const attempts: number[] = [];
+    for (let run = 0; run < 5; run++) {
+      const { matches } = await fx.routes.matches(fx.caller, {});
+      expect(matches.map((one) => one.event.type)).toEqual(["message.posted"]);
+      const match = matches[0]!;
+      attempts.push(match.attempt);
+      const ackedAt = Date.UTC(2026, 0, 1) + tick.n * 1000;
+      await fx.routes.ack(fx.caller, {
+        id: match.id,
+        lease: match.lease,
+        error: "the run threw",
+      });
+      const waiting = fx.storage.sql
+        .exec("SELECT lease_until FROM watcher_matches WHERE acked = 0")
+        .toArray()
+        .map((row) => Date.parse(String(row.lease_until)) - ackedAt)
+        .filter((ms) => ms > 0);
+      waits.push(...waiting);
+      lapse(fx);
+    }
+    expect(attempts).toEqual([0, 1, 2, 3, 4]);
+    // Each failure doubles the wait; the last schedules none.
+    expect(waits).toEqual([1000, 2000, 4000, 8000]);
+
+    const next = await fx.routes.matches(fx.caller, {});
+    expect(next.matches.map((one) => one.event.type)).toEqual([
+      "message.edited",
+    ]);
+    expect(next.matches[0]!.attempt).toBe(0);
+  });
+
+  test("leases that run out count as tries, so a crashing runner can't hold a thread forever", async () => {
+    const fx = makeFixture();
+    await fx.routes.register(fx.caller, { watch: { all: { tail: "dev" } } });
+    await post(fx, "dev", "crashes its runner");
+
+    const attempts: number[] = [];
+    for (let run = 0; run < 5; run++) {
+      const { matches } = await fx.routes.matches(fx.caller, {});
+      expect(matches).toHaveLength(1);
+      attempts.push(matches[0]!.attempt);
+      lapse(fx);
+    }
+    expect(attempts).toEqual([0, 1, 2, 3, 4]);
+    expect((await fx.routes.matches(fx.caller, {})).matches).toEqual([]);
+    lapse(fx);
+    expect((await fx.routes.matches(fx.caller, {})).matches).toEqual([]);
+  });
 });

@@ -7,7 +7,7 @@ import { meta } from "./drizzle-schema.ts";
  * The schema version this build reads and writes. A database stamped with a
  * higher version was made by a newer build: refuse it rather than misread it.
  */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 const TABLES: readonly string[] = [
   // Board-level metadata: the schema version lives here.
@@ -128,6 +128,7 @@ const TABLES: readonly string[] = [
     lease_until TEXT,
     acked INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (watcher, seq)
   )`,
   `CREATE INDEX IF NOT EXISTS watcher_matches_lease ON watcher_matches (watcher, lease_until)`,
@@ -319,6 +320,20 @@ const MIGRATIONS: readonly SchemaMigration[] = [
       // old ones go back to unset: files still to send.
       storage.sql.exec(
         "UPDATE sync_receipts SET data = json_remove(data, '$.files') WHERE json_valid(data) AND json_type(data, '$.files') = 'null'",
+      );
+    },
+  },
+  {
+    from: 5,
+    to: 6,
+    apply: (storage) => {
+      const columns = storage.sql
+        .exec("PRAGMA table_info(watcher_matches)")
+        .toArray();
+      if (columns.length === 0) return;
+      if (columns.some((col) => col.name === "attempt")) return;
+      storage.sql.exec(
+        "ALTER TABLE watcher_matches ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0",
       );
     },
   },

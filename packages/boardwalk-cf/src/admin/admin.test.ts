@@ -334,7 +334,7 @@ describe("admin ops surface (/admin/* and /boards/:slug/admin/*)", () => {
 
       expect(health.ok).toBe(true);
       expect(health.board).toBe("alpha");
-      expect(health.schemaVersion).toBe(5);
+      expect(health.schemaVersion).toBe(6);
       expect(health.storage.databaseSizeBytes).toBeGreaterThan(0);
       expect(health.storage.limitBytes).toBe(DO_STORAGE_LIMIT_BYTES);
       expect(health.storage.usageRatio).toBeCloseTo(
