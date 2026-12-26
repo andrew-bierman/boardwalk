@@ -700,7 +700,9 @@ export class BoardStore {
           }
           // A deleted root takes its open task with it: nothing can claim or
           // wait on work whose instructions are gone. The label is not bumped,
-          // because the delete just cleared the message's labels.
+          // because the delete just cleared the message's labels. A finished
+          // task keeps its state, but any result or reason it had stored is
+          // deleted body too, so it is dropped from the task row as well.
           const task = this.taskRow(tx.rows, numeric);
           if (task) {
             const state = String(task.state);
@@ -710,6 +712,7 @@ export class BoardStore {
                 JSON.stringify({
                   ...this.taskRecordOf(task),
                   blocked: null,
+                  result: null,
                   reason: "deleted",
                 }),
                 numeric,
@@ -719,6 +722,17 @@ export class BoardStore {
                 reason: "deleted",
                 state: "canceled",
               });
+            } else {
+              tx.run(
+                "UPDATE task_state SET data = ? WHERE message_id = ?",
+                JSON.stringify({
+                  ...this.taskRecordOf(task),
+                  blocked: null,
+                  result: null,
+                  reason: null,
+                }),
+                numeric,
+              );
             }
           }
           tx.journal("message.deleted", input.actor, {
