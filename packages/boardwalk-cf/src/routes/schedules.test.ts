@@ -913,6 +913,45 @@ describe("schedule routes and alarm execution over ShimStorage", () => {
     }
   });
 
+  test("a schedule reaches at most a year out, in its interval, first send and stop", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const backend = createBackend({ storage });
+      const dayMs = 24 * 60 * 60 * 1000;
+      const inDays = (days: number): string =>
+        new Date(Date.now() + days * dayMs).toISOString();
+      const send = (timing: {
+        at?: string;
+        in?: string;
+        every?: string;
+        until?: string;
+      }) =>
+        backend.schedule(
+          alice,
+          { channel: "ops", text: "yearly", ...timing },
+          SIGNAL,
+        );
+
+      for (const timing of [
+        { at: inDays(367) },
+        { in: "367d" },
+        { in: "1h", every: "367d" },
+        { in: "1h", every: "1d", until: inDays(367) },
+      ]) {
+        await expect(send(timing)).rejects.toMatchObject({ status: 400 });
+      }
+      for (const timing of [
+        { at: inDays(365) },
+        { in: "365d" },
+        { in: "1h", every: "1d", until: inDays(365) },
+      ]) {
+        expect((await send(timing)).schedule.state).toBe("pending");
+      }
+    } finally {
+      storage.close();
+    }
+  });
+
   test("caps a scheduled message's labels at 64", async () => {
     const storage = new ShimStorage(":memory:");
     const recorded = createRecordingAlarm();

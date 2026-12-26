@@ -31,7 +31,8 @@ import type { BoardStore } from "../store/store.ts";
 const MESSAGE_TEXT_MAX = 10_000;
 const ATTACHMENTS_MAX = 10;
 const MIN_EVERY_MS = 60_000;
-const MAX_SPAN_MS = 316_224_000_000;
+/** A year, 366 days so a leap year fits: the furthest a schedule reaches. */
+const MAX_SPAN_MS = 366 * 24 * 60 * 60 * 1000;
 const PAST_GRACE_MS = 60_000;
 const TIMER_MAX_MS = 2 ** 31 - 1;
 const PENDING_SCHEDULES_MAX = 500;

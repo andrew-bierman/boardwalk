@@ -10,6 +10,7 @@ import { dataKey, type BlobStore } from "../storage/blob.ts";
 import type { SqlRow, SqlValue, Storage } from "../storage/interface.ts";
 import { initSchema, SCHEMA_VERSION } from "../store/schema.ts";
 import { isBuiltInSchemaName } from "../store/schemas-store.ts";
+import { BoardStore } from "../store/store.ts";
 
 /** Per-Durable-Object SQLite storage limit on paid plans (10 GiB). */
 export const DO_STORAGE_LIMIT_BYTES = 10_737_418_240;
@@ -247,6 +248,11 @@ export interface AdminHandlerOptions {
     r2?: boolean;
     assets?: boolean;
   };
+  /**
+   * The store the board's live backend writes through. Redaction goes through it so
+   * held event feeds wake at once; omitted, a store is opened over the storage.
+   */
+  store?: BoardStore;
   /** Clock override in milliseconds since epoch. */
   now?: () => number;
   /** Optional hook invoked by `POST /admin/dead-letters/:id/retry` outside the SQL transaction. */
@@ -2650,10 +2656,11 @@ async function handleRedactMessage(
   const nowIso = new Date((options.now ?? Date.now)()).toISOString();
   const actor = options.actor ?? "admin";
 
-  const redacted = storage.transactionSync(() => {
+  const store = options.store ?? new BoardStore(storage, { now: () => nowIso });
+  const redacted = store.together(() => {
     ensureAdminAuditTable(storage);
     const existing = storage.sql
-      .exec("SELECT id, thread FROM messages WHERE id = ?", numericId)
+      .exec("SELECT id, thread, deleted FROM messages WHERE id = ?", numericId)
       .toArray()[0];
     if (existing === undefined) return null;
 
@@ -2679,11 +2686,16 @@ async function handleRedactMessage(
       }
     }
 
+    // A redaction is a deletion first: it cancels an open task, dropping its claim,
+    // and tells the feed. The scrub below then goes further than a deletion does.
+    if (Number(existing.deleted) === 0) {
+      const deleted = store.deleteMessage(String(numericId), { actor });
+      if (!deleted.ok) {
+        throw new Error(`could not delete message ${numericId} to redact it`);
+      }
+    }
     storage.sql.exec(
-      `UPDATE messages
-       SET text = '', labels = '{}', reactions = '{}', origin = NULL, deleted = 1,
-           version = version + 1, revision = revision + 1
-       WHERE id = ?`,
+      "UPDATE messages SET text = '', labels = '{}', reactions = '{}', origin = NULL WHERE id = ?",
       numericId,
     );
     storage.sql.exec("DELETE FROM messages_fts WHERE rowid = ?", numericId);

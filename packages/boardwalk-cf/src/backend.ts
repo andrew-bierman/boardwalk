@@ -265,6 +265,16 @@ export function attachmentMetaFor(
   return attachmentMetaRegistry.get(backend);
 }
 
+const boardStoreRegistry = new WeakMap<Backend, BoardStore>();
+
+/**
+ * Internal lookup of the store a backend writes through, so an admin write to the
+ * same storage wakes the readers that backend is holding.
+ */
+export function boardStoreFor(backend: Backend): BoardStore | undefined {
+  return boardStoreRegistry.get(backend);
+}
+
 /**
  * The bun:sqlite shim, Bun-local: it loads on the first file-backed construction
  * through Bun's synchronous require, so the module the Worker template bundles
@@ -467,5 +477,6 @@ export function createBackend(options: BackendOptions = {}): BoardBackend {
       schedulesController.fireDueSchedules(nowMs),
   } satisfies BoardBackend;
   attachmentMetaRegistry.set(backend, attachmentsRoutes.attachmentMeta);
+  boardStoreRegistry.set(backend, store);
   return backend;
 }

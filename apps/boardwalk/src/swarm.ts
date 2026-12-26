@@ -462,14 +462,16 @@ function expectedRunIdFor(runner: Runner, job: RunnerJob): string {
  * Stamps `swarm.dispatched` + `swarm.dispatched_at` on the task BEFORE invoking
  * `runner.dispatch(job)` to eliminate double-dispatch races and allow immediate
  * `stop` discovery while dispatch is in flight. Clears the labels if dispatch
- * definitively fails (`ok: false` or throws).
+ * definitively fails (`ok: false` or throws). Answers null, dispatching nothing,
+ * for a task that stopped being ready since it was listed: a run stopped after
+ * the stamp finds it there, and one stopped before it is seen here.
  */
 async function stampAndDispatchTask(
   board: Board,
   runner: Runner,
   job: RunnerJob,
   nowIso: string,
-): Promise<RunnerDispatchResult> {
+): Promise<RunnerDispatchResult | null> {
   const preRunId = expectedRunIdFor(runner, job);
   await board.label(job.taskId, {
     set: {
@@ -480,6 +482,14 @@ async function stampAndDispatchTask(
 
   let dispatchRes: RunnerDispatchResult;
   try {
+    const { message } = await board.thread(job.taskId, { limit: 1 });
+    if (message.task?.state !== "ready") {
+      await board.label(job.taskId, {
+        unset: ["swarm.dispatched", "swarm.dispatched_at"],
+        if: { "swarm.dispatched": preRunId },
+      });
+      return null;
+    }
     dispatchRes = await runner.dispatch(job);
   } catch (error) {
     await board
@@ -522,8 +532,11 @@ async function cancelOpenTasks(
 ): Promise<string[]> {
   const canceled: string[] = [];
   for (const { message } of tasks) {
+    // Read from the canceled task: it may have been dispatched since it was listed.
+    let dispatchedRunId = message.labels["swarm.dispatched"];
     try {
-      await board.tasks.cancel(message.id, reason);
+      const after = await board.tasks.cancel(message.id, reason);
+      dispatchedRunId = after.labels["swarm.dispatched"];
       canceled.push(message.id);
     } catch (error) {
       const settled =
@@ -531,12 +544,35 @@ async function cancelOpenTasks(
         error.status === 409;
       if (!settled) throw error;
     }
-    const dispatchedRunId = message.labels["swarm.dispatched"];
     if (dispatchedRunId) {
       await runner.stop(dispatchedRunId).catch(() => {});
     }
   }
   return canceled;
+}
+
+/**
+ * Ends a run that is still running. False when something else (an operator's
+ * stop, say) ended it first, and that outcome stands.
+ */
+async function endRunningRun(
+  board: Board,
+  threadId: string,
+  status: SwarmRunStatus,
+): Promise<boolean> {
+  try {
+    await board.label(threadId, {
+      set: { "swarm.status": status },
+      if: { "swarm.status": "running" },
+    });
+    return true;
+  } catch (error) {
+    const ended =
+      (error instanceof HttpError || error instanceof BoardError) &&
+      error.status === 409;
+    if (!ended) throw error;
+    return false;
+  }
 }
 
 /**
@@ -595,7 +631,7 @@ export async function reconcileSwarm(
           openTasks,
           `swarm run ${run.slug} exceeded its ${run.timeLimitMinutes}m time limit`,
         );
-        await board.label(run.threadId, { set: { "swarm.status": "stopped" } });
+        if (!(await endRunningRun(board, run.threadId, "stopped"))) continue;
         await board
           .reply(
             run.threadId,
@@ -616,9 +652,9 @@ export async function reconcileSwarm(
       const terminalStatus: SwarmRunStatus =
         counts.failed > 0 && counts.completed === 0 ? "failed" : "completed";
       try {
-        await board.label(run.threadId, {
-          set: { "swarm.status": terminalStatus },
-        });
+        if (!(await endRunningRun(board, run.threadId, terminalStatus))) {
+          continue;
+        }
         await board
           .reply(
             run.threadId,
@@ -709,7 +745,7 @@ export async function reconcileSwarm(
           job,
           nowIso,
         );
-        result.dispatched.push(dispatchRes);
+        if (dispatchRes !== null) result.dispatched.push(dispatchRes);
       } catch (error) {
         result.errors.push(
           `dispatch(${job.id}): ${error instanceof Error ? error.message : String(error)}`,
@@ -1399,7 +1435,7 @@ export async function handleSwarmRequest(
               job,
               createdAt,
             );
-            dispatches.push(dispatchRes);
+            if (dispatchRes !== null) dispatches.push(dispatchRes);
           }
         }
 
