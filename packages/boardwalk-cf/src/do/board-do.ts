@@ -8,7 +8,7 @@
  */
 import { DurableObject } from "cloudflare:workers";
 import { handleAdminRequest } from "../admin/admin.ts";
-import type { BoardBackend } from "../backend.ts";
+import { boardStoreFor, type BoardBackend } from "../backend.ts";
 import {
   createDoBackend,
   handleAlarm,
@@ -133,6 +133,7 @@ export class BoardBackendDO extends DurableObject<BoardDoEnv> {
         ...(actor ? { actor } : {}),
         blobs: this.#blobs,
         bindings,
+        store: boardStoreFor(backend),
       });
     }
     let parsed: unknown;

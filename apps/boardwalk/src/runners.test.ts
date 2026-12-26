@@ -1111,9 +1111,11 @@ describe("local runner Boardwalk HTTP timeouts", () => {
       expect(paths).toEqual([
         "/tasks/claim",
         "/messages",
+        // Tried again, and never turned into a failure of work that succeeded.
         "/tasks/t1/complete",
-        "/messages",
-        "/tasks/t1/fail",
+        "/tasks/t1/complete",
+        "/tasks/t1/complete",
+        "/tasks/t1/complete",
       ]);
     } finally {
       await server.stop(true);

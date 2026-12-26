@@ -182,6 +182,9 @@ async function readThreadMessage(
   return null;
 }
 
+/** How long after a Slack message is posted its create may still be redelivered. */
+const SLACK_CREATE_RETRY_SECONDS = 600;
+
 function errorStatus(error: unknown): number | null {
   if (typeof error !== "object" || error === null) return null;
   const status = (error as { status?: unknown }).status;
@@ -357,6 +360,23 @@ interface DeliveryInput {
    * they arrive.
    */
   updatedAt?: string | null;
+  /**
+   * The id the subject message's own create posts under. An edit that lands the
+   * message first posts it under this id, so what names the message by it (a
+   * reaction, the late create) still finds it.
+   */
+  createEventId?: string;
+  /**
+   * An edit whose create may still be on its way: when the board holds neither
+   * the message nor its thread, the edit lands as the thread's root.
+   */
+  editOpensThread?: boolean;
+  /**
+   * Whether a lifecycle payload carries the subject's whole title and body, so
+   * even an event about something else (a label, a state) can bring the root's
+   * text up to date.
+   */
+  carriesText?: boolean;
 }
 
 interface DeliveryResult {
@@ -504,17 +524,21 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
       });
       // An edit that outran its message's create lands as the message, in a
       // thread the board already has: the create then finds it here, and its
-      // older text never shows. One deleted before it arrived stays off.
-      if (target.message === null && target.thread !== null) {
+      // older text never shows. One deleted before it arrived stays off. A root
+      // message has no thread to be in yet, and opens its own.
+      const opensThread =
+        input.editOpensThread === true && target.thread === null;
+      if (target.message === null && (target.thread !== null || opensThread)) {
         return deliverSyncEvent({
           ...input,
+          eventId: input.createEventId ?? input.eventId,
           event: {
             channel: ev.channel,
             thread: ev.thread,
             subthread: ev.subthread,
             kind: "message",
             message: ev.message,
-            isRoot: false,
+            isRoot: opensThread,
             text,
             context: null,
             author: ev.author,
@@ -714,6 +738,28 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
               ([name, value]) => held[name] === value,
             );
         }
+
+        const rootCheck = await input.board.syncFind({
+          thread: ev.thread,
+          message: rootOriginMessage,
+        });
+        const lifecycleRoot = rootCheck.message;
+        const hasLifecycleRoot = lifecycleRoot !== null;
+        // The message holding the title and body: the thread's root, or a reply
+        // when a comment opened the thread. It is read before the mark lands, so
+        // its revision guards the edit below against any newer one after it.
+        let titled: MessageView | null = null;
+        if (lifecycleRoot === existing.thread) {
+          titled = root;
+        } else if (lifecycleRoot !== null && stamp !== null && !stale) {
+          // A read the board refuses leaves the retitle to apply unguarded.
+          try {
+            titled = await readThreadMessage(input.board, lifecycleRoot);
+          } catch (error) {
+            if (!isRefusal(error)) throw error;
+          }
+        }
+
         // A deleted root takes no labels.
         if (!stale && !unchanged && root?.deleted !== true) {
           // A mark the board refuses (a root at its label cap, say) must not
@@ -740,14 +786,9 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
           }
         }
 
-        const rootCheck = await input.board.syncFind({
-          thread: ev.thread,
-          message: rootOriginMessage,
-        });
-        const hasLifecycleRoot = rootCheck.message !== null;
         // The issue itself was removed: what arrives for it later has nothing
         // to change and no thread to say it in.
-        if (root?.deleted === true && rootCheck.message === existing.thread) {
+        if (root?.deleted === true && lifecycleRoot === existing.thread) {
           return {
             mode: "import",
             eventId,
@@ -794,35 +835,25 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
 
         let lastMessageId: string | null = existing.thread;
 
-        if (ev.retitled === true || ev.reply === null) {
+        // An event about something else still carries the title and body as they
+        // are now. Its mark turns an older retitle away, so it applies the text
+        // that retitle would have. Text that only adds to it (the first event's
+        // own note, on a thread it opened) is already up to date.
+        const outdated =
+          input.carriesText === true &&
+          stamp !== null &&
+          titled !== null &&
+          titled.text !== rootText &&
+          !titled.text.startsWith(`${rootText}\n\n`);
+        if (ev.retitled === true || ev.reply === null || outdated) {
           if (hasLifecycleRoot) {
             // The lifecycle root is named by its own origin message: when a
             // comment arrived first it is a reply, and the thread's root is
             // that comment, which a retitle must never overwrite.
             // A redelivery from the same instant whose text the board already
             // holds would be an edit that changes nothing.
-            let sameText = false;
-            const lifecycleRoot = rootCheck.message;
-            if (sameStamp && lifecycleRoot !== null) {
-              if (lifecycleRoot === existing.thread) {
-                sameText = root?.text === rootText;
-              } else {
-                // A read the board refuses leaves the retitle to apply.
-                try {
-                  const current = await readThreadMessage(
-                    input.board,
-                    lifecycleRoot,
-                  );
-                  sameText =
-                    current !== null &&
-                    !current.deleted &&
-                    current.text === rootText;
-                } catch (error) {
-                  if (!isRefusal(error)) throw error;
-                }
-              }
-            }
-            if (!stale && !sameText) {
+            const sameText = sameStamp && titled?.text === rootText;
+            if (!stale && !sameText && titled?.deleted !== true) {
               const edited = await input.board.syncImport({
                 op: "edit",
                 from: input.syncKey,
@@ -830,10 +861,8 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
                 origin: { thread: ev.thread, message: rootOriginMessage },
                 text: rootText,
                 // Only while no newer retitle has landed since the read.
-                ...(stamp !== null &&
-                root !== null &&
-                lifecycleRoot === existing.thread
-                  ? { revision: root.revision }
+                ...(stamp !== null && titled !== null
+                  ? { revision: titled.revision }
                   : {}),
               });
               lastMessageId = edited.message ?? lastMessageId;
@@ -1103,6 +1132,7 @@ export function createGitHubWebhookHandler(
     let actorMeta: { author: NormalizedAuthor; userId: number | null };
     let importLabels: Record<string, string>;
     let updatedAt: string | null;
+    let carriesText = false;
 
     if (eventName === "issues" || eventName === "pull_request") {
       const subjectKey = eventName === "issues" ? "issue" : "pull_request";
@@ -1167,6 +1197,9 @@ export function createGitHubWebhookHandler(
       eventId = `${options.syncKey}:github:${eventName}:${action}:${bodyHash}`;
       importLabels = lifecycleLabels;
       updatedAt = asNonEmptyString(subject.updated_at);
+      carriesText =
+        asNonEmptyString(subject.title) !== null &&
+        Object.hasOwn(subject, "body");
     } else {
       // issue_comment or pull_request_review_comment
       const isReview = eventName === "pull_request_review_comment";
@@ -1272,6 +1305,7 @@ export function createGitHubWebhookHandler(
       raw: parsed,
       importLabels,
       updatedAt,
+      carriesText,
     });
     if (delivered instanceof Response) return delivered;
 
@@ -1475,6 +1509,8 @@ export function createSlackWebhookHandler(
     let eventId: string;
     let importLabels: Record<string, string>;
     let reactionTargetPostId: string | undefined;
+    let createEventId: string | undefined;
+    let editOpensThread = false;
     let updatedAt: string | null = null;
 
     if (eventType === "message" || eventType === "app_mention") {
@@ -1503,6 +1539,14 @@ export function createSlackWebhookHandler(
         updatedAt = isRecord(edited.edited)
           ? asNonEmptyString(edited.edited.ts)
           : null;
+        createEventId = `${options.syncKey}:slack:${slackChannelId}:${msgTs}`;
+        // Slack gives up on a failed delivery within minutes. A message first
+        // edited later than that has no create on its way, so its edit is about
+        // one the board never took in, and doesn't bring it in now.
+        editOpensThread =
+          threadTs === msgTs &&
+          updatedAt !== null &&
+          Number(updatedAt) - Number(msgTs) <= SLACK_CREATE_RETRY_SECONDS;
         normalized = {
           channel: externalChannel,
           thread: `${options.syncKey}:${slackChannelId}:${threadTs}`,
@@ -1680,6 +1724,8 @@ export function createSlackWebhookHandler(
       importLabels,
       reactionTargetPostId,
       updatedAt,
+      createEventId,
+      editOpensThread,
     });
     if (delivered instanceof Response) return delivered;
 
@@ -1793,6 +1839,29 @@ function resolveLinearTeamKey(data: Record<string, unknown>): string {
   return asNonEmptyString(data.teamId) ?? "linear";
 }
 
+/**
+ * The key a team is mapped under. A record may name a team by its key or by its
+ * id, and the key wins when both are there. A function is asked by the resolved
+ * key alone: it has the payload to read an id from.
+ */
+function linearTeamMapKey(
+  resolver: LinearWebhookHandlerOptions["channelForTeam"],
+  teamKey: string,
+  data: Record<string, unknown>,
+): string {
+  if (typeof resolver !== "object" || Object.hasOwn(resolver, teamKey)) {
+    return teamKey;
+  }
+  const issue = isRecord(data.issue) ? data.issue : {};
+  const ids = [data, issue].flatMap((subject) => [
+    isRecord(subject.team) ? asNonEmptyString(subject.team.id) : null,
+    asNonEmptyString(subject.teamId),
+  ]);
+  return (
+    ids.find((id) => id !== null && Object.hasOwn(resolver, id)) ?? teamKey
+  );
+}
+
 function isLinearTimestampFresh(
   webhookTimestamp: number | null,
   nowMs: number,
@@ -1894,6 +1963,7 @@ export function createLinearWebhookHandler(
     let normalized: NormalizedEvent;
     let eventId: string;
     let importLabels: Record<string, string>;
+    let carriesText = false;
 
     if (entityType === "Issue") {
       issueId = asNonEmptyString(data.id);
@@ -1918,6 +1988,7 @@ export function createLinearWebhookHandler(
       const title = asNonEmptyString(data.title) ?? identifier ?? issueId;
       const url = asNonEmptyString(data.url) ?? asNonEmptyString(parsed.url);
       const description = asString(data.description);
+      carriesText = asNonEmptyString(data.title) !== null;
       const stateObj = isRecord(data.state) ? data.state : null;
       const stateName = stateObj ? asNonEmptyString(stateObj.name) : null;
 
@@ -2054,7 +2125,11 @@ export function createLinearWebhookHandler(
       };
     }
 
-    const mapped = resolveChannelMap(options.channelForTeam, teamKey, parsed);
+    const mapped = resolveChannelMap(
+      options.channelForTeam,
+      linearTeamMapKey(options.channelForTeam, teamKey, data),
+      parsed,
+    );
     const delivery = await resolveDeliveryChannel(
       options.board,
       mapped,
@@ -2094,6 +2169,7 @@ export function createLinearWebhookHandler(
       raw: parsed,
       importLabels,
       updatedAt: asNonEmptyString(data.updatedAt),
+      carriesText,
     });
     if (delivered instanceof Response) return delivered;
 

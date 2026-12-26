@@ -947,6 +947,49 @@ for (const kind of ["memory", "file"] as const) {
       }
     });
 
+    test("retrying a batch that names one need twice answers the same tasks", async () => {
+      const fixture = makeFixture(kind);
+      const { routes, caller } = fixture;
+      try {
+        const open = await makeTask(fixture, "an open prerequisite");
+        const input = {
+          channel: "dev",
+          id: "batch-twice",
+          tasks: [
+            { key: "fix", text: "goes first" },
+            {
+              text: "names both needs twice",
+              needs: [open, open, { key: "fix" }, { key: "fix" }],
+            },
+          ],
+        };
+        const made = await routes.createTasks(caller, input, signal());
+        expect(made.tasks[1]?.task?.needs).toHaveLength(2);
+        const again = await routes.createTasks(caller, input, signal());
+        expect(again.tasks.map((one) => one.id)).toEqual(
+          made.tasks.map((one) => one.id),
+        );
+        // Dropping one of the needs is still a different write.
+        await refuses(
+          routes.createTasks(
+            caller,
+            {
+              ...input,
+              tasks: [
+                { key: "fix", text: "goes first" },
+                { text: "names both needs twice", needs: [open, open] },
+              ],
+            },
+            signal(),
+          ),
+          409,
+          "duplicate_id",
+        );
+      } finally {
+        fixture.close();
+      }
+    });
+
     test("a batch makes all of its tasks or none of them", async () => {
       const fixture = makeFixture(kind);
       const { routes, caller, store } = fixture;

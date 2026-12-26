@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { createBackend } from "../backend.ts";
+import type { SelfCaller } from "@vercel/board";
+import { boardStoreFor, createBackend } from "../backend.ts";
 import type { CfBinding, CfTransport } from "../cf.ts";
 import { applyDirectoryMigrations } from "../directory/directory.ts";
 import {
@@ -1412,6 +1413,86 @@ describe("admin ops surface (/admin/* and /boards/:slug/admin/*)", () => {
     } finally {
       d1.close();
       cluster.closeAll();
+    }
+  });
+
+  test("redacting a claimed task cancels it, drops the claim, and wakes a held feed", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const backend = createBackend({ storage });
+      const operator: SelfCaller = {
+        self: null,
+        origin: { via: { kind: "client", name: null } },
+      };
+      const signal = new AbortController().signal;
+      const { task } = await backend.createTask(
+        operator,
+        { channel: "ops", text: "rotate secret_xyz" },
+        signal,
+      );
+      const { claim } = await backend.claimTask(
+        operator,
+        { id: task.id, lease: 600 },
+        signal,
+      );
+      const { cursor } = await backend.events(operator, {}, signal);
+      const held = backend.events(
+        operator,
+        { after: cursor, wait: 10 },
+        signal,
+      );
+      await Bun.sleep(20);
+
+      const redact = () =>
+        handleAdminRequest(
+          storage,
+          new Request(
+            `https://do.internal/__admin/messages/${task.id}/redact`,
+            { method: "POST" },
+          ),
+          { store: boardStoreFor(backend) },
+        );
+      const startedAt = Date.now();
+      expect((await redact()).status).toBe(200);
+      const page = await held;
+      expect(Date.now() - startedAt).toBeLessThan(5_000);
+      expect(page.events.map((event) => event.type)).toEqual([
+        "task.canceled",
+        "message.deleted",
+      ]);
+
+      expect(
+        storage.sql
+          .exec(
+            "SELECT state, claim_token, claim_holder FROM task_state WHERE message_id = ?",
+            Number(task.id),
+          )
+          .toArray()[0],
+      ).toEqual({ state: "canceled", claim_token: null, claim_holder: null });
+      // The worker that held it cannot write a result onto the redacted message.
+      await expect(
+        backend.completeTask(
+          operator,
+          {
+            id: task.id,
+            epoch: claim.epoch,
+            token: claim.token,
+            result: "secret_xyz rotated",
+          },
+          signal,
+        ),
+      ).rejects.toMatchObject({ status: 404 });
+
+      // Redacting again is allowed and tells the feed nothing new.
+      expect((await redact()).status).toBe(200);
+      const after = await backend.events(
+        operator,
+        { after: page.cursor },
+        signal,
+      );
+      expect(after.events).toEqual([]);
+    } finally {
+      storage.close();
     }
   });
 

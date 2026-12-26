@@ -42,6 +42,9 @@ const DEFAULT_MAX_TRACKED_RUNS = 500;
 const DEFAULT_MAX_REPLAY_ENTRIES = 10_000;
 const MAX_REPLY_CHARS = 9_000;
 const MAX_SETTLE_CHARS = 900;
+/** How often a finished job tells the board so before leaving it to the lease. */
+const COMPLETE_ATTEMPTS_MAX = 4;
+const COMPLETE_RETRY_BASE_MS = 250;
 
 const SAFE_JOB_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SAFE_REPO_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
@@ -709,6 +712,30 @@ async function cleanupWorktreeDir(
   await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
 }
 
+/**
+ * Records finished work, trying again when the board could not be reached or
+ * failed at it. False when it never answered: the work succeeded, so it is not
+ * failed over that, and the lease running out makes the task ready again. A
+ * refusal throws, unless an earlier try got no answer and may be what landed.
+ */
+async function completeWithRetry(
+  complete: () => Promise<void>,
+): Promise<boolean> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await complete();
+      return true;
+    } catch (error) {
+      if (error instanceof BoardHttpError && error.status < 500) {
+        if (attempt > 1 && error.status === 409) return true;
+        throw error;
+      }
+      if (attempt >= COMPLETE_ATTEMPTS_MAX) return false;
+      await Bun.sleep(COMPLETE_RETRY_BASE_MS * 2 ** (attempt - 1));
+    }
+  }
+}
+
 async function executeLocalJob(
   config: LocalRunnerBaseConfig,
   job: RunnerJob,
@@ -841,12 +868,24 @@ async function executeLocalJob(
     );
 
     if (ok) {
-      await client.completeTask(
-        job.taskId,
-        claim.epoch,
-        claim.token,
-        settleSummary,
+      const recorded = await completeWithRetry(() =>
+        client.completeTask(
+          job.taskId,
+          claim.epoch,
+          claim.token,
+          settleSummary,
+        ),
       );
+      if (!recorded) {
+        return {
+          ok: false,
+          exitCode: execResult.exitCode,
+          worktreePath,
+          summary: "the job finished, but the board could not be told",
+          renewals,
+          claimLost: false,
+        };
+      }
     } else {
       const reason = jobAbort.signal.aborted
         ? "job stopped by runner"

@@ -163,7 +163,11 @@ interface SwarmBoard {
   thread(id: string): Promise<ThreadView>;
   label(
     id: string,
-    change: { set?: Record<string, string>; unset?: string[] },
+    change: {
+      set?: Record<string, string>;
+      unset?: string[];
+      if?: Record<string, string | null>;
+    },
   ): Promise<{ ok: true }>;
   tasks: {
     list(query?: {
@@ -275,6 +279,38 @@ function boardErrorResponse(error: unknown): Response {
   // Unknown failures may carry upstream URLs, tokens, or storage detail in
   // their message; never echo them to the caller.
   return jsonError(500, "internal", "internal error");
+}
+
+/** A task that can still run: "open" on the board also counts one that failed. */
+function isUnsettledTask(task: TasksPage["tasks"][number]): boolean {
+  const state = task.message.task?.state;
+  return (
+    state === "ready" ||
+    state === "claimed" ||
+    state === "waiting" ||
+    state === "blocked"
+  );
+}
+
+/**
+ * Ends a run that is still running. False when something else (an operator's
+ * stop, say) ended it first, and that outcome stands.
+ */
+async function endRunningRun(
+  client: SwarmBoard,
+  threadId: string,
+  status: string,
+): Promise<boolean> {
+  try {
+    await client.label(threadId, {
+      set: { "swarm.status": status },
+      if: { "swarm.status": "running" },
+    });
+    return true;
+  } catch (error) {
+    if (!isConflictError(error)) throw error;
+    return false;
+  }
 }
 
 function isConflictError(error: unknown): boolean {
@@ -1308,19 +1344,19 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
       if (run.status !== "running") continue;
       summary.checkedRuns += 1;
 
-      const openTasks = await listAllTasks(client, {
+      const runTasks = await listAllTasks(client, {
         channel: run.channel,
-        state: "open",
+        state: "all",
       });
+      const openTasks = runTasks.filter(isUnsettledTask);
 
-      // 1. Complete runs whose open tasks have all settled.
-      if (run.tasks.total > 0 && openTasks.length === 0) {
-        const finalStatus = run.tasks.failed > 0 ? "failed" : "completed";
-        await client.label(run.threadId, {
-          set: { "swarm.status": finalStatus },
-        });
+      // 1. Complete runs whose tasks have all settled.
+      if (runTasks.length > 0 && openTasks.length === 0) {
+        const counts = countTasks(runTasks);
+        const finalStatus = counts.failed > 0 ? "failed" : "completed";
+        if (!(await endRunningRun(client, run.threadId, finalStatus))) continue;
         await client.reply(run.threadId, {
-          text: `Run ${run.slug} ${finalStatus}: ${run.tasks.completed} completed, ${run.tasks.failed} failed, ${run.tasks.canceled} canceled.`,
+          text: `Run ${run.slug} ${finalStatus}: ${counts.completed} completed, ${counts.failed} failed, ${counts.canceled} canceled.`,
         });
         summary.completedRuns.push(run.slug);
         continue;
@@ -1347,9 +1383,9 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
               }
             }
           }
-          await client.label(run.threadId, {
-            set: { "swarm.status": "timed_out" },
-          });
+          if (!(await endRunningRun(client, run.threadId, "timed_out"))) {
+            continue;
+          }
           await client.reply(run.threadId, {
             text: `Run ${run.slug} timed out after ${run.timeLimitMinutes} minutes; canceled ${canceledTasks} open tasks.`,
           });
@@ -1796,10 +1832,12 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
           );
         }
 
-        const openTasks = await listAllTasks(client, {
-          channel: target.channel,
-          state: "open",
-        });
+        const openTasks = (
+          await listAllTasks(client, {
+            channel: target.channel,
+            state: "open",
+          })
+        ).filter(isUnsettledTask);
         let canceledTasks = 0;
         for (const task of openTasks) {
           try {

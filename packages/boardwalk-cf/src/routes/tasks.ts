@@ -1179,16 +1179,16 @@ export function createTasksRoutes(
             return false;
           }
           const storedNeeds = [...(root.task?.needs ?? [])].sort();
-          const askedNeeds = refsOf[at] ?? [];
-          if (storedNeeds.length !== askedNeeds.length) return false;
-          const resolved = askedNeeds.map((ref) =>
+          const resolved = (refsOf[at] ?? []).map((ref) =>
             ref.kind === "id"
               ? ref.ref
               : (roots[keyOf.get(ref.ref) ?? -1]?.id ?? null),
           );
           if (resolved.some((one) => one === null)) return false;
+          // A need named twice is stored once, so it is compared once.
           return (
-            JSON.stringify(storedNeeds) === JSON.stringify([...resolved].sort())
+            JSON.stringify(storedNeeds) ===
+            JSON.stringify([...new Set(resolved)].sort())
           );
         });
         if (!same) {

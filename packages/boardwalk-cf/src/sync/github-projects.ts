@@ -30,6 +30,8 @@ const DEFAULT_STATUS_FIELD_NAME = "Status";
 const DEFAULT_USER_AGENT = "boardwalk-cf";
 const DEFAULT_TIMEOUT_MS = 10_000;
 const TASK_WORD_MAX = 1_000;
+/** How often a webhook reads its task again after a newer one got in first. */
+const MARK_RUNS_MAX = 4;
 const HEADER_CONTROL_CHARS = /[\r\n]/;
 
 export const DEFAULT_OUTBOUND_ITEM_ID_LABEL = "github.project_item_id";
@@ -796,6 +798,23 @@ function isConflictError(error: unknown): boolean {
   );
 }
 
+/** Whether a label write lost to another one since the labels were read. */
+function isLabelConflict(error: unknown): boolean {
+  return (
+    isConflictError(error) &&
+    (error as { code?: unknown }).code === "label_conflict"
+  );
+}
+
+/** Whether the board refused a request (a 4xx) rather than failing at it. */
+function isRefusal(error: unknown): boolean {
+  const status =
+    typeof error === "object" && error !== null && "status" in error
+      ? error.status
+      : null;
+  return typeof status === "number" && status >= 400 && status < 500;
+}
+
 function extractFieldOptionName(
   value: { id?: string; name?: string } | string | null | undefined,
 ): string | null {
@@ -1296,8 +1315,8 @@ export function createGitHubProjectsWebhookHandler(
       });
     }
 
-    const taskRoot = await lookupBoardwalkTask(options, payload);
-    if (taskRoot === null) {
+    const found = await lookupBoardwalkTask(options, payload);
+    if (found === null) {
       return jsonResponse({
         ok: true,
         ignored: true,
@@ -1317,10 +1336,14 @@ export function createGitHubProjectsWebhookHandler(
       Number.isFinite(Date.parse(item.updated_at))
         ? item.updated_at
         : null;
-    if (updatedAt !== null) {
-      const applied = Date.parse(
-        taskRoot.labels[PROJECT_ITEM_UPDATED_LABEL] ?? "",
-      );
+    // The mark is claimed before the task moves, and only while it is still the
+    // one read here: a newer webhook that gets in between wins, and this one
+    // reads the task again and finds itself stale.
+    let taskRoot = found;
+    let marked = false;
+    for (let run = 1; updatedAt !== null && !marked; run++) {
+      const held = taskRoot.labels[PROJECT_ITEM_UPDATED_LABEL];
+      const applied = Date.parse(held ?? "");
       const incoming = Date.parse(updatedAt);
       const repeat =
         incoming === applied &&
@@ -1335,6 +1358,22 @@ export function createGitHubProjectsWebhookHandler(
           taskId: taskRoot.id,
         });
       }
+      try {
+        await options.board.label(taskRoot.id, {
+          set: { [PROJECT_ITEM_UPDATED_LABEL]: updatedAt },
+          if: { [PROJECT_ITEM_UPDATED_LABEL]: held ?? null },
+        });
+        marked = true;
+      } catch (error) {
+        if (isLabelConflict(error) && run < MARK_RUNS_MAX) {
+          taskRoot = (await options.board.thread(taskRoot.id)).message;
+          continue;
+        }
+        // A mark the board refuses (a task already at its label cap, say) must
+        // not cost the task its move; webhooks for it then apply unordered.
+        if (isLabelConflict(error) || !isRefusal(error)) throw error;
+        break;
+      }
     }
 
     const { transition, note } = await applyTaskStateTransition(
@@ -1347,6 +1386,7 @@ export function createGitHubProjectsWebhookHandler(
 
     const statusAlreadySynced =
       statusLabel === null || taskRoot.labels[statusLabel] === toStatus;
+    let overtaken = false;
     const isNoOpEcho = transition === "none" && statusAlreadySynced;
 
     if (
@@ -1354,30 +1394,36 @@ export function createGitHubProjectsWebhookHandler(
       statusLabel !== null &&
       taskRoot.labels[statusLabel] !== toStatus
     ) {
-      await options.board.label(taskRoot.id, {
-        set: { [statusLabel]: toStatus },
-      });
-    }
-    // The applied-webhook mark is written on its own, and an echo that changes
-    // nothing still advances it. A mark the board refuses (a task already at
-    // its label cap, say) leaves the applied transition standing; later
-    // webhooks for the task then apply unordered.
-    if (
-      updatedAt !== null &&
-      taskRoot.labels[PROJECT_ITEM_UPDATED_LABEL] !== updatedAt
-    ) {
       try {
         await options.board.label(taskRoot.id, {
-          set: { [PROJECT_ITEM_UPDATED_LABEL]: updatedAt },
+          set: { [statusLabel]: toStatus },
+          ...(marked && updatedAt !== null
+            ? { if: { [PROJECT_ITEM_UPDATED_LABEL]: updatedAt } }
+            : {}),
         });
       } catch (error) {
-        const status =
-          typeof error === "object" && error !== null && "status" in error
-            ? error.status
-            : null;
-        if (typeof status !== "number" || status < 400 || status >= 500) {
-          throw error;
-        }
+        if (!marked || !isLabelConflict(error)) throw error;
+        overtaken = true;
+      }
+    }
+    // A newer webhook landed while this one was moving the task. Its status is
+    // the one that stands, so the task is moved on to it. A cancellation that
+    // was already on its way can't be taken back.
+    if (overtaken && statusLabel !== null) {
+      const current = (await options.board.thread(taskRoot.id)).message;
+      const status = current.labels[statusLabel];
+      const state =
+        status === undefined
+          ? null
+          : projectStatusToTaskState(status, options.statusMapping);
+      if (status !== undefined && state !== null) {
+        await applyTaskStateTransition(
+          options.board,
+          current,
+          state,
+          status,
+          undefined,
+        );
       }
     }
 
