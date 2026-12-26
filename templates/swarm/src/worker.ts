@@ -1343,88 +1343,99 @@ export function createSwarmWorker(options: SwarmWorkerOptions = {}): {
     for (const run of runs) {
       if (run.status !== "running") continue;
       summary.checkedRuns += 1;
-
-      const runTasks = await listAllTasks(client, {
-        channel: run.channel,
-        state: "all",
-      });
-      const openTasks = runTasks.filter(isUnsettledTask);
-
-      // 1. Complete runs whose tasks have all settled.
-      if (runTasks.length > 0 && openTasks.length === 0) {
-        const counts = countTasks(runTasks);
-        const finalStatus = counts.failed > 0 ? "failed" : "completed";
-        if (!(await endRunningRun(client, run.threadId, finalStatus))) continue;
-        await client.reply(run.threadId, {
-          text: `Run ${run.slug} ${finalStatus}: ${counts.completed} completed, ${counts.failed} failed, ${counts.canceled} canceled.`,
+      // One run's failure (a cancel the board refuses, a reply that errors)
+      // must not end the pass for the runs after it: it is tried again on the
+      // next scheduled pass.
+      try {
+        const runTasks = await listAllTasks(client, {
+          channel: run.channel,
+          state: "all",
         });
-        summary.completedRuns.push(run.slug);
-        continue;
-      }
+        const openTasks = runTasks.filter(isUnsettledTask);
 
-      // 2. Enforce time limits on active runs and notify push/sandbox runner to tear down.
-      if (run.timeLimitMinutes !== null && run.timeLimitMinutes > 0) {
-        const startedMs = Date.parse(run.createdAt);
-        if (
-          Number.isFinite(startedMs) &&
-          nowMs - startedMs >= run.timeLimitMinutes * 60_000
-        ) {
-          let canceledTasks = 0;
-          for (const task of openTasks) {
-            try {
-              await client.tasks.cancel(
-                task.message.id,
-                "run time limit reached",
-              );
-              canceledTasks += 1;
-            } catch (error) {
-              if (!isConflictError(error)) {
-                throw error;
-              }
-            }
-          }
-          if (!(await endRunningRun(client, run.threadId, "timed_out"))) {
+        // 1. Complete runs whose tasks have all settled.
+        if (runTasks.length > 0 && openTasks.length === 0) {
+          const counts = countTasks(runTasks);
+          const finalStatus = counts.failed > 0 ? "failed" : "completed";
+          if (!(await endRunningRun(client, run.threadId, finalStatus)))
             continue;
-          }
           await client.reply(run.threadId, {
-            text: `Run ${run.slug} timed out after ${run.timeLimitMinutes} minutes; canceled ${canceledTasks} open tasks.`,
+            text: `Run ${run.slug} ${finalStatus}: ${counts.completed} completed, ${counts.failed} failed, ${counts.canceled} canceled.`,
           });
-          await dispatchToRunner(
-            env,
-            "run.stopped",
-            {
-              slug: run.slug,
-              channel: run.channel,
-              reason: "run time limit reached",
-              canceledTasks,
-            },
-            { fetchFn, now },
-          ).catch(() => {});
-          summary.timedOutRuns.push(run.slug);
+          summary.completedRuns.push(run.slug);
           continue;
         }
-      }
 
-      // 3. Wake push/sandbox runners when ready tasks are waiting.
-      if (run.tasks.ready > 0) {
-        const runner = resolveRunnerConfig(env);
-        if (runner.kind === "sandbox" || runner.mode === "push") {
-          const result = await dispatchToRunner(
-            env,
-            "run.reconcile",
-            {
-              slug: run.slug,
-              channel: run.channel,
-              boardUrl: publicBoardUrl,
-              readyTasks: run.tasks.ready,
-              agents: run.agents,
-            },
-            { fetchFn, now },
-          ).catch(() => null);
-          if (result?.dispatched) {
-            summary.dispatchedRuns.push(run.slug);
+        // 2. Enforce time limits on active runs and notify push/sandbox runner to tear down.
+        if (run.timeLimitMinutes !== null && run.timeLimitMinutes > 0) {
+          const startedMs = Date.parse(run.createdAt);
+          if (
+            Number.isFinite(startedMs) &&
+            nowMs - startedMs >= run.timeLimitMinutes * 60_000
+          ) {
+            let canceledTasks = 0;
+            for (const task of openTasks) {
+              try {
+                await client.tasks.cancel(
+                  task.message.id,
+                  "run time limit reached",
+                );
+                canceledTasks += 1;
+              } catch (error) {
+                if (!isConflictError(error)) {
+                  throw error;
+                }
+              }
+            }
+            if (!(await endRunningRun(client, run.threadId, "timed_out"))) {
+              continue;
+            }
+            await client.reply(run.threadId, {
+              text: `Run ${run.slug} timed out after ${run.timeLimitMinutes} minutes; canceled ${canceledTasks} open tasks.`,
+            });
+            await dispatchToRunner(
+              env,
+              "run.stopped",
+              {
+                slug: run.slug,
+                channel: run.channel,
+                reason: "run time limit reached",
+                canceledTasks,
+              },
+              { fetchFn, now },
+            ).catch(() => {});
+            summary.timedOutRuns.push(run.slug);
+            continue;
           }
         }
+
+        // 3. Wake push/sandbox runners when ready tasks are waiting.
+        if (run.tasks.ready > 0) {
+          const runner = resolveRunnerConfig(env);
+          if (runner.kind === "sandbox" || runner.mode === "push") {
+            const result = await dispatchToRunner(
+              env,
+              "run.reconcile",
+              {
+                slug: run.slug,
+                channel: run.channel,
+                boardUrl: publicBoardUrl,
+                readyTasks: run.tasks.ready,
+                agents: run.agents,
+              },
+              { fetchFn, now },
+            ).catch(() => null);
+            if (result?.dispatched) {
+              summary.dispatchedRuns.push(run.slug);
+            }
+          }
+        }
+      } catch (error) {
+        console.error(
+          `boardwalk-swarm: reconciling run ${run.slug} failed and will be retried: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
       }
     }
 

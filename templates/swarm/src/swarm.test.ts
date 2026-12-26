@@ -599,6 +599,89 @@ describe("@boardwalk/template-swarm", () => {
     }
   });
 
+  test("scheduled reconciler keeps reconciling other runs when one run's cancel fails, and retries it next pass", async () => {
+    const cluster = createInProcessCluster();
+    const errors: unknown[][] = [];
+    const realError = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args);
+    };
+    try {
+      let currentTime = 1_750_000_000_000;
+      const upstream = createBoardWorker({
+        transportFor: cluster.transportFor,
+      });
+      const upstreamEnv: BoardWorkerEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "remote-secret",
+        BOARD_URL: "https://remote-board.example",
+      };
+      let failCancels = 1;
+      const swarm = createSwarmWorker({
+        now: () => currentTime,
+        fetch: async (input, init) => {
+          const req =
+            input instanceof Request ? input : new Request(input, init);
+          if (failCancels > 0 && /\/tasks\/[^/]+\/cancel$/.test(req.url)) {
+            failCancels -= 1;
+            return Response.json(
+              { error: { code: "internal", message: "cancel blew up" } },
+              { status: 500 },
+            );
+          }
+          return upstream.fetch(req, upstreamEnv);
+        },
+      });
+      const env: SwarmEnv = {
+        BOARD_URL: "https://remote-board.example",
+        BOARD_TOKEN: "remote-secret",
+        RUNNER_KIND: "local",
+        RUNNER_MODE: "pull",
+      };
+      const slugs: string[] = [];
+      for (const repo of ["acme/one", "acme/two"]) {
+        const res = await swarm.fetch(
+          new Request("https://swarm.example/api/runs", {
+            method: "POST",
+            headers: {
+              authorization: "Bearer remote-secret",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              repo,
+              goal: "time out",
+              scenario: "pipeline",
+              timeLimitMinutes: 10,
+            }),
+          }),
+          env,
+        );
+        expect(res.status).toBe(201);
+        slugs.push(((await res.json()) as { run: { slug: string } }).run.slug);
+      }
+
+      currentTime += 15 * 60_000;
+      const first = await swarm.scheduled(
+        { cron: "*/5 * * * *", scheduledTime: currentTime },
+        env,
+      );
+      expect(first.checkedRuns).toBe(2);
+      expect(first.timedOutRuns).toHaveLength(1);
+
+      const second = await swarm.scheduled(
+        { cron: "*/5 * * * *", scheduledTime: currentTime },
+        env,
+      );
+      expect(second.timedOutRuns).toHaveLength(1);
+      expect([...first.timedOutRuns, ...second.timedOutRuns].sort()).toEqual(
+        [...slugs].sort(),
+      );
+    } finally {
+      console.error = realError;
+      cluster.closeAll();
+    }
+  });
+
   test("enforces verified-principal CSRF on /board/* and /api/* even with spoofed Bearer header, and rejects oversized bodies", async () => {
     const cluster = createInProcessCluster();
     try {
