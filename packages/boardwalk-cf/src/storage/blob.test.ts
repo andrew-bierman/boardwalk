@@ -161,6 +161,18 @@ describe("MemoryBlobStore", () => {
     });
     await expect(readAllBytes(stream, 15)).rejects.toThrow(/exceeds 15 bytes/);
   });
+
+  test("readAllBytes reports the ceiling even when the stream fails to cancel", async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(10));
+      },
+      cancel() {
+        throw new Error("connection lost");
+      },
+    });
+    await expect(readAllBytes(stream, 15)).rejects.toThrow(/exceeds 15 bytes/);
+  });
 });
 
 describe("R2BlobStore", () => {

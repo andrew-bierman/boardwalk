@@ -168,7 +168,7 @@ export async function readAllBytes(
       if (value === undefined) continue;
       total += value.byteLength;
       if (maxBytes !== undefined && total > maxBytes) {
-        await reader.cancel();
+        await reader.cancel().catch(() => {});
         throw new BlobSizeError(`blob exceeds ${maxBytes} bytes`);
       }
       chunks.push(value);
