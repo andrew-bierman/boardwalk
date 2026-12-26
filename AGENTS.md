@@ -37,7 +37,7 @@ bun run verify-package                                       # verify publishabl
 
 - DO SQLite caps a value at 8 MB; the per-DO database caps at 10 GB paid / 1 GB free — writes fail with `SQLITE_FULL` at the ceiling (reads and deletes keep working).
 - `ctx.storage.transactionSync` callbacks are synchronous-only; cursors must be consumed before the next `await`; input/output gates serialize concurrent access.
-- `ctx.waitUntil` gives ~30 seconds after the response — never the transport for anything longer; that is what alarms are for (v1 uses none).
+- `ctx.waitUntil` gives ~30 seconds after the response — never the transport for anything longer; that is what alarms are for (schedules run on them).
 - Bun must shell out to the `wrangler` CLI; never import `getPlatformProxy` from Bun (known hang).
 
 ## CI bleed
