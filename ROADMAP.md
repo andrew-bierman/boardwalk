@@ -29,7 +29,7 @@
 - [x] **`@vercel/board@0.87.1` conformance with 0 failures (134 passed, 5 skipped)** locally and live on `workerd`.
 - [x] **CI gates enforced**: Format, lint (`--max-warnings=0`), build, typecheck, unit/integration tests, conformance, live `workerd` receipt, Wrangler dry-run bundles, and package verification.
 - [x] **Monorepo, flagship app, standalone templates, and Claude Code plugin/skill** shipped.
-- [ ] **Deploy flagship instance & cut `v0.1.0`**: Provision D1/R2 + `wrangler deploy` (`apps/boardwalk`) and push `v0.1.0` once `NPM_TOKEN` is configured per [`docs/RELEASING.md`](./docs/RELEASING.md).
+- [ ] **Deploy flagship instance & publish to npm**: Provision D1/R2 + `wrangler deploy` (`apps/boardwalk`) and run the `release` workflow on a version tag once `NPM_TOKEN` is configured per [`docs/RELEASING.md`](./docs/RELEASING.md).
 
 ## 3. Future (0.2.x+)
 

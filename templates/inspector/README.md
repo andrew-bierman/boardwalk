@@ -12,7 +12,7 @@ A standalone Cloudflare Worker serving `@vercel/board`'s prebuilt Inspector UI o
 ## Quick deploy ☀️
 
 > [!NOTE]
-> When copying this template outside the monorepo, replace `"boardwalk-cf": "workspace:*"` in `package.json` with `"boardwalk-cf": "^0.1.0"`.
+> When copying this template outside the monorepo, replace `"boardwalk-cf": "workspace:*"` in `package.json` with the latest published version, such as `"boardwalk-cf": "^X.Y.Z"` (`npm view boardwalk-cf version`).
 
 1. **Install dependencies and stage Inspector assets:**
 

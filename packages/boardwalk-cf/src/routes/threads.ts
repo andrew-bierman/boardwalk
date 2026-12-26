@@ -57,9 +57,7 @@ import {
 import type { AuthorBlob, LabelRefusal, StoreRefusal } from "../model/types.ts";
 import type { Tx } from "../store/commit.ts";
 import type { BoardStore, LimitRefusal } from "../store/store.ts";
-
-/** The backend's own version, as discovery answers it. */
-const VERSION = "0.1.0";
+import manifest from "../../package.json" with { type: "json" };
 
 /** Where a board reached in-process answers as its URL when nothing else says. */
 const IN_PROCESS_URL = "http://in-process.board";
@@ -482,11 +480,11 @@ export function createThreadsRoutes(
   };
 
   return {
-    /** Where the board is: its version, a URL, and what it syncs. */
+    /** Where the board is: this package's version, a URL, and what it syncs. */
     async discovery(): Promise<Discovery> {
       const board = binding();
       return {
-        version: VERSION,
+        version: manifest.version,
         url: IN_PROCESS_URL,
         audience: IN_PROCESS_URL,
         team_id: null,

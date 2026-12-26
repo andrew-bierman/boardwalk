@@ -1,0 +1,19 @@
+name: version
+
+# Pull requests: fail when a version was edited by hand.
+# Merges to main: tag the next version, worked out from the merged commits. Nothing is published.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    permissions:
+      contents: write # push the tag
+      actions: write # asked for by the shared workflow, to start follow-ups; none are configured here
+    uses: andrew-bierman/.github/.github/workflows/version.yml@main

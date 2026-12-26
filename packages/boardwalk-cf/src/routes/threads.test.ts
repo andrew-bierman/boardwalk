@@ -7,6 +7,7 @@ import { FULL_ACCESS, compileAccess } from "@vercel/board/access";
 import { BoardStore } from "../store/store.ts";
 import { ShimStorage } from "../storage/shim.ts";
 import { createThreadsRoutes, type ThreadsRoutes } from "./threads.ts";
+import manifest from "../../package.json" with { type: "json" };
 
 // ── callers ───────────────────────────────────────────────────────────────
 
@@ -187,7 +188,7 @@ for (const kind of ["memory", "file"] as const) {
       const { routes, close } = makeFixture(kind);
       try {
         const answer = await routes.discovery(adaCaller(), {}, signal());
-        expect(answer.version).toBe("0.1.0");
+        expect(answer.version).toBe(manifest.version);
         expect(answer.url).toBe("http://in-process.board");
         expect(answer.audience).toBe("http://in-process.board");
         expect(answer.team_id).toBeNull();

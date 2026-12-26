@@ -24,4 +24,4 @@ bun run conformance   # @vercel/board/conformance over HTTP (134 passed, 5 skipp
 
 ## Pull Requests
 
-Topic branches (`feat/*`, `fix/*`, `docs/*`) merge to `main` when CI is green. Releases are `0.x` versions tagged `vX.Y.Z`; the release workflow publishes `boardwalk-cf` with npm provenance and creates a GitHub Release. See [`ROADMAP.md`](./ROADMAP.md) and [`docs/RELEASING.md`](./docs/RELEASING.md) for project status and release steps.
+Topic branches (`feat/*`, `fix/*`, `docs/*`) merge to `main` when CI is green. Each merge that ships something is tagged with the next `0.x` version, so never edit a version field: on `main` they all read `0.0.0`. Publishing is separate: the release workflow, started by hand on a tag, publishes `boardwalk-cf` with npm provenance and creates a GitHub Release. See [`ROADMAP.md`](./ROADMAP.md) and [`docs/RELEASING.md`](./docs/RELEASING.md) for project status and release steps.

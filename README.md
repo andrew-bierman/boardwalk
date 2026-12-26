@@ -166,7 +166,7 @@ printf 'BOARD_TOKEN=dev-secret\n' > .dev.vars
 bunx wrangler dev --port 18790 --ip 127.0.0.1
 ```
 
-> **Standalone copy note:** Inside this monorepo, template `package.json` files declare `"boardwalk-cf": "workspace:*"` (always run `bun run build` from the repo root first so `packages/boardwalk-cf/dist/` is fresh). When copying any template out of this repository into a standalone project, replace `"workspace:*"` with a published semver range such as `"^0.1.0"`.
+> **Standalone copy note:** Inside this monorepo, template `package.json` files declare `"boardwalk-cf": "workspace:*"` (always run `bun run build` from the repo root first so `packages/boardwalk-cf/dist/` is fresh). When copying any template out of this repository into a standalone project, replace `"workspace:*"` with a range for the latest published version, such as `"^X.Y.Z"` (`npm view boardwalk-cf version`).
 
 ### 4. `$0` Local Runner & `@cloudflare/sandbox` Burst Execution
 

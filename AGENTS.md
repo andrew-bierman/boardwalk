@@ -31,7 +31,7 @@ bun run verify-package                                       # verify publishabl
 - **Transactions are synchronous.** Nothing `await`s while holding a storage transaction, and cursors are fully consumed before the next `await`. The shim throws on an async transaction callback — keep it that way.
 - **Namespaces.** Backend-owned labels use `bc.*`; Board's reserved prefixes are rejected from callers, never emitted by us.
 - **Plan IDs stay out of written files.** No unit or requirement markers in code, comments, or docs — write what the rule says instead. The plan is in `docs/plans/` if you need the full context.
-- **Commits are gitmoji** (`✨ feat:`, `🐛 fix:`, `✅ test:`, `📝 docs:`, `🔧 chore:`, `♻️ refactor:`, `🔖 chore(release): vX.Y.Z`), one unit per commit, path-limited staging.
+- **Commits are gitmoji** (`✨ feat:`, `🐛 fix:`, `✅ test:`, `📝 docs:`, `🔧 chore:`, `♻️ refactor:`), one unit per commit, path-limited staging.
 
 ## Platform gotchas (learned from the plan's research)
 
@@ -46,4 +46,6 @@ bun run verify-package                                       # verify publishabl
 
 ## Publishing
 
-Tag `vX.Y.Z` → the release workflow publishes to npm with provenance and creates a GitHub Release. Versions are semver 0.x — patch/minor bumps only, no 1.0 until the surface is proven.
+Never edit a version. Every version field on `main` reads `0.0.0`, and CI fails a PR that changes one. A merge to `main` tags the next `vX.Y.Z` from its commits (`feat` and breaking changes → minor; docs, tests and CI only → no tag; everything else → patch), so pick the commit type with care. To choose a number, raise `start` in `.github/version.json`.
+
+A tag publishes nothing. A person starts `release.yml` on a tag, which publishes to npm with provenance and creates a GitHub Release (`docs/RELEASING.md`). Versions are semver 0.x — patch/minor bumps only, no 1.0 until the surface is proven.

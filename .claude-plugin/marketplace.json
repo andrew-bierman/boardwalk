@@ -4,14 +4,12 @@
     "name": "Andrew Bierman"
   },
   "metadata": {
-    "description": "Boardwalk plugin marketplace for Claude Code — operate Vercel Board instances running on Cloudflare Workers, SQLite Durable Objects, D1, R2, and Cloudflare Access.",
-    "version": "0.1.0"
+    "description": "Boardwalk plugin marketplace for Claude Code — operate Vercel Board instances running on Cloudflare Workers, SQLite Durable Objects, D1, R2, and Cloudflare Access."
   },
   "plugins": [
     {
       "name": "boardwalk",
       "description": "Use Vercel Board (`vb`) against Boardwalk on Cloudflare Workers, Durable Objects, D1, R2, and Cloudflare Access — including multi-board routing, `/admin/*` ops, GitHub Projects v2 sync, and local/$0 or `@cloudflare/sandbox` agent runners.",
-      "version": "0.1.0",
       "author": {
         "name": "Andrew Bierman"
       },
