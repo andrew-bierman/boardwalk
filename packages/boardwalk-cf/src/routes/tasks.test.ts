@@ -947,6 +947,51 @@ for (const kind of ["memory", "file"] as const) {
       }
     });
 
+    test("retrying a claimed create with its own token answers the claim it holds", async () => {
+      const fixture = makeFixture(kind);
+      const { routes, caller } = fixture;
+      try {
+        const input = {
+          channel: "dev",
+          text: "made and claimed in one write",
+          id: "create-claimed",
+          claim: true,
+          token: "a".repeat(43),
+        };
+        const made = await routes.createTask(caller, input, signal());
+        const claim = made.claim;
+        if (claim === undefined) throw new Error("the create took no claim");
+
+        // The first answer was lost: the retry is all the caller has.
+        const again = await routes.createTask(caller, input, signal());
+        expect(again.task.id).toBe(made.task.id);
+        expect(again.claim).toEqual(claim);
+
+        // Without the token that took it, a retry says nothing of a claim.
+        for (const token of [undefined, "b".repeat(43)]) {
+          const other = await routes.createTask(
+            caller,
+            { ...input, token },
+            signal(),
+          );
+          expect(other.task.id).toBe(made.task.id);
+          expect(other.claim).toBeUndefined();
+        }
+
+        // Once the claim is over, a retry doesn't take the task again.
+        await routes.releaseTask(
+          caller,
+          { id: made.task.id, epoch: claim.epoch, token: claim.token },
+          signal(),
+        );
+        const after = await routes.createTask(caller, input, signal());
+        expect(after.claim).toBeUndefined();
+        expect(after.task.task?.state).toBe("ready");
+      } finally {
+        fixture.close();
+      }
+    });
+
     test("retrying a batch that names one need twice answers the same tasks", async () => {
       const fixture = makeFixture(kind);
       const { routes, caller } = fixture;

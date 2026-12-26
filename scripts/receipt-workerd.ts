@@ -828,6 +828,9 @@ const run = async (): Promise<void> => {
               headers.set(name, value);
             }
           }
+          // fetch decodes a compressed answer but leaves its content-encoding
+          // on, so handing it back would have the client decode it twice.
+          headers.set("accept-encoding", "identity");
           const upstreamUrl = `${base}/boards/conformance-e2e${targetPath}${parsed.search}`;
           const hasBody = request.method !== "GET" && request.method !== "HEAD";
           const body = hasBody ? await request.arrayBuffer() : undefined;

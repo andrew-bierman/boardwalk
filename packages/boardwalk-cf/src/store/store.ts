@@ -153,11 +153,15 @@ export interface ClaimTaskInput {
   token: string;
   actor: string;
   leaseSeconds: number;
+  /** Who claims it, as the event's payload names them. */
+  by?: AuthorBlob["by"];
 }
 
 export interface FencedTaskInput {
   epoch: number;
   token: string;
+  /** Who writes with the claim, as the event's payload names them. */
+  by?: AuthorBlob["by"];
 }
 
 export interface RenewTaskInput extends FencedTaskInput {
@@ -177,6 +181,8 @@ export interface BlockTaskInput {
   reason: string;
   /** The holder, when a claim's write blocks it. */
   actor?: string;
+  /** Who blocks it, as the event's payload names them. */
+  by?: AuthorBlob["by"];
 }
 
 export interface ThreadSummary {
@@ -368,6 +374,13 @@ function scrubJournalPayloadForMessage(
   return changed ? JSON.stringify(scrubbed) : null;
 }
 
+/** The payload's `by`, for a write whose caller says who did it. */
+function byOfWrite(
+  by: AuthorBlob["by"] | undefined,
+): Record<string, JsonValue> {
+  return by === undefined ? {} : { by };
+}
+
 /** The author a label or reaction write carries: the caller's identity when given. */
 function authorOfWrite(
   actor: string,
@@ -545,6 +558,10 @@ export class BoardStore {
       revision?: number;
       actor: string;
       principal?: string;
+      /** Who edits it, as the event's payload names them. */
+      by?: AuthorBlob["by"];
+      /** The sync key the edit came from, or null for one made on the board. */
+      from?: string | null;
     },
   ): StoreResult<MessageView> {
     const numeric = parseMessageRef(id);
@@ -579,6 +596,8 @@ export class BoardStore {
           tx.journal("message.edited", input.actor, {
             id: numeric,
             text: input.text,
+            ...byOfWrite(input.by),
+            from: input.from ?? null,
           });
           const taskRow = this.taskRow(tx.rows, numeric);
           if (taskRow) {
@@ -615,6 +634,7 @@ export class BoardStore {
                 kind: "edited",
                 reason,
                 state: "blocked",
+                ...byOfWrite(input.by),
               });
             }
           }
@@ -1026,6 +1046,7 @@ export class BoardStore {
             state: initialState,
             needs,
             for: input.for ?? null,
+            by: input.author.by,
             ...(claim ? { epoch, until } : {}),
           });
           if (needs.length > 0 && needsMet)
@@ -1229,6 +1250,7 @@ export class BoardStore {
               state: initialState,
               needs,
               for: item.for ?? null,
+              by: input.author.by,
             });
             if (needs.length > 0 && needsMet) {
               tx.journal("task.ready", null, {
@@ -1336,6 +1358,7 @@ export class BoardStore {
             state: initialState,
             needs,
             for: forWho,
+            by: adoptBy,
           });
           if (needs.length > 0 && needsMet) {
             tx.journal("task.ready", null, {
@@ -1419,6 +1442,7 @@ export class BoardStore {
             epoch,
             until,
             state: "claimed",
+            ...byOfWrite(input.by),
           });
           const message = this.readIn(tx, numeric);
           if (!message.ok) return message;
@@ -1432,6 +1456,15 @@ export class BoardStore {
         },
       }),
     );
+  }
+
+  /** The task's live claim, when `token` is the one that holds it. */
+  liveClaim(id: string, token: string): TaskClaim | null {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return null;
+    const row = this.taskRow(this.reader(), numeric);
+    if (!row || !this.holdsLiveToken(row, token)) return null;
+    return { epoch: Number(row.epoch), token, until: String(row.claim_until) };
   }
 
   renewTask(
@@ -1462,6 +1495,7 @@ export class BoardStore {
             epoch: input.epoch,
             until,
             state: "claimed",
+            ...byOfWrite(input.by),
           });
           const message = this.readIn(tx, numeric);
           if (!message.ok) return message;
@@ -1496,7 +1530,9 @@ export class BoardStore {
           this.bumpTaskLabel(tx, numeric, state);
           tx.journal("task.released", this.holderOf(row), {
             id: numeric,
+            epoch: input.epoch,
             state,
+            ...byOfWrite(input.by),
           });
           return this.readIn(tx, numeric);
         },
@@ -1529,8 +1565,10 @@ export class BoardStore {
           this.bumpTaskLabel(tx, numeric, "completed");
           tx.journal("task.completed", this.holderOf(row), {
             id: numeric,
+            epoch: input.epoch,
             result: input.result ?? null,
             state: "completed",
+            ...byOfWrite(input.by),
           });
           this.readyWaiters(tx, numeric);
           return this.readIn(tx, numeric);
@@ -1564,8 +1602,10 @@ export class BoardStore {
           this.bumpTaskLabel(tx, numeric, "failed");
           tx.journal("task.failed", this.holderOf(row), {
             id: numeric,
+            epoch: input.epoch,
             reason: input.reason,
             state: "failed",
+            ...byOfWrite(input.by),
           });
           return this.readIn(tx, numeric);
         },
@@ -1603,6 +1643,7 @@ export class BoardStore {
             kind: input.kind ?? null,
             reason: input.reason,
             state: "blocked",
+            ...byOfWrite(input.by),
           });
           return this.readIn(tx, numeric);
         },
@@ -1612,7 +1653,7 @@ export class BoardStore {
 
   unblockTask(
     id: string,
-    input?: { actor?: string | null },
+    input?: { actor?: string | null; by?: AuthorBlob["by"] },
   ): StoreResult<MessageView> {
     const numeric = parseMessageRef(id);
     if (numeric === null) return refused(NOT_FOUND);
@@ -1647,6 +1688,7 @@ export class BoardStore {
           tx.journal("task.unblocked", input?.actor ?? null, {
             id: numeric,
             state: hasNeeds && state === "ready" ? "waiting" : state,
+            ...byOfWrite(input?.by),
           });
           if (hasNeeds && state === "ready")
             tx.journal("task.ready", null, {
@@ -1660,7 +1702,10 @@ export class BoardStore {
     );
   }
 
-  reopenTask(id: string): StoreResult<MessageView> {
+  reopenTask(
+    id: string,
+    input?: { by?: AuthorBlob["by"] },
+  ): StoreResult<MessageView> {
     const numeric = parseMessageRef(id);
     if (numeric === null) return refused(NOT_FOUND);
     return this.map(
@@ -1684,7 +1729,11 @@ export class BoardStore {
             numeric,
           );
           this.bumpTaskLabel(tx, numeric, state);
-          tx.journal("task.reopened", null, { id: numeric, state });
+          tx.journal("task.reopened", input?.by?.actor ?? null, {
+            id: numeric,
+            state,
+            ...byOfWrite(input?.by),
+          });
           return this.readIn(tx, numeric);
         },
       }),
@@ -1859,7 +1908,10 @@ export class BoardStore {
     );
   }
 
-  cancelTask(id: string, input: { reason: string }): StoreResult<MessageView> {
+  cancelTask(
+    id: string,
+    input: { reason: string; by?: AuthorBlob["by"] },
+  ): StoreResult<MessageView> {
     const numeric = parseMessageRef(id);
     if (numeric === null) return refused(NOT_FOUND);
     return this.map(
@@ -1886,10 +1938,11 @@ export class BoardStore {
             numeric,
           );
           this.bumpTaskLabel(tx, numeric, "canceled");
-          tx.journal("task.canceled", null, {
+          tx.journal("task.canceled", input.by?.actor ?? null, {
             id: numeric,
             reason: input.reason,
             state: "canceled",
+            ...byOfWrite(input.by),
           });
           return this.readIn(tx, numeric);
         },

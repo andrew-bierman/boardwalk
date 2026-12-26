@@ -490,10 +490,11 @@ export async function handleFactoryRequest(
         return appJsonError(400, "invalid_request", "invalid channel path");
       }
 
-      const role =
+      const namedRole =
         typeof body.role === "string" && body.role.trim().length > 0
           ? body.role.trim()
-          : "work";
+          : null;
+      let role = namedRole ?? "work";
       if (!ROLE_PATTERN.test(role)) {
         return appJsonError(400, "invalid_request", "invalid role name");
       }
@@ -562,6 +563,19 @@ export async function handleFactoryRequest(
         if (prompt.length === 0) {
           prompt = thread.message.text.slice(0, MAX_PROMPT_LENGTH);
         }
+        // A task keeps the role it has unless this dispatch names one.
+        const heldRole = thread.message.labels["factory.role"];
+        if (
+          namedRole === null &&
+          heldRole !== undefined &&
+          ROLE_PATTERN.test(heldRole)
+        ) {
+          role = heldRole;
+        }
+        // A pull runner claims the task itself: its labels are all it knows.
+        await ctx.board.label(taskId, {
+          set: { "factory.repo": repo, "factory.role": role },
+        });
       } else if (threadId !== null) {
         const promoted = await ctx.board.tasks.create({ re: threadId });
         taskId = promoted.task.id;

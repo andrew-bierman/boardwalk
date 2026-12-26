@@ -207,6 +207,14 @@ const MATCHED_TYPES: ReadonlySet<string> = new Set([
 const LEASE_MS = 5 * 60 * 1000;
 /** After an error ack, a match or event waits this long before the next pull. */
 const RETRY_MS = 1000;
+/** The longest a failed match waits: each failure doubles the wait up to here. */
+const MATCH_RETRY_MAX_MS = 30_000;
+/**
+ * How many times one watcher match is handed out before the board gives up on
+ * it. One whose every run throws, or takes its runner down, would otherwise
+ * hold its thread's lane forever.
+ */
+const MATCH_ATTEMPTS_MAX = 5;
 /**
  * How many times one inbox event is handed out before the inbox gives up on
  * it. An event whose every try fails or times out would otherwise hold its
@@ -401,6 +409,8 @@ interface PendingMatch {
   lane: string;
   sync: boolean;
   lease: string | null;
+  /** The times it was handed out so far. */
+  attempt: number;
   messageId: number | null;
 }
 
@@ -819,6 +829,12 @@ export class SyncStore {
         const head = lane.head;
         // A live lease holds its lane: the next pull waits it out.
         if (head.lease !== null) continue;
+        // Every try it had failed or ran out: it is given up on, so the
+        // matches behind it in its lane can go. The next pull takes them.
+        if (head.attempt >= MATCH_ATTEMPTS_MAX) {
+          this.giveUpMatch(head, "its last lease ran out");
+          continue;
+        }
         const message =
           head.messageId === null ? null : this.reads.message(head.messageId);
         if (message === null) {
@@ -832,8 +848,9 @@ export class SyncStore {
         const thread = message.thread;
         const lease = iso(options.now + LEASE_MS);
         this.storage.sql.exec(
-          "UPDATE watcher_matches SET lease_until = ? WHERE watcher = ? AND seq = ?",
+          "UPDATE watcher_matches SET lease_until = ?, attempt = ? WHERE watcher = ? AND seq = ?",
           lease,
+          head.attempt + 1,
           head.watcher,
           head.seq,
         );
@@ -842,7 +859,7 @@ export class SyncStore {
           watcher: head.name,
           thread,
           lease,
-          attempt: 0,
+          attempt: head.attempt,
         });
       }
       return leased;
@@ -871,9 +888,19 @@ export class SyncStore {
       }
       if (found.lease !== input.lease) return "stale" as const;
       if (typeof input.error === "string") {
+        // The try was counted when it was leased: an error only schedules the
+        // next one, or ends the match when it was the last.
+        if (found.attempt >= MATCH_ATTEMPTS_MAX) {
+          this.giveUpMatch(found, input.error);
+          return "acked" as const;
+        }
+        const wait = Math.min(
+          MATCH_RETRY_MAX_MS,
+          RETRY_MS * 2 ** Math.max(0, found.attempt - 1),
+        );
         this.storage.sql.exec(
           "UPDATE watcher_matches SET lease_until = ? WHERE watcher = ? AND seq = ?",
-          new Date(now + RETRY_MS).toISOString(),
+          new Date(now + wait).toISOString(),
           found.watcher,
           found.seq,
         );
@@ -892,7 +919,7 @@ export class SyncStore {
   private pendingOf(owner: string, nowMs: number): PendingMatch[] {
     const rows = this.storage.sql
       .exec(
-        `SELECT wm.watcher, wm.seq, wm.lease_until FROM watcher_matches wm
+        `SELECT wm.watcher, wm.seq, wm.lease_until, wm.attempt FROM watcher_matches wm
          JOIN watchers w ON w.id = wm.watcher
          WHERE w.actor = ? AND wm.acked = 0 ORDER BY wm.seq`,
         owner,
@@ -932,6 +959,7 @@ export class SyncStore {
         lane: `${String(row.watcher)}\u001f${threadRef ?? ""}`,
         sync: spec.kind === "sync",
         lease: lease !== null && liveUntil(lease, nowMs) ? lease : null,
+        attempt: Number(row.attempt),
         messageId,
       });
     }
@@ -944,6 +972,20 @@ export class SyncStore {
       .exec("SELECT tail FROM watchers WHERE id = ?", watcher)
       .toArray()[0]?.tail;
     return decodeSpec(raw ?? null);
+  }
+
+  /** Ends a match whose tries are spent, and says so where an operator looks. */
+  private giveUpMatch(match: PendingMatch, error: string): void {
+    this.storage.sql.exec(
+      "UPDATE watcher_matches SET acked = 1 WHERE watcher = ? AND seq = ?",
+      match.watcher,
+      match.seq,
+    );
+    console.error("[boardwalk-cf] watch.failed", {
+      id: `${match.seq}-${match.name}`,
+      attempts: match.attempt,
+      error,
+    });
   }
 
   private dropMatch(watcher: string, seq: number): void {

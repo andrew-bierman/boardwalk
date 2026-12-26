@@ -30,8 +30,8 @@ describe("schema initialization and migrations", () => {
     try {
       initSchema(storage);
 
-      expect(SCHEMA_VERSION).toBe(5);
-      expect(schemaVersion(storage)).toBe("5");
+      expect(SCHEMA_VERSION).toBe(6);
+      expect(schemaVersion(storage)).toBe("6");
       expect(tableColumns(storage, "inbox_events")).toContain("owner");
       expect(indexColumns(storage, "inbox_events_dedupe")).toEqual([
         "owner",
@@ -69,7 +69,7 @@ describe("schema initialization and migrations", () => {
 
       initSchema(storage);
 
-      expect(schemaVersion(storage)).toBe("5");
+      expect(schemaVersion(storage)).toBe("6");
       const rows = storage.sql
         .exec("SELECT id, owner, key, dedupe FROM inbox_events")
         .toArray();
@@ -132,7 +132,7 @@ describe("schema initialization and migrations", () => {
 
       initSchema(storage);
 
-      expect(schemaVersion(storage)).toBe("5");
+      expect(schemaVersion(storage)).toBe("6");
       expect(tableColumns(storage, "inbox_events")).toContain("owner");
       expect(indexColumns(storage, "inbox_events_dedupe")).toEqual([
         "owner",
@@ -193,7 +193,7 @@ describe("schema initialization and migrations", () => {
 
       // Re-running initSchema after migration stays a safe no-op.
       initSchema(storage);
-      expect(schemaVersion(storage)).toBe("5");
+      expect(schemaVersion(storage)).toBe("6");
     } finally {
       storage.close();
     }
@@ -252,7 +252,7 @@ describe("schema initialization and migrations", () => {
         },
       });
 
-      expect(schemaVersion(storage)).toBe("5");
+      expect(schemaVersion(storage)).toBe("6");
       // Legacy row stays under owner = '' and is not visible to real principals.
       expect(sync.listInbox("", "slack", { limit: 10 })).toHaveLength(1);
       expect(sync.listInbox("prj_a", "slack", { limit: 10 })).toEqual([]);
@@ -358,7 +358,7 @@ describe("schema initialization and migrations", () => {
 
       initSchema(storage);
 
-      expect(schemaVersion(storage)).toBe("5");
+      expect(schemaVersion(storage)).toBe("6");
       expect(tableColumns(storage, "messages")).toContain("reply_to");
       expect(
         storage.sql
@@ -395,7 +395,7 @@ describe("schema initialization and migrations", () => {
 
       initSchema(storage);
 
-      expect(schemaVersion(storage)).toBe("5");
+      expect(schemaVersion(storage)).toBe("6");
       expect(
         storage.sql
           .exec(
@@ -408,6 +408,42 @@ describe("schema initialization and migrations", () => {
         { message_id: 3, data: '{"thread":"t","message":"m3"}' },
         { message_id: 4, data: "not json" },
       ]);
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("migrates a v5 database by counting the tries of the watcher matches it holds", () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      initSchema(storage);
+      storage.sql.exec("DROP TABLE watcher_matches");
+      storage.sql.exec(`
+        CREATE TABLE watcher_matches (
+          watcher TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          lease_until TEXT,
+          acked INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (watcher, seq)
+        )
+      `);
+      storage.sql.exec(
+        "INSERT INTO watcher_matches (watcher, seq, lease_until, acked, created_at) VALUES ('w', 7, NULL, 0, '2026-01-01T00:00:00.000Z')",
+      );
+      storage.sql.exec(
+        "UPDATE meta SET value = '5' WHERE key = 'schema_version'",
+      );
+
+      initSchema(storage);
+      initSchema(storage);
+
+      expect(schemaVersion(storage)).toBe("6");
+      expect(
+        storage.sql
+          .exec("SELECT watcher, seq, attempt FROM watcher_matches")
+          .toArray(),
+      ).toEqual([{ watcher: "w", seq: 7, attempt: 0 }]);
     } finally {
       storage.close();
     }

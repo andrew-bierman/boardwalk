@@ -890,6 +890,7 @@ export function createTasksRoutes(
             token: newClaimToken(input.token),
             actor: identity.actorId,
             leaseSeconds,
+            by: author.by,
           });
           if (!taken.ok) throw refusalToError(taken.refusal);
           return {
@@ -927,8 +928,10 @@ export function createTasksRoutes(
       const claiming = input.claim === true;
       if (claiming) ensureClaimPermission(identity, channel);
       ensureClientId(caller, input.id, identity.principalId);
-      // A retry of one that landed gets the task without its claim, whatever
-      // became since of what it needs.
+      // A retry of one that landed gets the task, whatever became since of
+      // what it needs. The claim it took comes with it while the token the
+      // retry names still holds it: without one, nothing says it's the same
+      // claimant, and a retry never takes the task again.
       if (input.id !== undefined) {
         const found = store.findByClient(input.id);
         if (found.ok) {
@@ -939,7 +942,12 @@ export function createTasksRoutes(
             message.task !== undefined &&
             message.channel === channel
           ) {
-            return { task: message };
+            const token = claiming ? input.token : undefined;
+            const held =
+              token === undefined ? null : store.liveClaim(message.id, token);
+            return held === null
+              ? { task: message }
+              : { task: message, claim: held };
           }
           throw conflictError(
             "duplicate_id",
@@ -998,6 +1006,7 @@ export function createTasksRoutes(
           token: newClaimToken(input.token),
           actor: identity.actorId,
           leaseSeconds,
+          by: author.by,
         });
         if (!taken.ok) throw refusalToError(taken.refusal);
         return { task: viewOf(taken.value.message), claim: taken.value.claim };
@@ -1304,6 +1313,7 @@ export function createTasksRoutes(
             token,
             actor: identity.actorId,
             leaseSeconds,
+            by: authorOf(identity, caller).by,
           });
           if (taken.ok) {
             return {
@@ -1384,6 +1394,7 @@ export function createTasksRoutes(
         token: newClaimToken(input.token),
         actor: identity.actorId,
         leaseSeconds,
+        by: authorOf(identity, caller).by,
       });
       if (!taken.ok) throw refusalToError(taken.refusal);
       return { task: viewOf(taken.value.message), claim: taken.value.claim };
@@ -1399,6 +1410,7 @@ export function createTasksRoutes(
         token: input.token,
         leaseSeconds,
         actor: identity.actorId,
+        by: authorOf(identity, caller).by,
       });
       if (!renewed.ok) throw refusalToError(renewed.refusal);
       return {
@@ -1417,6 +1429,7 @@ export function createTasksRoutes(
       const released = store.releaseTask(input.id, {
         epoch: input.epoch,
         token: input.token,
+        by: authorOf(identity, caller).by,
       });
       if (!released.ok) throw refusalToError(released.refusal);
       return { task: viewOf(released.value) };
@@ -1434,6 +1447,7 @@ export function createTasksRoutes(
         epoch: input.epoch,
         token: input.token,
         result: input.result,
+        by: authorOf(identity, caller).by,
       });
       if (!done.ok) throw refusalToError(done.refusal);
       return { task: viewOf(done.value) };
@@ -1448,6 +1462,7 @@ export function createTasksRoutes(
         epoch: input.epoch,
         token: input.token,
         reason: input.reason,
+        by: authorOf(identity, caller).by,
       });
       if (!failed.ok) throw refusalToError(failed.refusal);
       return { task: viewOf(failed.value) };
@@ -1493,6 +1508,7 @@ export function createTasksRoutes(
         kind: input.kind ?? null,
         ...(proof ? { epoch: input.epoch, token: input.token } : {}),
         actor: identity.actorId,
+        by: authorOf(identity, caller).by,
       });
       if (!blocked.ok) throw refusalToError(blocked.refusal);
       return { task: viewOf(blocked.value) };
@@ -1508,6 +1524,7 @@ export function createTasksRoutes(
       ensureTaskOwner(identity, entry.task, entry.message.channel);
       const unblocked = store.unblockTask(input.id, {
         actor: identity.actorId,
+        by: authorOf(identity, caller).by,
       });
       if (!unblocked.ok) throw refusalToError(unblocked.refusal);
       return { task: viewOf(unblocked.value) };
@@ -1521,7 +1538,9 @@ export function createTasksRoutes(
       if (entry.task.state === "completed" || entry.task.state === "canceled") {
         throw conflictError("task_finished", "the task is finished");
       }
-      const reopened = store.reopenTask(input.id);
+      const reopened = store.reopenTask(input.id, {
+        by: authorOf(identity, caller).by,
+      });
       if (!reopened.ok) throw refusalToError(reopened.refusal);
       return { task: viewOf(reopened.value) };
     },
@@ -1582,7 +1601,10 @@ export function createTasksRoutes(
       if (entry.task.state === "completed" || entry.task.state === "canceled") {
         throw conflictError("task_finished", "the task is finished");
       }
-      const canceled = store.cancelTask(input.id, { reason: input.reason });
+      const canceled = store.cancelTask(input.id, {
+        reason: input.reason,
+        by: authorOf(identity, caller).by,
+      });
       if (!canceled.ok) throw refusalToError(canceled.refusal);
       return { task: viewOf(canceled.value) };
     },
