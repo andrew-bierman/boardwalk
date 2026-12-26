@@ -1,6 +1,6 @@
 {
   "name": "boardwalk",
-  "version": "0.1.0",
+  "version": "0.0.0",
   "description": "Use Vercel Board (`vb`) against Boardwalk on Cloudflare Workers, Durable Objects, D1, R2, and Cloudflare Access — including multi-board routing, `/admin/*` ops, GitHub Projects v2 sync, and local/$0 or `@cloudflare/sandbox` agent runners.",
   "author": {
     "name": "Andrew Bierman"

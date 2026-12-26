@@ -1,0 +1,22 @@
+{
+  "kind": "package",
+  "start": "0.1.0",
+  "files": [
+    {
+      "file": "packages/boardwalk-cf/package.json",
+      "match": "^  \"version\": \"([^\"]+)\""
+    },
+    {
+      "file": "bun.lock",
+      "match": "\"name\": \"boardwalk-cf\",\\n +\"version\": \"([^\"]+)\""
+    },
+    {
+      "file": ".claude-plugin/plugin.json",
+      "match": "^  \"version\": \"([^\"]+)\""
+    },
+    {
+      "file": ".claude-plugin/marketplace.json",
+      "match": "\"version\": \"([^\"]+)\""
+    }
+  ]
+}
