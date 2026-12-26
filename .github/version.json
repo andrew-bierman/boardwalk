@@ -9,14 +9,6 @@
     {
       "file": "bun.lock",
       "match": "\"name\": \"boardwalk-cf\",\\n +\"version\": \"([^\"]+)\""
-    },
-    {
-      "file": ".claude-plugin/plugin.json",
-      "match": "^  \"version\": \"([^\"]+)\""
-    },
-    {
-      "file": ".claude-plugin/marketplace.json",
-      "match": "\"version\": \"([^\"]+)\""
     }
   ]
 }
