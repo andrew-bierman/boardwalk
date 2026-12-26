@@ -660,4 +660,102 @@ describe("deleted message redaction", () => {
       storage.close();
     }
   });
+
+  test("deleting an already-deleted legacy row scrubs its stored body and journal payloads idempotently", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const backend = createBackend({ storage });
+      const caller = ada();
+      await backend.register(
+        caller,
+        { watch: { allDev: { tail: "dev" } } },
+        signal(),
+      );
+      const posted = await backend.post(
+        caller,
+        {
+          channel: "dev",
+          text: SECRET_TEXT,
+          labels: { triage: SECRET_LABEL },
+        },
+        signal(),
+      );
+      const id = posted.message.id;
+      await backend.edit(
+        caller,
+        { id, text: `${SECRET_TEXT}_EDITED` },
+        signal(),
+      );
+      await backend.label(
+        caller,
+        { id, set: { triage: SECRET_LABEL, area: SECRET_LABEL } },
+        signal(),
+      );
+      await backend.react(caller, { id, emoji: SECRET_EMOJI }, signal());
+      const originalJournal = storedRows(storage).journal;
+
+      await backend.delete(caller, { id }, signal());
+      const afterFirstDelete = storedRows(storage);
+      const firstRevision = afterFirstDelete.messages[0]?.revision;
+      const firstJournalLength = afterFirstDelete.journal.length;
+
+      // Simulate a tombstone written before delete-time scrubbing: deleted = 1
+      // while the raw columns and journal payloads still hold the body.
+      storage.sql.exec(
+        "UPDATE messages SET text = ?, labels = ?, reactions = ? WHERE id = ?",
+        SECRET_TEXT,
+        JSON.stringify({ triage: SECRET_LABEL }),
+        JSON.stringify({ [SECRET_EMOJI]: ["agent:ada"] }),
+        Number(id),
+      );
+      for (const row of originalJournal) {
+        if (typeof row.payload !== "string") continue;
+        if (
+          !row.payload.includes(SECRET_TEXT) &&
+          !row.payload.includes(SECRET_LABEL) &&
+          !row.payload.includes(SECRET_EMOJI)
+        )
+          continue;
+        storage.sql.exec(
+          "UPDATE journal SET payload = ? WHERE seq = ?",
+          row.payload,
+          Number(row.seq),
+        );
+      }
+      const legacy = storedRows(storage);
+      expect(legacy.messages[0]?.deleted).toBe(1);
+      expect(legacy.messages[0]?.text).toBe(SECRET_TEXT);
+      expect(JSON.stringify(legacy.journal)).toContain(SECRET_TEXT);
+
+      await backend.delete(caller, { id }, signal());
+
+      const after = storedRows(storage);
+      expect(after.messages).toHaveLength(1);
+      expect(after.messages[0]).toMatchObject({
+        id: Number(id),
+        text: "",
+        labels: "{}",
+        reactions: "{}",
+        deleted: 1,
+      });
+      expect(after.messages[0]?.revision).toBe(firstRevision);
+      expect(after.journal).toHaveLength(firstJournalLength);
+      expectNoSecret(JSON.stringify(after.journal));
+
+      const view = rowToMessage(after.messages[0]!);
+      if (!view.ok) throw new Error("deleted stored row must decode");
+      expect(view.value.deleted).toBe(true);
+      expect(view.value.text).toBe("");
+      expect(view.value.labels).toEqual({});
+      expect(view.value.reactions).toEqual({});
+
+      const events = await fetchEvents(backend, "?after=0&all=1");
+      expect(events.status).toBe(200);
+      expectNoSecret(events.raw);
+      const pulled = await backend.matches(caller, { wait: 0 }, signal());
+      expectNoSecret(JSON.stringify(pulled));
+    } finally {
+      storage.close();
+    }
+  });
 });
