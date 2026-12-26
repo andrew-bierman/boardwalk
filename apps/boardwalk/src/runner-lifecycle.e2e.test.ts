@@ -472,6 +472,32 @@ describe("push daemon runs", () => {
   });
 });
 
+describe("runner mode", () => {
+  for (const value of ["Push", "poll"]) {
+    test(`RUNNER_MODE="${value}" is refused, not run as pull`, async () => {
+      const daemon = Bun.spawn(
+        ["bun", CLI_PATH, "--channel", "swarm/", "--", "true"],
+        {
+          env: {
+            ...process.env,
+            BOARD_URL: "http://127.0.0.1:9",
+            BOARD_TOKEN: TOKEN,
+            RUNNER_PUSH_SECRET: PUSH_SECRET,
+            RUNNER_MODE: value,
+          },
+          stdout: "ignore",
+          stderr: "pipe",
+        },
+      );
+      cleanups.push(() => daemon.kill("SIGKILL"));
+      expect(await within(daemon.exited, "the runner to refuse")).toBe(1);
+      expect(await new Response(daemon.stderr).text()).toContain(
+        `Invalid RUNNER_MODE value: ${value}`,
+      );
+    });
+  }
+});
+
 describe("daemon shutdown", () => {
   for (const [mode, signal] of [
     ["push", "SIGTERM"],
