@@ -133,6 +133,34 @@ describe("row to message view", () => {
     });
   });
 
+  test("a tombstone blanks content, tolerates legacy malformed columns, and keeps origin for sync", () => {
+    const origin = {
+      channel: "slk:C1",
+      thread: "slk:T1",
+      subthread: null,
+      message: "slk:M1",
+    };
+    const view = rowToMessage(
+      messageRow({
+        deleted: 1,
+        text: "gone soon",
+        labels: "{not json",
+        reactions: "not json either",
+        origin: JSON.stringify(origin),
+      }),
+    );
+    expect(view).toMatchObject({
+      ok: true,
+      value: {
+        deleted: true,
+        text: "",
+        labels: {},
+        reactions: {},
+        origin,
+      },
+    });
+  });
+
   test("a corrupt row answers not-found instead of throwing or poisoning neighbors", () => {
     for (const column of ["author", "labels", "reactions"]) {
       const broken = rowToMessage(messageRow({ [column]: "{not json" }));

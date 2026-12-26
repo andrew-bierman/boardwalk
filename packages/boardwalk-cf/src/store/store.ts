@@ -671,36 +671,12 @@ export class BoardStore {
             "UPDATE messages SET text = '', labels = '{}', reactions = '{}', deleted = 1, version = version + 1, revision = revision + 1 WHERE id = ?",
             numeric,
           );
-          tx.run("DELETE FROM messages_fts WHERE rowid = ?", numeric);
-          tx.run(
-            "DELETE FROM message_attachments WHERE message_id = ?",
-            numeric,
-          );
-          tx.run("DELETE FROM message_links WHERE message_id = ?", numeric);
-          tx.run(
-            "DELETE FROM message_link_attachments WHERE message_id = ?",
-            numeric,
-          );
-          const journalRows = tx.rows(
-            "SELECT seq, payload FROM journal WHERE payload LIKE ?",
-            `%${numeric}%`,
-          );
-          for (const journalRow of journalRows) {
-            if (typeof journalRow.payload !== "string") continue;
-            const scrubbed = scrubJournalPayloadForMessage(
-              journalRow.payload,
-              numeric,
-            );
-            if (scrubbed === null) continue;
-            tx.run(
-              "UPDATE journal SET payload = ? WHERE seq = ?",
-              scrubbed,
-              Number(journalRow.seq),
-            );
-          }
+          this.scrubDeletedMessageArtifacts(tx, numeric);
           // A deleted root takes its open task with it: nothing can claim or
           // wait on work whose instructions are gone. The label is not bumped,
-          // because the delete just cleared the message's labels.
+          // because the delete just cleared the message's labels. A finished
+          // task keeps its state, but any result or reason it had stored is
+          // deleted body too, so it is dropped from the task row as well.
           const task = this.taskRow(tx.rows, numeric);
           if (task) {
             const state = String(task.state);
@@ -710,6 +686,7 @@ export class BoardStore {
                 JSON.stringify({
                   ...this.taskRecordOf(task),
                   blocked: null,
+                  result: null,
                   reason: "deleted",
                 }),
                 numeric,
@@ -719,6 +696,17 @@ export class BoardStore {
                 reason: "deleted",
                 state: "canceled",
               });
+            } else {
+              tx.run(
+                "UPDATE task_state SET data = ? WHERE message_id = ?",
+                JSON.stringify({
+                  ...this.taskRecordOf(task),
+                  blocked: null,
+                  result: null,
+                  reason: null,
+                }),
+                numeric,
+              );
             }
           }
           tx.journal("message.deleted", input.actor, {
@@ -729,6 +717,80 @@ export class BoardStore {
         },
       }),
     );
+  }
+
+  /**
+   * Re-scrubs an already-deleted tombstone written before delete-time
+   * scrubbing existed: blanks the stored body and rewrites its journal
+   * payloads. A no-op for a clean tombstone, and never changes version,
+   * revision, or journal rows.
+   */
+  scrubDeletedMessage(id: string): StoreResult<MessageView> {
+    const numeric = parseMessageRef(id);
+    if (numeric === null) return refused(NOT_FOUND);
+    return this.map(
+      this.run({
+        claim: {
+          query: "SELECT id FROM messages WHERE id = ? AND deleted = 1",
+          args: [numeric],
+        },
+        conflict: () => NOT_FOUND,
+        apply: (tx) => {
+          tx.run(
+            "UPDATE messages SET text = '', labels = '{}', reactions = '{}' WHERE id = ?",
+            numeric,
+          );
+          this.scrubDeletedMessageArtifacts(tx, numeric);
+          const task = this.taskRow(tx.rows, numeric);
+          if (task) {
+            const state = String(task.state);
+            const record = this.taskRecordOf(task);
+            tx.run(
+              "UPDATE task_state SET data = ? WHERE message_id = ?",
+              JSON.stringify({
+                ...record,
+                blocked: null,
+                result: null,
+                reason:
+                  state === "canceled" && record.reason === "deleted"
+                    ? "deleted"
+                    : null,
+              }),
+              numeric,
+            );
+          }
+          return this.readIn(tx, numeric);
+        },
+      }),
+    );
+  }
+
+  /** Drops a deleted message's search, attachment, and journal body traces. */
+  private scrubDeletedMessageArtifacts(tx: Tx, numeric: number): void {
+    tx.run("DELETE FROM messages_fts WHERE rowid = ?", numeric);
+    tx.run("DELETE FROM message_attachments WHERE message_id = ?", numeric);
+    tx.run("DELETE FROM message_links WHERE message_id = ?", numeric);
+    tx.run(
+      "DELETE FROM message_link_attachments WHERE message_id = ?",
+      numeric,
+    );
+    const journalRows = tx.rows(
+      "SELECT seq, payload FROM journal WHERE payload LIKE ?",
+      `%${numeric}%`,
+    );
+    for (const journalRow of journalRows) {
+      if (typeof journalRow.payload !== "string") continue;
+      const scrubbed = scrubJournalPayloadForMessage(
+        journalRow.payload,
+        numeric,
+      );
+      if (scrubbed === null) continue;
+      tx.run(
+        "UPDATE journal SET payload = ? WHERE seq = ?",
+        scrubbed,
+        Number(journalRow.seq),
+      );
+    }
   }
 
   /** Replaces a non-deleted message's external link snapshots and linked file refs. */

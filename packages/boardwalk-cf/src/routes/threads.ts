@@ -1150,6 +1150,8 @@ export function createThreadsRoutes(
         if (revision !== undefined && revision !== entry.revision) {
           throw revisionConflict(entry.revision);
         }
+        const scrubbed = store.scrubDeletedMessage(input.id);
+        if (!scrubbed.ok) throw refusalToError(scrubbed.refusal);
         return { ok: true };
       }
       const written = store.deleteMessage(input.id, {

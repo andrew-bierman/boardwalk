@@ -1921,6 +1921,73 @@ describe("task state reporting and edit claim invalidation", () => {
       store.close();
     }
   });
+
+  test("deleting a task root drops stored results and reasons from its task row and every table", () => {
+    const storage = new ShimStorage(":memory:");
+    const store = new BoardStore(storage);
+    try {
+      const created = store.createTask({
+        channel: "dev",
+        text: "secret completed prompt",
+        author: AUTHOR,
+        owner: "prj_1",
+        claim: true,
+        token: "tok-complete",
+        leaseSeconds: 60,
+      });
+      if (!created.ok || created.value.claim === null)
+        throw new Error("createTask failed");
+      const completedId = created.value.message.id;
+      const completed = store.completeTask(completedId, {
+        epoch: created.value.claim.epoch,
+        token: "tok-complete",
+        result: "secret-stored-task-result",
+      });
+      if (!completed.ok) throw new Error("completeTask failed");
+
+      const canceledTask = store.createTask({
+        channel: "dev",
+        text: "secret canceled prompt",
+        author: AUTHOR,
+        owner: "prj_1",
+      });
+      if (!canceledTask.ok) throw new Error("second createTask failed");
+      const canceledId = canceledTask.value.message.id;
+      const canceled = store.cancelTask(canceledId, {
+        reason: "secret-stored-cancel-reason",
+      });
+      if (!canceled.ok) throw new Error("cancelTask failed");
+
+      store.deleteMessage(completedId, { actor: "ada" });
+      store.deleteMessage(canceledId, { actor: "ada" });
+
+      const tables = storage.sql
+        .exec(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .toArray();
+      for (const table of tables) {
+        const rows = storage.sql
+          .exec(`SELECT * FROM "${String(table.name)}"`)
+          .toArray();
+        const serialized = JSON.stringify(rows);
+        expect(serialized).not.toContain("secret-stored-task-result");
+        expect(serialized).not.toContain("secret-stored-cancel-reason");
+      }
+      const taskRows = storage.sql
+        .exec("SELECT state, data FROM task_state ORDER BY message_id")
+        .toArray();
+      expect(taskRows[0]?.state).toBe("completed");
+      expect(taskRows[1]?.state).toBe("canceled");
+      for (const row of taskRows) {
+        const data = JSON.parse(String(row.data)) as Record<string, unknown>;
+        expect(data.result).toBeNull();
+        expect(data.reason === null || data.reason === "deleted").toBe(true);
+      }
+    } finally {
+      store.close();
+    }
+  });
 });
 
 describe("per-message caps", () => {

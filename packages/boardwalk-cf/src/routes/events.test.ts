@@ -1060,6 +1060,43 @@ describe("the events long-poll", () => {
     }
   });
 
+  test("deleted message origin context never appears in /events responses", async () => {
+    const fx = makeFixture();
+    try {
+      const posted = fx.store.post({
+        channel: "dev",
+        text: "body from a platform",
+        author: AUTHOR,
+        origin: {
+          channel: "slk:C1",
+          thread: "slk:T1",
+          subthread: null,
+          message: "slk:M1",
+          context: "SECRET_ORIGIN_CONTEXT",
+        },
+      });
+      if (!posted.ok) throw new Error("post failed");
+      const id = posted.value.id;
+      fx.store.deleteMessage(id, { actor: "ada" });
+
+      const replay = await fx.events(
+        CALLER,
+        { after: "0" },
+        new AbortController().signal,
+      );
+      expect(JSON.stringify(replay)).not.toContain("SECRET_ORIGIN_CONTEXT");
+      const postedEvent = replay.events.find(
+        (event) => event.type === "message.posted" && event.message?.id === id,
+      );
+      expect(postedEvent?.message?.origin).toBeNull();
+      expect(
+        (postedEvent?.payload as { origin?: unknown } | undefined)?.origin,
+      ).toBeNull();
+    } finally {
+      fx.store.close();
+    }
+  });
+
   test("label and mention filters share one matcher: bare labels, resolved mentions, and all", async () => {
     const fx = makeFixture();
     try {
