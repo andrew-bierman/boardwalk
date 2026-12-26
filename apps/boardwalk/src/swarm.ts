@@ -458,13 +458,24 @@ function expectedRunIdFor(runner: Runner, job: RunnerJob): string {
   return job.id;
 }
 
+/** Whether Board refused a conditional write because its `if` no longer held. */
+function isConditionFailed(error: unknown): boolean {
+  return (
+    (error instanceof HttpError || error instanceof BoardError) &&
+    error.status === 409
+  );
+}
+
 /**
  * Stamps `swarm.dispatched` + `swarm.dispatched_at` on the task BEFORE invoking
  * `runner.dispatch(job)` to eliminate double-dispatch races and allow immediate
- * `stop` discovery while dispatch is in flight. Clears the labels if dispatch
+ * `stop` discovery while dispatch is in flight. The stamp only lands on a task
+ * nobody has stamped, so of two callers racing for one task (overlapping crons,
+ * or a launch and a cron) exactly one dispatches. Clears the labels if dispatch
  * definitively fails (`ok: false` or throws). Answers null, dispatching nothing,
- * for a task that stopped being ready since it was listed: a run stopped after
- * the stamp finds it there, and one stopped before it is seen here.
+ * for a task another caller already took, and for a task that stopped being
+ * ready since it was listed: a run stopped after the stamp finds it there, and
+ * one stopped before it is seen here.
  */
 async function stampAndDispatchTask(
   board: Board,
@@ -473,12 +484,18 @@ async function stampAndDispatchTask(
   nowIso: string,
 ): Promise<RunnerDispatchResult | null> {
   const preRunId = expectedRunIdFor(runner, job);
-  await board.label(job.taskId, {
-    set: {
-      "swarm.dispatched": preRunId,
-      "swarm.dispatched_at": nowIso,
-    },
-  });
+  try {
+    await board.label(job.taskId, {
+      set: {
+        "swarm.dispatched": preRunId,
+        "swarm.dispatched_at": nowIso,
+      },
+      if: { "swarm.dispatched": null },
+    });
+  } catch (error) {
+    if (isConditionFailed(error)) return null;
+    throw error;
+  }
 
   let dispatchRes: RunnerDispatchResult;
   try {
@@ -1429,13 +1446,26 @@ export async function handleSwarmRequest(
               task,
               createdAt,
             );
-            const dispatchRes = await stampAndDispatchTask(
-              ctx.board,
-              activeRunner,
-              job,
-              createdAt,
-            );
-            if (dispatchRes !== null) dispatches.push(dispatchRes);
+            // The run and its tasks exist by now, so a runner that throws must not
+            // turn the launch into an error: a retry would start a second run. The
+            // task stays ready and the reconciler dispatches it on its next pass.
+            try {
+              const dispatchRes = await stampAndDispatchTask(
+                ctx.board,
+                activeRunner,
+                job,
+                createdAt,
+              );
+              if (dispatchRes !== null) dispatches.push(dispatchRes);
+            } catch {
+              dispatches.push({
+                ok: false,
+                runner: runnerKind,
+                mode: runnerMode,
+                runId: job.id,
+                detail: "dispatch failed; the reconciler will retry it",
+              });
+            }
           }
         }
 
@@ -1501,9 +1531,19 @@ export async function handleSwarmRequest(
         ),
         `swarm run ${slug} stopped by ${authResult.handle}`,
       );
-      await ctx.board.label(target.threadId, {
-        set: { "swarm.status": "stopped" },
-      });
+      // The reconciler may have ended the run since it was read; whatever ended
+      // it first stands, and this stop reports that outcome instead.
+      if (!(await endRunningRun(ctx.board, target.threadId, "stopped"))) {
+        const { message } = await ctx.board.thread(target.threadId, {
+          limit: 1,
+        });
+        return appJson({
+          ok: true,
+          slug,
+          status: parseRunStatus(message.labels["swarm.status"]),
+          canceledTasks,
+        });
+      }
 
       await ctx.board
         .reply(
