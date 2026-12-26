@@ -17,6 +17,13 @@ import {
 } from "./local-daemon.ts";
 import type { RunnerMode } from "./types.ts";
 
+function parsePort(source: string, value: string | undefined): number {
+  if (!value || !/^\d+$/.test(value) || Number(value) > 65_535) {
+    throw new Error(`Invalid ${source} value: ${String(value)}`);
+  }
+  return Number(value);
+}
+
 function parseCliArgs(argv: readonly string[]): {
   mode: RunnerMode;
   boardUrl: string;
@@ -38,7 +45,10 @@ function parseCliArgs(argv: readonly string[]): {
     join(homedir(), ".cache", "boardwalk", "worktrees");
   let repoDir = process.env.RUNNER_REPO_DIR || undefined;
   let profile = process.env.RUNNER_PROFILE || undefined;
-  let port = Number(process.env.RUNNER_PUSH_PORT ?? "8788");
+  let port = parsePort(
+    "RUNNER_PUSH_PORT",
+    process.env.RUNNER_PUSH_PORT ?? "8788",
+  );
   const signingSecret = process.env.RUNNER_PUSH_SECRET || undefined;
   const command: string[] = [];
 
@@ -83,10 +93,7 @@ function parseCliArgs(argv: readonly string[]): {
         i += 1;
         break;
       case "--port":
-        if (!next || !/^\d+$/.test(next)) {
-          throw new Error(`Invalid --port value: ${String(next)}`);
-        }
-        port = Number(next);
+        port = parsePort("--port", next);
         i += 1;
         break;
       case "--help":

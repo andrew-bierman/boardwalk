@@ -598,3 +598,29 @@ describe("Worker-side runners", () => {
     expect((await runner.status("bw-job-x")).status).toBe("completed");
   });
 });
+
+describe("runner port", () => {
+  for (const value of ["", "http", "70000"]) {
+    test(`RUNNER_PUSH_PORT="${value}" is refused`, async () => {
+      const daemon = Bun.spawn(
+        ["bun", CLI_PATH, "--mode", "push", "--", "true"],
+        {
+          env: {
+            ...process.env,
+            BOARD_URL: "http://127.0.0.1:9",
+            BOARD_TOKEN: TOKEN,
+            RUNNER_PUSH_SECRET: PUSH_SECRET,
+            RUNNER_PUSH_PORT: value,
+          },
+          stdout: "ignore",
+          stderr: "pipe",
+        },
+      );
+      cleanups.push(() => daemon.kill("SIGKILL"));
+      expect(await within(daemon.exited, "the runner to refuse")).toBe(1);
+      expect(await new Response(daemon.stderr).text()).toContain(
+        `Invalid RUNNER_PUSH_PORT value: ${value}`,
+      );
+    });
+  }
+});
