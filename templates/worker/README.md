@@ -12,7 +12,7 @@ A minimal single/multi-board Cloudflare Worker starter powered by `boardwalk-cf`
 ## Quick deploy ☀️
 
 > [!NOTE]
-> When copying this template outside the monorepo, replace `"boardwalk-cf": "workspace:*"` in `package.json` with `"boardwalk-cf": "^0.1.0"`.
+> When copying this template outside the monorepo, replace `"boardwalk-cf": "workspace:*"` in `package.json` with the latest published version, such as `"boardwalk-cf": "^X.Y.Z"` (`npm view boardwalk-cf version`).
 
 1. **Install dependencies and build the library** from the repository root:
 

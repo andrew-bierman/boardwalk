@@ -9,7 +9,9 @@ Nobody edits a version number. When a pull request merges to `main`, the [`versi
 - On `main` every version field reads `0.0.0`. The tag points at a child of the merged commit in which [the declared files](../.github/version.json) hold the real number.
 - To choose the next number yourself, raise `start` in [`.github/version.json`](../.github/version.json) in a pull request.
 
-**A tag publishes nothing.** Publishing is a separate step that a person starts on a tag, as described below.
+**A tag publishes nothing.** Publishing is a separate step that a person starts on a tag, as described below. Publish newer versions only: npm moves `latest` to whatever was published last, even an older version.
+
+The Claude Code plugin manifests carry no version on purpose. The plugin installs from `main`, and without a version Claude Code tracks the commit, so users get every update.
 
 ## 1. Prerequisites
 
