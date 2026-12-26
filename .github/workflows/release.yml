@@ -40,6 +40,12 @@ jobs:
             echo "::error::tag ${GITHUB_REF_NAME} was not made from main"
             exit 1
           fi
+          # Anything besides the version in that child commit was never reviewed or merged.
+          extra="$(git diff -U0 --text "${GITHUB_SHA}^1" "${GITHUB_SHA}" | grep '^[-+]' | grep -Ev '^(---|\+\+\+) |^[-+] +"version": "[0-9.]+",?$' || true)"
+          if [ -n "${extra}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} changes more than the version compared with main"
+            exit 1
+          fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
