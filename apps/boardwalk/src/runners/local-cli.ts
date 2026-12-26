@@ -29,7 +29,11 @@ function parseCliArgs(argv: readonly string[]): {
   signingSecret?: string;
   command: string[];
 } {
-  let mode: RunnerMode = process.env.RUNNER_MODE === "push" ? "push" : "pull";
+  const envMode = process.env.RUNNER_MODE || "pull";
+  if (envMode !== "pull" && envMode !== "push") {
+    throw new Error(`Invalid RUNNER_MODE value: ${envMode}`);
+  }
+  let mode: RunnerMode = envMode;
   let boardUrl = process.env.BOARD_URL ?? "";
   const boardToken = process.env.BOARD_TOKEN ?? "";
   let channel = process.env.RUNNER_CHANNEL ?? "swarm/";
