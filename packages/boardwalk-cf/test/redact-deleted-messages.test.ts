@@ -17,26 +17,32 @@ const SECRET_TEXT = "SECRET_S5_BODY_ALPHA";
 const SECRET_LABEL = "SECRET_S5_LABEL";
 const SECRET_EMOJI = "secret_s5_emoji";
 
-const ada = (): VerifiedCaller => ({
+const callerFor = (
+  principal: string,
+  actorId: string,
+  handle: string,
+): VerifiedCaller => ({
   identity: {
     principal: {
-      id: "prj_run",
+      id: principal,
       kind: "deployment",
-      handle: "run",
+      handle,
       expiresAt: null,
       access: FULL_ACCESS,
     },
-    author: { actor: "agent:ada", principal: "prj_run", profile: null },
+    author: { actor: actorId, principal, profile: null },
     actor: {
-      id: "agent:ada",
+      id: actorId,
       kind: "agent",
-      handle: "ada",
-      name: "Ada",
+      handle,
+      name: handle,
       avatar: null,
     },
   },
   origin: {},
 });
+
+const ada = (): VerifiedCaller => callerFor("prj_run", "agent:ada", "ada");
 
 const signal = (): AbortSignal => new AbortController().signal;
 
@@ -59,6 +65,67 @@ function postedPayload(rows: Rows): Record<string, unknown> {
   if (!row || typeof row.payload !== "string")
     throw new Error("expected one stored message.posted journal row");
   return JSON.parse(row.payload) as Record<string, unknown>;
+}
+
+interface EventItem {
+  type: string;
+  payload: Record<string, unknown>;
+  message?: {
+    id: string;
+    deleted?: boolean;
+    text?: string;
+    labels?: Record<string, string>;
+    reactions?: Record<string, string[]>;
+  };
+}
+
+interface EventsBody {
+  events: EventItem[];
+  cursor?: string;
+}
+
+type TestBackend = ReturnType<typeof createBackend>;
+
+async function fetchEvents(
+  backend: TestBackend,
+  query: string,
+): Promise<{ status: number; raw: string; body: EventsBody }> {
+  const team = board({
+    backend,
+    url: "https://board.test",
+    authenticate: (request) =>
+      request.headers.get("authorization") === "Bearer secret"
+        ? { id: "vercel:user:alice", kind: "person", handle: "alice" }
+        : new Response("unauthorized", { status: 401 }),
+  });
+  const response = await team.fetch(
+    new Request(`https://board.test/events${query}`, {
+      headers: { authorization: "Bearer secret" },
+    }),
+  );
+  const raw = await response.text();
+  return { status: response.status, raw, body: JSON.parse(raw) as EventsBody };
+}
+
+function expectNoSecret(serialized: string): void {
+  expect(serialized).not.toContain(SECRET_TEXT);
+  expect(serialized).not.toContain(SECRET_LABEL);
+  expect(serialized).not.toContain(SECRET_EMOJI);
+}
+
+function expectBlankEvent(event: EventItem, id: string): void {
+  expect(event.message?.id).toBe(id);
+  expect(event.message?.deleted).toBe(true);
+  expect(event.message?.text).toBe("");
+  expect(event.message?.labels).toEqual({});
+  expect(event.message?.reactions).toEqual({});
+  if (Object.hasOwn(event.payload, "text")) expect(event.payload.text).toBe("");
+  if (Object.hasOwn(event.payload, "labels"))
+    expect(event.payload.labels).toEqual({});
+  if (Object.hasOwn(event.payload, "set"))
+    expect(event.payload.set).toEqual({});
+  if (Object.hasOwn(event.payload, "emoji"))
+    expect(event.payload.emoji).toBe("");
 }
 
 describe("deleted message redaction", () => {
@@ -321,6 +388,274 @@ describe("deleted message redaction", () => {
       const matchPayload = match.event.payload as Record<string, unknown>;
       expect(matchPayload.text).toBe("");
       expect(matchPayload.labels).toEqual({});
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("delete scrubs edited text, label changes, reactions, journal payloads, and FTS rows across event query variants and watcher reads", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const backend = createBackend({ storage });
+      const caller = ada();
+      await backend.register(
+        caller,
+        { watch: { allDev: { tail: "dev" } } },
+        signal(),
+      );
+      const posted = await backend.post(
+        caller,
+        {
+          channel: "dev",
+          text: SECRET_TEXT,
+          labels: { triage: SECRET_LABEL },
+        },
+        signal(),
+      );
+      const id = posted.message.id;
+      await backend.edit(
+        caller,
+        { id, text: `${SECRET_TEXT}_EDITED` },
+        signal(),
+      );
+      await backend.label(
+        caller,
+        { id, set: { triage: SECRET_LABEL, area: SECRET_LABEL } },
+        signal(),
+      );
+      await backend.react(caller, { id, emoji: SECRET_EMOJI }, signal());
+
+      const before = storedRows(storage);
+      expect(before.journal.map((row) => row.type)).toEqual(
+        expect.arrayContaining([
+          "message.posted",
+          "message.edited",
+          "labels.changed",
+          "reaction.added",
+        ]),
+      );
+      expect(JSON.stringify(before.journal)).toContain(SECRET_TEXT);
+      expect(JSON.stringify(before.journal)).toContain(SECRET_LABEL);
+      expect(JSON.stringify(before.journal)).toContain(SECRET_EMOJI);
+      const ftsBefore = storage.sql
+        .exec("SELECT rowid, text FROM messages_fts")
+        .toArray();
+      expect(JSON.stringify(ftsBefore)).toContain(SECRET_TEXT.toLowerCase());
+
+      await backend.delete(caller, { id }, signal());
+
+      const after = storedRows(storage);
+      expect(after.messages).toHaveLength(1);
+      expect(after.messages[0]).toMatchObject({
+        id: Number(id),
+        text: "",
+        labels: "{}",
+        reactions: "{}",
+        deleted: 1,
+      });
+      expectNoSecret(JSON.stringify(after.journal));
+      const ftsAfter = storage.sql
+        .exec("SELECT rowid, text FROM messages_fts")
+        .toArray();
+      expect(ftsAfter.some((row) => Number(row.rowid) === Number(id))).toBe(
+        false,
+      );
+      expectNoSecret(JSON.stringify(ftsAfter));
+
+      for (const query of ["?after=0", "?after=0&all=1", "?last=100"]) {
+        const { status, raw, body } = await fetchEvents(backend, query);
+        expect(status).toBe(200);
+        expectNoSecret(raw);
+        const postedEvent = body.events.find(
+          (event) =>
+            event.type === "message.posted" && event.message?.id === id,
+        );
+        if (!postedEvent)
+          throw new Error(`expected message.posted in /events${query}`);
+        expectBlankEvent(postedEvent, id);
+        for (const event of body.events) {
+          if (event.message?.id === id) expectBlankEvent(event, id);
+          if (event.type === "message.edited") {
+            expect(event.payload.text).toBe("");
+          }
+          if (event.type === "labels.changed") {
+            expect(event.payload.set).toEqual({});
+          }
+          if (event.type === "reaction.added") {
+            expect(event.payload.emoji).toBe("");
+          }
+        }
+      }
+
+      const filtered = await fetchEvents(
+        backend,
+        `?after=0&text=${encodeURIComponent(SECRET_TEXT)}`,
+      );
+      expect(filtered.status).toBe(200);
+      expectNoSecret(filtered.raw);
+      expect(filtered.body.events).toEqual([]);
+
+      const pulled = await backend.matches(caller, { wait: 0 }, signal());
+      expectNoSecret(JSON.stringify(pulled));
+      const matches = pulled.matches.filter(
+        (one) =>
+          one.event.type === "message.posted" &&
+          (one.event.message as { id?: string } | undefined)?.id === id,
+      );
+      expect(matches.length).toBeGreaterThan(0);
+      for (const match of matches) {
+        expectBlankEvent(match.event as unknown as EventItem, id);
+      }
+      const view = rowToMessage(after.messages[0]!);
+      if (!view.ok) throw new Error("deleted stored row must decode");
+      expect(view.value.text).toBe("");
+      expect(view.value.labels).toEqual({});
+      expect(view.value.reactions).toEqual({});
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("legacy deleted rows with restored secret journal payloads stay redacted across /events variants and secret-filtered watchers", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const backend = createBackend({ storage });
+      const caller = ada();
+      await backend.register(
+        caller,
+        {
+          watch: {
+            allDev: { tail: "dev" },
+            secretText: { tail: `dev --text ${SECRET_TEXT}` },
+          },
+        },
+        signal(),
+      );
+      const posted = await backend.post(
+        caller,
+        {
+          channel: "dev",
+          text: SECRET_TEXT,
+          labels: { triage: SECRET_LABEL },
+        },
+        signal(),
+      );
+      const id = posted.message.id;
+      await backend.edit(
+        caller,
+        { id, text: `${SECRET_TEXT}_EDITED` },
+        signal(),
+      );
+      await backend.label(
+        caller,
+        { id, set: { triage: SECRET_LABEL, area: SECRET_LABEL } },
+        signal(),
+      );
+      await backend.react(caller, { id, emoji: SECRET_EMOJI }, signal());
+      const originalJournal = storedRows(storage).journal;
+
+      await backend.delete(caller, { id }, signal());
+
+      // Simulate a row deleted before the fix: the tombstone still holds its
+      // original body in the message columns and every journal payload.
+      storage.sql.exec(
+        "UPDATE messages SET text = ?, labels = ?, reactions = ? WHERE id = ?",
+        SECRET_TEXT,
+        JSON.stringify({ triage: SECRET_LABEL }),
+        JSON.stringify({ [SECRET_EMOJI]: ["agent:ada"] }),
+        Number(id),
+      );
+      for (const row of originalJournal) {
+        if (typeof row.payload !== "string") continue;
+        if (
+          !row.payload.includes(SECRET_TEXT) &&
+          !row.payload.includes(SECRET_LABEL) &&
+          !row.payload.includes(SECRET_EMOJI)
+        )
+          continue;
+        storage.sql.exec(
+          "UPDATE journal SET payload = ? WHERE seq = ?",
+          row.payload,
+          Number(row.seq),
+        );
+      }
+
+      const legacy = storedRows(storage);
+      expect(legacy.messages[0]?.deleted).toBe(1);
+      expect(legacy.messages[0]?.text).toBe(SECRET_TEXT);
+      expect(JSON.stringify(legacy.journal)).toContain(SECRET_TEXT);
+      expect(JSON.stringify(legacy.journal)).toContain(SECRET_LABEL);
+      expect(JSON.stringify(legacy.journal)).toContain(SECRET_EMOJI);
+
+      const view = rowToMessage(legacy.messages[0]!);
+      if (!view.ok) throw new Error("legacy deleted stored row must decode");
+      expect(view.value.deleted).toBe(true);
+      expect(view.value.text).toBe("");
+      expect(view.value.labels).toEqual({});
+      expect(view.value.reactions).toEqual({});
+
+      for (const query of ["?after=0", "?after=0&all=1", "?last=100"]) {
+        const { status, raw, body } = await fetchEvents(backend, query);
+        expect(status).toBe(200);
+        expectNoSecret(raw);
+        const postedEvent = body.events.find(
+          (event) =>
+            event.type === "message.posted" && event.message?.id === id,
+        );
+        if (!postedEvent)
+          throw new Error(`expected message.posted in /events${query}`);
+        expectBlankEvent(postedEvent, id);
+        for (const event of body.events) {
+          if (event.message?.id === id) expectBlankEvent(event, id);
+        }
+      }
+
+      for (const query of [
+        `?after=0&text=${encodeURIComponent(SECRET_TEXT)}`,
+        `?after=0&label=triage=${encodeURIComponent(SECRET_LABEL)}`,
+        "?after=0&mentions=@ada",
+      ]) {
+        const { status, raw, body } = await fetchEvents(backend, query);
+        expect(status).toBe(200);
+        expectNoSecret(raw);
+        for (const event of body.events) {
+          if (event.message?.id === id) expectBlankEvent(event, id);
+        }
+      }
+
+      const pulled = await backend.matches(caller, { wait: 0 }, signal());
+      expectNoSecret(JSON.stringify(pulled));
+      const postedMatch = pulled.matches.find(
+        (one) =>
+          one.event.type === "message.posted" &&
+          (one.event.message as { id?: string } | undefined)?.id === id,
+      );
+      if (!postedMatch)
+        throw new Error("expected a watcher match for the post");
+      expectBlankEvent(postedMatch.event as unknown as EventItem, id);
+
+      // A watcher first registered after the legacy tombstone exists must not
+      // match the restored columns through a secret text or label filter.
+      const lateWatcher = callerFor("prj_watch", "agent:watch", "watch");
+      await backend.register(
+        lateWatcher,
+        {
+          watch: {
+            secretText: { tail: `dev --text ${SECRET_TEXT}` },
+            secretLabel: {
+              tail: `dev --label triage=${SECRET_LABEL}`,
+            },
+          },
+        },
+        signal(),
+      );
+      const latePulled = await backend.matches(
+        lateWatcher,
+        { wait: 0 },
+        signal(),
+      );
+      expect(latePulled.matches).toEqual([]);
+      expectNoSecret(JSON.stringify(latePulled));
     } finally {
       storage.close();
     }
