@@ -248,7 +248,19 @@ export function toEventPayload(
   context: EventPayloadContext,
   redacted = false,
 ): Record<string, JsonValue> {
-  return toViewPayload(normalizeEventPayload(type, payload, context), redacted);
+  const view = toViewPayload(
+    normalizeEventPayload(type, payload, context),
+    redacted,
+  );
+  // A delete's event is always redacted, yet a sync still needs to know the
+  // platform it came from, so as not to send the delete back there.
+  if (type === "message.deleted") {
+    view.from =
+      isRecord(payload) && typeof payload.from === "string"
+        ? payload.from
+        : null;
+  }
+  return view;
 }
 
 /**

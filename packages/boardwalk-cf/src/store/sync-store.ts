@@ -451,7 +451,9 @@ export class SyncStore {
    * Replaces one principal's registration: its watch tails (compiled here, so
    * a tail that doesn't parse is refused before anything is written), its sync
    * entries, and — with any — the `@sync` watcher that sees every message
-   * change. Matches pending for the registration it replaces go with it.
+   * change. Matches pending for the registration it replaces go with it. One
+   * that changes nothing writes nothing: a client registers again whenever it
+   * starts, and what is pending, leased, or not yet read stays as it was.
    */
   registerWatcher(
     owner: string,
@@ -506,6 +508,14 @@ export class SyncStore {
       url: null,
       hash: watchersHash(watch, sync),
     };
+    const current = this.registrationOf(owner);
+    if (
+      current !== null &&
+      current.url === record.url &&
+      current.hash === record.hash
+    ) {
+      return { ok: true, record: current };
+    }
     commit(this.storage, {
       claim: fenceless,
       conflict: () => ({ code: "not_found" }) as SyncRefusal,

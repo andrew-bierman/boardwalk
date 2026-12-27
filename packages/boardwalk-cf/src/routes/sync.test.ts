@@ -5,7 +5,11 @@ import { createWaiters } from "../events/waiters.ts";
 import { BoardStore } from "../store/store.ts";
 import { SyncStore } from "../store/sync-store.ts";
 import { ShimStorage } from "../storage/shim.ts";
-import { createWatchersRoutes, type WatchersRoutes } from "./watchers.ts";
+import {
+  createWatchersRoutes,
+  eventView,
+  type WatchersRoutes,
+} from "./watchers.ts";
 import { createSyncRoutes, type SyncRoutes } from "./sync.ts";
 import { createTypingTracker, type TypingRoutes } from "./typing.ts";
 
@@ -1284,6 +1288,84 @@ describe("sync routes", () => {
       id: "conformance-sync-planted",
     });
     expect(kept.message).not.toBeNull();
+  });
+
+  test("a platform's delete says which sync it came from, so it isn't sent back", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const id = await importRoot(fx);
+    const before = fx.store.journalHead();
+    await fx.routes.syncImport(fx.caller, {
+      op: "delete",
+      author,
+      from: "conformance",
+      message: id,
+    });
+    // Deleting again scrubs the message's history once more.
+    expect(fx.store.scrubDeletedMessage(id).ok).toBe(true);
+
+    const deleted = fx.store
+      .eventsAfter(before)
+      .find((row) => row.type === "message.deleted");
+    if (deleted === undefined) throw new Error("no message.deleted event");
+    const read = fx.store.getMessage(id);
+    if (!read.ok) throw new Error("the tombstone is gone");
+    expect(eventView(deleted, read.value).payload).toEqual({
+      id,
+      thread: id,
+      from: "conformance",
+    });
+
+    // One made on the board came from no sync.
+    const own = await importRoot(fx, {
+      id: "conformance-sync-own",
+      origin: { ...origin, thread: "conformance:run:own" },
+    });
+    const head = fx.store.journalHead();
+    fx.store.deleteMessage(own, { actor: "agent:ada" });
+    const [row] = fx.store.eventsAfter(head);
+    if (row === undefined) throw new Error("no message.deleted event");
+    const tombstone = fx.store.getMessage(own);
+    if (!tombstone.ok) throw new Error("the tombstone is gone");
+    expect(eventView(row, tombstone.value).payload).toMatchObject({
+      from: null,
+    });
+  });
+
+  test("a receipt for a message out of reach answers as if it weren't there", async () => {
+    const fx = makeFixture();
+    await registerSync(fx);
+    const hidden = await importRoot(fx, {
+      channel: "secret",
+      id: "conformance-sync-hidden",
+    });
+    const shown = await importRoot(fx, {
+      channel: "open",
+      id: "conformance-sync-shown",
+      origin: { ...origin, thread: "conformance:run:shown" },
+    });
+    const base = adaCaller();
+    const devOnly: VerifiedCaller = {
+      ...base,
+      identity: {
+        ...base.identity,
+        principal: {
+          ...base.identity.principal,
+          access: FULL_ACCESS.narrow(
+            compileAccess({ dev: ["read", "post", "sync"], open: ["read"] }),
+          ),
+        },
+      },
+    };
+    const receipt = (message: string) =>
+      fx.routes.syncReceipt(devOnly, {
+        kind: "failed",
+        message,
+        target: "conformance:run:1",
+        error: "nope",
+      });
+    await refuses(receipt(hidden), 404, "message_not_found");
+    await refuses(receipt(shown), 403, "forbidden");
   });
 
   test("inboxes are isolated per principal even when using the same sync key and event ids", async () => {

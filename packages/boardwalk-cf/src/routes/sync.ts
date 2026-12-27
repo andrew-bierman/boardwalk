@@ -738,6 +738,7 @@ export function createSyncRoutes(
         const written = store.deleteMessage(String(id), {
           ...(revision !== undefined ? { revision } : {}),
           actor: actorId,
+          from: body.from,
         });
         if (written.ok || written.refusal.code === "not_found") {
           store.refreshActor(authorBlob);
@@ -824,7 +825,9 @@ export function createSyncRoutes(
         );
       }
       const read = store.getMessage(body.message);
-      if (!read.ok)
+      // A message out of the caller's reach reads as absent: a refusal naming
+      // its channel would say that both are there.
+      if (!read.ok || !identity.access.readable(read.value.channel))
         throw notFound(
           "message_not_found",
           `message not found: ${body.message}`,

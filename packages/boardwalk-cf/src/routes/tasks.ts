@@ -1105,6 +1105,10 @@ export function createTasksRoutes(
         }
       }
 
+      // A retry of a batch that landed answers its tasks, whatever became since
+      // of what they need or carry; the store says whether it is the same write.
+      const landed = input.id !== undefined && store.findBatch(input.id).ok;
+
       // The plan is good: validate every entry and land the whole batch atomically.
       const resolvedAttachments: Attachment[][] = [];
       refsOf.forEach((refs, at) => {
@@ -1118,10 +1122,10 @@ export function createTasksRoutes(
           throw tooManyLabels();
         }
         for (const ref of refs) {
-          if (ref.kind === "id") checkNeed(identity, ref.ref);
+          if (ref.kind === "id" && !landed) checkNeed(identity, ref.ref);
         }
         ensureFor(entry.for ?? null, identity.principalId);
-        if ((entry.attachments?.length ?? 0) > 0) {
+        if (!landed && (entry.attachments?.length ?? 0) > 0) {
           if (options.resolveAttachments === undefined) {
             throw new HttpError(
               501,
@@ -1228,7 +1232,6 @@ export function createTasksRoutes(
       }
       if (
         input.request !== undefined &&
-        found.value.request !== null &&
         found.value.request !== input.request
       ) {
         throw conflictError(
@@ -1550,7 +1553,11 @@ export function createTasksRoutes(
       const identity = identityOf(caller);
       const entry = readableTask(identity, input.id);
       ensureTaskOwner(identity, entry.task, entry.message.channel);
-      if (entry.task.state === "completed" || entry.task.state === "canceled") {
+      if (
+        entry.task.state === "completed" ||
+        entry.task.state === "failed" ||
+        entry.task.state === "canceled"
+      ) {
         throw conflictError("task_finished", "the task is finished");
       }
       const forWho = ensureFor(input.for, entry.task.owner);

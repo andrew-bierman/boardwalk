@@ -413,6 +413,43 @@ describe("watchers routes", () => {
     expect(fx.storage.changes()).toBeGreaterThan(changes);
   });
 
+  test("registering the same watchers again keeps pending matches, leases, and unread events", async () => {
+    const fx = makeFixture();
+    const body = {
+      watch: { conformance: { tail: "dev" } },
+      sync: [{ key: "conformance", platform: "conformance" }],
+    };
+    const first = await fx.routes.register(fx.caller, body);
+    const pulled = await post(fx, "dev", "pulled before the restart");
+    const leased = await fx.routes.matches(fx.caller, { wait: 0 });
+    expect(
+      leased.matches.map((one) => (one.event.message as { id: string }).id),
+    ).toContain(pulled);
+    const unread = await post(fx, "dev", "written during the restart");
+    const changes = fx.storage.changes();
+
+    expect(await fx.routes.register(fx.caller, body)).toEqual(first);
+    expect(fx.storage.changes()).toBe(changes);
+
+    // What was leased stays leased, and what came since is still delivered.
+    const after = await fx.routes.matches(fx.caller, { wait: 0 });
+    const ids = after.matches.map(
+      (one) => (one.event.message as { id: string }).id,
+    );
+    expect(ids).toContain(unread);
+    expect(ids).not.toContain(pulled);
+
+    // A registration that differs still starts over from now.
+    const late = await post(fx, "dev", "before the change");
+    await fx.routes.register(fx.caller, {
+      watch: { conformance: { tail: "dev --by ada" } },
+    });
+    const replaced = await fx.routes.matches(fx.caller, { wait: 0 });
+    expect(
+      replaced.matches.map((one) => (one.event.message as { id: string }).id),
+    ).not.toContain(late);
+  });
+
   test("label filters ignore Object.prototype keys like constructor", async () => {
     const fx = makeFixture();
     await fx.routes.register(fx.caller, {
