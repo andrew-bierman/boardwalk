@@ -1040,6 +1040,7 @@ describe("the events long-poll", () => {
       expect(payloads.get("message.deleted")).toEqual({
         id,
         thread: id,
+        from: null,
       });
 
       // Text and label filters do not match the deleted message's former content.

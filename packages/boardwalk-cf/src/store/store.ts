@@ -302,8 +302,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * Rewrites one stored journal payload that targets a deleted message so no
  * deleted body text, labels, reactions, or task result survives in the log.
  * Answers null when the payload targets another message or is already clean.
+ * The delete's own row keeps `from`: it is a sync key, not body, and what
+ * stops the platform the delete came from being sent it back.
  */
 function scrubJournalPayloadForMessage(
+  type: string,
   rawPayload: string,
   numericId: number,
 ): string | null {
@@ -335,7 +338,11 @@ function scrubJournalPayloadForMessage(
       changed = true;
     }
   }
-  if (Object.hasOwn(scrubbed, "from") && scrubbed.from !== null) {
+  if (
+    type !== "message.deleted" &&
+    Object.hasOwn(scrubbed, "from") &&
+    scrubbed.from !== null
+  ) {
     scrubbed.from = null;
     changed = true;
   }
@@ -646,7 +653,12 @@ export class BoardStore {
 
   deleteMessage(
     id: string,
-    input: { revision?: number; actor: string },
+    input: {
+      revision?: number;
+      actor: string;
+      /** The sync key a platform's own delete came in from. */
+      from?: string | null;
+    },
   ): StoreResult<MessageView> {
     const numeric = parseMessageRef(id);
     if (numeric === null) return refused(NOT_FOUND);
@@ -712,6 +724,7 @@ export class BoardStore {
           tx.journal("message.deleted", input.actor, {
             id: numeric,
             thread: Number(row.thread),
+            from: input.from ?? null,
           });
           return this.readIn(tx, numeric);
         },
@@ -775,12 +788,13 @@ export class BoardStore {
       numeric,
     );
     const journalRows = tx.rows(
-      "SELECT seq, payload FROM journal WHERE payload LIKE ?",
+      "SELECT seq, type, payload FROM journal WHERE payload LIKE ?",
       `%${numeric}%`,
     );
     for (const journalRow of journalRows) {
       if (typeof journalRow.payload !== "string") continue;
       const scrubbed = scrubJournalPayloadForMessage(
+        String(journalRow.type),
         journalRow.payload,
         numeric,
       );
@@ -1193,8 +1207,7 @@ export class BoardStore {
               if (
                 input.request !== undefined &&
                 input.request !== null &&
-                existingBatch.request !== null &&
-                String(existingBatch.request) !== input.request
+                existingBatch.request !== input.request
               ) {
                 return { ok: false, conflict: { code: "duplicate_id" } };
               }

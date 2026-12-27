@@ -1035,6 +1035,120 @@ for (const kind of ["memory", "file"] as const) {
       }
     });
 
+    test("retrying a batch answers its tasks after a need it named was canceled", async () => {
+      const fixture = makeFixture(kind);
+      const { routes, caller, store } = fixture;
+      try {
+        const need = await makeTask(fixture, "a prerequisite");
+        const input = {
+          channel: "dev",
+          id: "batch-late-retry",
+          tasks: [{ text: "waits for it", needs: [need] }],
+        };
+        const made = await routes.createTasks(caller, input, signal());
+        await routes.cancelTask(
+          caller,
+          { id: need, reason: "not wanted" },
+          signal(),
+        );
+
+        const before = store.tasksByState().length;
+        const again = await routes.createTasks(caller, input, signal());
+        expect(again.tasks.map((one) => one.id)).toEqual(
+          made.tasks.map((one) => one.id),
+        );
+        expect(store.tasksByState().length).toBe(before);
+
+        // Another plan under the id is still refused, and so is a new batch.
+        await refuses(
+          routes.createTasks(
+            caller,
+            { ...input, tasks: [{ text: "another plan", needs: [need] }] },
+            signal(),
+          ),
+          409,
+          "duplicate_id",
+        );
+        await refuses(
+          routes.createTasks(
+            caller,
+            { ...input, id: "batch-too-late" },
+            signal(),
+          ),
+          400,
+          "invalid_needs",
+        );
+      } finally {
+        fixture.close();
+      }
+    });
+
+    test("a batch made without a request hash is not the one a hash asks for", async () => {
+      const fixture = makeFixture(kind);
+      const { routes, caller } = fixture;
+      try {
+        await routes.createTasks(
+          caller,
+          { channel: "dev", id: "batch-bare", tasks: [{ text: "bare" }] },
+          signal(),
+        );
+        await refuses(
+          routes.createTasks(
+            caller,
+            {
+              channel: "dev",
+              id: "batch-bare",
+              request: "req-1",
+              tasks: [{ text: "something else" }],
+            },
+            signal(),
+          ),
+          409,
+          "duplicate_id",
+        );
+        await refuses(
+          routes.createdTasks(
+            caller,
+            { id: "batch-bare", request: "req-1" },
+            signal(),
+          ),
+          409,
+          "duplicate_id",
+        );
+      } finally {
+        fixture.close();
+      }
+    });
+
+    test("a failed task is assigned to no one until it is reopened", async () => {
+      const fixture = makeFixture(kind);
+      const { routes, caller } = fixture;
+      try {
+        const id = await makeTask(fixture, "to fail");
+        const claim = await claimTask(fixture, id, { lease: 60 });
+        await routes.failTask(
+          caller,
+          { id, epoch: claim.epoch, token: claim.token, reason: "no luck" },
+          signal(),
+        );
+        await refuses(
+          routes.assignTask(caller, { id, for: "prj_run:worker" }, signal()),
+          409,
+          "task_finished",
+        );
+        expect(taskOf(fixture, id)?.for).toBeNull();
+        await routes.reopenTask(caller, { id }, signal());
+        await routes.assignTask(
+          caller,
+          { id, for: "prj_run:worker" },
+          signal(),
+        );
+        expect(taskOf(fixture, id)?.for).toBe("prj_run:worker");
+      } finally {
+        fixture.close();
+      }
+    });
+
     test("a batch makes all of its tasks or none of them", async () => {
       const fixture = makeFixture(kind);
       const { routes, caller, store } = fixture;
