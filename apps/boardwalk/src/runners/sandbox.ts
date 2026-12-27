@@ -255,6 +255,19 @@ export class CloudflareSandboxRunner implements Runner {
       };
     }
 
+    // A stop destroys the sandbox under a running exec, which then fails or
+    // finishes late. That must not overwrite the recorded stop.
+    const stoppedResult = (): RunnerDispatchResult | null =>
+      this.runStates.get(runId)?.status === "stopped"
+        ? {
+            ok: false,
+            runner: this.kind,
+            mode: this.mode,
+            runId,
+            detail: "sandbox stopped",
+          }
+        : null;
+
     const executeInSandbox = async (): Promise<RunnerDispatchResult> => {
       try {
         const result = await sandbox.exec(this.agentCommand, {
@@ -262,6 +275,8 @@ export class CloudflareSandboxRunner implements Runner {
           env: scopedEnv,
           timeout: this.execTimeoutMs,
         });
+        const stoppedAfterExec = stoppedResult();
+        if (stoppedAfterExec !== null) return stoppedAfterExec;
         const ok = result.exitCode === 0 && result.success !== false;
         const detail = summarizeOutput(result.stdout, result.stderr);
         await this.persistStatus(
@@ -280,6 +295,8 @@ export class CloudflareSandboxRunner implements Runner {
       } catch (error) {
         const detail =
           error instanceof Error ? error.message : "sandbox execution failed";
+        const stoppedAfterError = stoppedResult();
+        if (stoppedAfterError !== null) return stoppedAfterError;
         await this.persistStatus(sandbox, runId, "failed", detail);
         return {
           ok: false,
