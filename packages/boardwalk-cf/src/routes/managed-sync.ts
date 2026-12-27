@@ -233,7 +233,14 @@ export function createManagedSyncRoutes(
       if (existing === null) {
         throw notFound("sync_not_found", `no sync ${body.id}`);
       }
-      if (!identity.access.can("sync", existing.channel)) {
+      const maySync = identity.access.can("sync", existing.channel);
+      // Out of sight is not-found, as it is for createSync and syncs: a caller
+      // who can neither sync in the channel nor read it learns nothing of the
+      // sync, not even its channel.
+      if (!maySync && !identity.access.readable(existing.channel)) {
+        throw notFound("sync_not_found", `no sync ${body.id}`);
+      }
+      if (!maySync) {
         throw forbidden(`this token can't sync in ${existing.channel}`);
       }
       const removed = syncs.remove(body.id);

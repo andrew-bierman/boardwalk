@@ -331,6 +331,39 @@ describe("managed syncs", () => {
     });
   });
 
+  test("a caller who can neither sync in a sync's channel nor read it can't tell whether the sync exists", async () => {
+    const { backend, caller } = harness();
+    await channel(backend, "prs");
+    await channel(backend, "secret");
+    const hidden = await backend.createSync(
+      caller,
+      {
+        channel: "secret",
+        source: "connect",
+        connect: { connector: "linear/acme" },
+      },
+      signal(),
+    );
+    const reader = readerCaller();
+
+    const there = await backend
+      .removeSync(reader, { id: hidden.sync.id }, signal())
+      .catch((error: unknown) => error);
+    const absent = await backend
+      .removeSync(reader, { id: "syn_00000000" }, signal())
+      .catch((error: unknown) => error);
+
+    expect(there).toMatchObject({ status: 404, code: "sync_not_found" });
+    expect(absent).toMatchObject({ status: 404, code: "sync_not_found" });
+    // The refusal names neither the channel nor anything else the id would give away.
+    expect((there as Error).message).not.toContain("secret");
+    expect(
+      (there as Error).message.replace(hidden.sync.id, "syn_00000000"),
+    ).toBe((absent as Error).message);
+    // The sync is still there: nothing was removed.
+    expect((await backend.syncs(caller, {}, signal())).syncs).toHaveLength(1);
+  });
+
   test("refuses a missing channel, a caller without sync, an unknown connector, and a service with no landing", async () => {
     const { backend, caller } = harness();
     await channel(backend, "prs");
@@ -815,7 +848,7 @@ describe("managed syncs", () => {
     ).rejects.toMatchObject({ status: 403, code: "forbidden" });
     await expect(
       backend.removeSync(reader, { id: hidden.sync.id }, signal()),
-    ).rejects.toMatchObject({ status: 403, code: "forbidden" });
+    ).rejects.toMatchObject({ status: 404, code: "sync_not_found" });
     expect(
       (await backend.syncs(caller, {}, signal())).syncs
         .map((sync) => sync.id)
