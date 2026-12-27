@@ -674,6 +674,22 @@ export class InboxStore {
                 reader,
                 from,
               );
+              // A follow names its channel by path. Left on the old path it
+              // would watch nothing, then follow whatever channel is made
+              // there next. Only the exact follow moves: a subtree follow
+              // (`from/`) still covers the channels under the old path. A
+              // reader who already follows the new path keeps that row.
+              this.storage.sql.exec(
+                "UPDATE OR IGNORE inbox_follows SET target = ? WHERE reader = ? AND target_kind = 'channel' AND target = ?",
+                to,
+                reader,
+                from,
+              );
+              this.storage.sql.exec(
+                "DELETE FROM inbox_follows WHERE reader = ? AND target_kind = 'channel' AND target = ?",
+                reader,
+                from,
+              );
             }
           } else if (entry.type === "task.created" && payload !== null) {
             const id = typeof payload.id === "number" ? payload.id : null;

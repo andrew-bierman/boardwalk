@@ -559,4 +559,37 @@ describe("inbox routes over ShimStorage", () => {
       storage.close();
     }
   });
+
+  test("a channel follow moves with a renamed channel, so posts in it keep arriving", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      const backend = createBackend({ storage });
+      await backend.createChannel(alice, { path: "ops" }, SIGNAL);
+      await backend.follow(bob, { channel: "ops" }, SIGNAL);
+
+      await backend.renameChannel(alice, { from: "ops", to: "ops2" }, SIGNAL);
+      const { message: root } = await backend.post(
+        alice,
+        { channel: "ops2", text: "after the rename" },
+        SIGNAL,
+      );
+
+      const items = await backend.inboxItems(bob, {}, SIGNAL);
+      expect(items.items.map((item) => item.thread)).toEqual([root.id]);
+      expect(items.items[0]?.reasons).toEqual(["channel"]);
+      const follows = await backend.follows(bob, {}, SIGNAL);
+      expect(follows.follows.map((follow) => follow.channel)).toEqual(["ops2"]);
+
+      // The old path is no longer followed: a channel made there later is new.
+      await backend.createChannel(alice, { path: "ops" }, SIGNAL);
+      await backend.post(alice, { channel: "ops", text: "a new ops" }, SIGNAL);
+      expect(
+        (await backend.inboxItems(bob, {}, SIGNAL)).items.map(
+          (item) => item.thread,
+        ),
+      ).toEqual([root.id]);
+    } finally {
+      storage.close();
+    }
+  });
 });
