@@ -1005,6 +1005,63 @@ describe("CloudflareSandboxRunner (@cloudflare/sandbox binding integration)", ()
   });
 });
 
+describe("CloudflareSandboxRunner stop", () => {
+  for (const outcome of ["rejects", "finishes"] as const) {
+    test(`a stopped run stays stopped when its exec ${outcome} after the stop`, async () => {
+      const files = new Map<string, string>();
+      let settleExec: () => void = () => {};
+      const execGate = new Promise<void>((resolve) => {
+        settleExec = resolve;
+      });
+      const namespace: CloudflareSandboxNamespace = {
+        idFromName: (name) => name,
+        get: (): CloudflareSandboxInstance => ({
+          async writeFile(path, content) {
+            files.set(path, content);
+          },
+          async readFile(path) {
+            const content = files.get(path);
+            if (content === undefined) throw new Error("ENOENT");
+            return content;
+          },
+          async exec() {
+            await execGate;
+            if (outcome === "rejects") throw new Error("sandbox destroyed");
+            return { stdout: "", stderr: "late", exitCode: 1 };
+          },
+          async destroy() {},
+        }),
+      };
+      const background: Promise<unknown>[] = [];
+      const runner = new CloudflareSandboxRunner({
+        namespace,
+        boardUrl: "https://board.example",
+        waitUntil: (promise) => background.push(promise),
+      });
+      const job: RunnerJob = {
+        id: `sbx-stop-${outcome}`,
+        board: "general",
+        channel: "swarm/r1",
+        taskId: "7",
+        claimEpoch: null,
+        claimToken: null,
+        repo: "acme/cloud",
+        prompt: "p",
+        role: "plan",
+        createdAt: "2026-12-20T00:00:00.000Z",
+      };
+      const dispatched = await runner.dispatch(job);
+      expect(dispatched.ok).toBe(true);
+
+      expect((await runner.stop(dispatched.runId)).stopped).toBe(true);
+      settleExec();
+      await Promise.all(background);
+
+      expect((await runner.status(dispatched.runId)).status).toBe("stopped");
+    });
+  }
+});
+
 describe("local runner Boardwalk HTTP timeouts", () => {
   test("a board that never answers fails the claim after the request timeout instead of hanging the pull loop", async () => {
     const worktreesDir = await makeTempCacheDir("pull-timeout-claim");
