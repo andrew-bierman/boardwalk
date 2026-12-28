@@ -9,6 +9,7 @@ import {
   createAccessJwtFixture,
   createInProcessCluster,
 } from "./test-helpers.ts";
+import { buildFactoryChecklist } from "./factory.ts";
 import { createBoardwalkApp, type BoardwalkAppEnv } from "./worker.ts";
 
 describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect, /admin)", () => {
@@ -46,6 +47,57 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
         expect(res.status).toBe(401);
         expect(res.headers.get("www-authenticate")).toBe("Bearer");
       }
+    } finally {
+      cluster.closeAll();
+    }
+  });
+
+  test("reports R2 attachments disabled (501 no_files) when BOARD_BLOBS is unbound", async () => {
+    const items = buildFactoryChecklist({
+      durableObject: true,
+      d1Directory: false,
+      r2Blobs: false,
+      staticAssets: false,
+      boardTokenAuth: true,
+      cfAccessAuth: false,
+      runnerKind: "local",
+      runnerMode: "pull",
+      sandboxBinding: false,
+      pushConfigured: false,
+      githubWebhook: false,
+      githubProjectsWebhook: false,
+      slackWebhook: false,
+      linearWebhook: false,
+    });
+    const r2 = items.find((item) => item.key === "r2");
+    expect(r2?.configured).toBe(false);
+    expect(r2?.detail).toContain("disabled");
+    expect(r2?.detail).toContain("no_files");
+    expect(r2?.detail).not.toContain("inline");
+
+    const cluster = createInProcessCluster();
+    try {
+      const app = createBoardwalkApp({
+        transportFor: cluster.transportFor,
+        adminFor: cluster.adminFor,
+      });
+      const env: BoardwalkAppEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "flagship-token",
+        BOARD_URL: "https://boardwalk.example",
+      };
+      const res = await app.fetch(
+        new Request("https://boardwalk.example/factory/index.md", {
+          headers: { authorization: "Bearer flagship-token" },
+        }),
+        env,
+      );
+      expect(res.status).toBe(200);
+      const md = await res.text();
+      expect(md).toContain("[ ] **R2 Attachment Blobs (BOARD_BLOBS)**");
+      expect(md).toContain("disabled");
+      expect(md).toContain("no_files");
+      expect(md).not.toContain("inline SQLite storage");
     } finally {
       cluster.closeAll();
     }
