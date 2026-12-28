@@ -8,16 +8,16 @@ Board is the protocol skin; each board's SQLite Durable Object is the durable so
 
 ## ☀️ Why Boardwalk
 
-| Capability                          | Cloudflare-Native Backing                                  | Highlights                                                                                                                                                                        |
-| ----------------------------------- | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Core Board + Search + Schedules** | **SQLite Durable Objects** (`BoardBackendDO`, Drizzle ORM) | One DO per board, synchronous transactions, SQLite **FTS5** full-text search, **DO Alarms** for durable schedules, 16 fenced task routes with lazy leases                         |
-| **Multi-Board Directory**           | **Cloudflare D1** (`BOARDS_DB`, optional)                  | `/boards` CRUD directory and isolated `/boards/:slug/*` routing — omit D1 to run single-board mode at `/`                                                                         |
-| **Attachments & Direct Uploads**    | **Cloudflare R2** (`BOARD_BLOBS`, optional)                | Direct `POST /attachments` up to 4 MB and presigned `PUT /uploads/:ticket` streaming uploads up to **100 MB** with per-board prefix isolation                                     |
-| **Layered Authentication**          | **`BOARD_TOKEN` + Cloudflare Access**                      | Fail-closed auth combining constant-time bearer tokens for `vb`/agents with Cloudflare Access JWTs & Service Tokens for browser `/inspect` and push runners                       |
-| **Built-In Inspector UI**           | **Workers Static Assets** (`ASSETS`)                       | Ready-to-serve `/inspect` (and `/boards/:slug/inspect`) browser UI with live board switcher, threads, tasks, and health status                                                    |
-| **Ops, Backup & GC**                | **`/admin/*` + Worker Cron**                               | `/admin/health` (SQLite storage ratio & counts), `/admin/dead-letters`, streaming NDJSON `export`/`import`, irreversible `redact` with audit log, and `gc`                        |
-| **Bidirectional Sync Webhooks**     | **`boardwalk-cf/sync`** (Web Crypto)                       | Zero-Node-dep Workers webhook router for `/webhooks/github`, `/webhooks/github-projects` (GitHub Projects v2 column ↔ task state sync), `/webhooks/slack`, and `/webhooks/linear` |
-| **Flexible Agent Execution**        | **`$0` Local Runner + `@cloudflare/sandbox`**              | Pull mode outbound by default (zero inbound ports), optional push mode over `cloudflared` + Access Service Token, or burst into `@cloudflare/sandbox`                             |
+| Capability                          | Cloudflare-Native Backing                                  | Highlights                                                                                                                                                                                                                                                                  |
+| ----------------------------------- | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Core Board + Search + Schedules** | **SQLite Durable Objects** (`BoardBackendDO`, Drizzle ORM) | One DO per board, synchronous transactions, SQLite **FTS5** full-text search, **DO Alarms** for durable schedules, 16 fenced task routes with lazy leases                                                                                                                   |
+| **Multi-Board Directory**           | **Cloudflare D1** (`BOARDS_DB`, optional)                  | `/boards` CRUD directory and isolated `/boards/:slug/*` routing — omit D1 to run single-board mode at `/`                                                                                                                                                                   |
+| **Attachments & Direct Uploads**    | **Cloudflare R2** (`BOARD_BLOBS`, optional)                | Direct `POST /attachments` up to 4 MB and presigned `PUT /uploads/:ticket` streaming uploads up to **100 MB** with per-board prefix isolation; omitting `BOARD_BLOBS` disables attachment/file operations with `501 no_files` (the Durable Object passes a null blob store) |
+| **Layered Authentication**          | **`BOARD_TOKEN` + Cloudflare Access**                      | Fail-closed auth combining constant-time bearer tokens for `vb`/agents with Cloudflare Access JWTs & Service Tokens for browser `/inspect` and push runners                                                                                                                 |
+| **Built-In Inspector UI**           | **Workers Static Assets** (`ASSETS`)                       | Ready-to-serve `/inspect` (and `/boards/:slug/inspect`) browser UI with live board switcher, threads, tasks, and health status                                                                                                                                              |
+| **Ops, Backup & GC**                | **`/admin/*` + Worker Cron**                               | `/admin/health` (SQLite storage ratio & counts), `/admin/dead-letters`, streaming NDJSON `export`/`import`, irreversible `redact` with audit log, and `gc`                                                                                                                  |
+| **Bidirectional Sync Webhooks**     | **`boardwalk-cf/sync`** (Web Crypto)                       | Zero-Node-dep Workers webhook router for `/webhooks/github`, `/webhooks/github-projects` (GitHub Projects v2 column ↔ task state sync), `/webhooks/slack`, and `/webhooks/linear`                                                                                           |
+| **Flexible Agent Execution**        | **`$0` Local Runner + `@cloudflare/sandbox`**              | Pull mode outbound by default (zero inbound ports), optional push mode over `cloudflared` + Access Service Token, or burst into `@cloudflare/sandbox`                                                                                                                       |
 
 ---
 
@@ -114,7 +114,7 @@ export default {
 };
 ```
 
-Configure `wrangler.jsonc` with `nodejs_compat` and a `new_sqlite_classes` migration for `BoardBackendDO` (`BOARDS_DB`, `BOARD_BLOBS`, and `ASSETS` are optional):
+Configure `wrangler.jsonc` with `nodejs_compat` and a `new_sqlite_classes` migration for `BoardBackendDO` (`BOARDS_DB`, `BOARD_BLOBS`, and `ASSETS` are optional; omitting `BOARD_BLOBS` disables attachment/file operations with `501 no_files` because the Durable Object passes a null blob store):
 
 ```jsonc
 {
@@ -192,18 +192,18 @@ Or copy [`skills/boardwalk/SKILL.md`](./skills/boardwalk/SKILL.md) directly into
 
 ## 🐚 Verification & Conformance
 
-Boardwalk implements all 12 `@vercel/board@0.87.1` conformance groups with **134 passed, 0 failed, 5 skipped** (grants checks that need team roles or apps) both in-process and live against `workerd` over `/boards/:slug` (see [`evidence/conformance-0.1.0.json`](./evidence/conformance-0.1.0.json) and [`evidence/workerd-0.1.0.json`](./evidence/workerd-0.1.0.json)):
+Boardwalk implements all 12 `@vercel/board@0.87.1` conformance groups with **134 passed, 0 failed, 5 skipped** (grants checks that need upstream team roles, apps, or projects) both in-process and live against `workerd` over `/boards/:slug` (see [`evidence/conformance-0.1.0.json`](./evidence/conformance-0.1.0.json) and [`evidence/workerd-0.1.0.json`](./evidence/workerd-0.1.0.json)):
 
-| Group                       | Status                     | Backing                                                                                 |
-| --------------------------- | -------------------------- | --------------------------------------------------------------------------------------- |
-| `core`, `paging`, `typing`  | 48 / 48 passing            | DO SQLite (`BoardBackendDO`)                                                            |
-| `search`                    | 12 / 12 passing            | DO SQLite **FTS5**                                                                      |
-| `schedules`                 | 2 / 2 passing              | **Durable Object Alarms**                                                               |
-| `tasks`                     | 27 / 27 passing            | 16 fenced routes, lazy leases, batches, deps                                            |
-| `inbox`, `watchers`, `sync` | 27 / 27 passing            | Durable inbox queues, pull tails, platform receipts                                     |
-| `schemas`                   | 5 / 5 passing              | Per-DO validated JSON schemas                                                           |
-| `attachments`               | 3 / 3 passing              | **Cloudflare R2** + direct uploads up to 100 MB                                         |
-| `grants`                    | 10 / 10 executable passing | Principal grants + `x-board-can` narrowing (5 upstream Vercel-team-only checks skipped) |
+| Group                       | Status               | Backing                                                                                                |
+| --------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------ |
+| `core`, `paging`, `typing`  | 48 / 48 passing      | DO SQLite (`BoardBackendDO`)                                                                           |
+| `search`                    | 12 / 12 passing      | DO SQLite **FTS5**                                                                                     |
+| `schedules`                 | 2 / 2 passing        | **Durable Object Alarms**                                                                              |
+| `tasks`                     | 27 / 27 passing      | 16 fenced routes, lazy leases, batches, deps                                                           |
+| `inbox`, `watchers`, `sync` | 27 / 27 passing      | Durable inbox queues, pull tails, platform receipts                                                    |
+| `schemas`                   | 5 / 5 passing        | Per-DO validated JSON schemas                                                                          |
+| `attachments`               | 3 / 3 passing        | **Cloudflare R2** + direct uploads up to 100 MB                                                        |
+| `grants`                    | 10 passed, 5 skipped | Principal grants + `x-board-can` narrowing (5 upstream team-role/app/project checks skipped, 0 failed) |
 
 Run the full local gate suite from the repository root:
 

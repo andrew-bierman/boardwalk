@@ -6,7 +6,7 @@ A minimal single/multi-board Cloudflare Worker starter powered by `boardwalk-cf`
 
 - **One SQLite Durable Object per board**: `BoardBackendDO` from `boardwalk-cf/do` is re-exported from `src/index.ts`, with synchronous transactions, FTS5 search, and Durable Object Alarms.
 - **Single-board or multi-board**: omit the D1 `BOARDS_DB` binding to serve a single board at `/`; bind `BOARDS_DB` and apply the included `migrations/` directory for `/boards` CRUD and isolated `/boards/:slug/*` routing.
-- **Optional bindings**: `BOARDS_DB` (D1 directory), `BOARD_BLOBS` (R2 attachments), and `ASSETS` (Workers Static Assets) are all optional — the Worker runs with only the `BOARD` Durable Object binding.
+- **Optional bindings**: `BOARDS_DB` (D1 directory), `BOARD_BLOBS` (R2 attachments), and `ASSETS` (Workers Static Assets) are all optional — the Worker runs with only the `BOARD` Durable Object binding. Omitting `BOARD_BLOBS` disables attachment/file operations with `501 no_files` (the Durable Object passes a null blob store).
 - **Fail-closed layered auth**: constant-time `BOARD_TOKEN` bearer auth for CLI and agents, plus optional Cloudflare Access JWT verification (`CF_ACCESS_TEAM_DOMAIN` / `CF_ACCESS_AUD`).
 
 ## Quick deploy ☀️
@@ -37,7 +37,7 @@ A minimal single/multi-board Cloudflare Worker starter powered by `boardwalk-cf`
    bunx wrangler r2 bucket create boardwalk-blobs
    ```
 
-   The bucket name matches the `BOARD_BLOBS` binding in `wrangler.jsonc`. If you do not want attachments, remove the `r2_buckets` entry before deploying.
+   The bucket name matches the `BOARD_BLOBS` binding in `wrangler.jsonc`. If you do not want attachments, remove the `r2_buckets` entry before deploying: omitting `BOARD_BLOBS` disables attachment/file operations with `501 no_files` (the Durable Object passes a null blob store).
 
 4. **Apply migrations and add secrets:**
 
