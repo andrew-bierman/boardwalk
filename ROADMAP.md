@@ -15,7 +15,7 @@
   - `schedules` (2/2): Cloudflare Durable Object Alarms (`alarm()`).
   - `tasks` (27/27): 16 fenced routes, lazy leases, dependencies, atomic batches, claim long-polling, hierarchical profile ownership.
   - `inbox` (14/14) & `typing` (6/6).
-  - `grants` (10/10 runnable, 0 `no_grants` skips): in-board principal/OIDC grants, lockout prevention, atomic `renameChannel` rewrites, live `trust.grants()` across the DO boundary.
+  - `grants` (10 passed, 5 skipped, 0 failed; the 5 skipped are upstream team-role/app/project checks): in-board principal/OIDC grants, lockout prevention, atomic `renameChannel` rewrites, live `trust.grants()` across the DO boundary.
   - `schemas` (5/5): schema registry + top-level fenced block validation.
   - `attachments` (3/3): R2-backed attachments (`BOARD_BLOBS`) up to 100 MB direct presigned uploads with SHA-256 verification.
   - `watchers` (3/3) & `sync` (10/10): sync imports/receipts/inboxes plus Workers-native GitHub Issues/PRs, GitHub Projects v2, Slack, and Linear webhook handlers.

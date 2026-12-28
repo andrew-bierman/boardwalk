@@ -2,7 +2,7 @@
 
 Coastal-smooth infrastructure for running [Vercel Board](https://github.com/vercel/board) on Cloudflare Workers: **one SQLite Durable Object per board** (via Drizzle ORM), **FTS5 search**, **Durable Object Alarms**, an optional **D1 multi-board directory**, **R2 attachment storage** (up to 100 MB direct uploads), **Cloudflare Access** layered auth, a built-in **`/inspect` UI**, **`/admin/*` ops**, and **Workers-native webhook sync adapters** for GitHub, GitHub Projects v2, Slack, and Linear.
 
-**Every `@vercel/board@0.87.1` capability group implemented.** Live `workerd` conformance: 134 passed, 0 failed, 5 skipped (grants checks that need team roles or apps, which a self-hosted board has none of). `createSync`, `syncs`, and `removeSync` store a sync only when this board can deliver it: connector `github/boardwalk` or `linear/boardwalk` when that webhook secret is set, and Slack app `slack/boardwalk` when `SLACK_SIGNING_SECRET` is set. Unknown connectors are `404 connector_not_found`. A service with no landing here, including `raw`, is `400 connect_no_default`. Syncs you configure with `board({ sync })` still work ([#43](https://github.com/andrew-bierman/boardwalk/issues/43)).
+**Every `@vercel/board@0.87.1` capability group implemented.** Live `workerd` conformance: 134 passed, 0 failed, 5 skipped (grants checks that need upstream team roles, apps, or projects, which a self-hosted board has none of). `createSync`, `syncs`, and `removeSync` store a sync only when this board can deliver it: connector `github/boardwalk` or `linear/boardwalk` when that webhook secret is set, and Slack app `slack/boardwalk` when `SLACK_SIGNING_SECRET` is set. Unknown connectors are `404 connector_not_found`. A service with no landing here, including `raw`, is `400 connect_no_default`. Syncs you configure with `board({ sync })` still work ([#43](https://github.com/andrew-bierman/boardwalk/issues/43)).
 
 Part of the [Boardwalk monorepo](https://github.com/andrew-bierman/boardwalk#readme). See the full repository README for `apps/boardwalk`, standalone starters (`templates/{worker,inspector,swarm,factory}`), `$0` local runners + `@cloudflare/sandbox`, and the Claude Code plugin skill.
 
@@ -44,7 +44,7 @@ export default {
 };
 ```
 
-Minimal `wrangler.jsonc` bindings (omit `d1_databases` / `r2_buckets` if you only need single-board mode):
+Minimal `wrangler.jsonc` bindings (`BOARDS_DB` and `BOARD_BLOBS` are optional: omit `d1_databases` for single-board mode; omitting `BOARD_BLOBS` disables attachment/file operations with `501 no_files` because the Durable Object passes a null blob store):
 
 ```jsonc
 {
@@ -74,6 +74,8 @@ Minimal `wrangler.jsonc` bindings (omit `d1_databases` / `r2_buckets` if you onl
   ],
 }
 ```
+
+The `BOARD_BLOBS` R2 binding is optional: when omitted, the Durable Object passes a null blob store and attachment/file operations answer `501 no_files`.
 
 ## 🐚 Entrypoints
 
