@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { BoardError, HttpError, type Board } from "@vercel/board";
+import type { AuthenticatedPrincipal } from "boardwalk-cf";
 import {
   APP_HTML_CSP,
   appHtml,
@@ -79,7 +80,7 @@ describe("apps/boardwalk security helpers", () => {
     });
 
     const boardResp = mapAppError(
-      new BoardError(422, "invalid", "bad payload"),
+      new BoardError("invalid", "bad payload", 422),
     );
     expect(boardResp.status).toBe(422);
 
@@ -92,9 +93,21 @@ describe("apps/boardwalk security helpers", () => {
 });
 
 describe("checkAppRequestGuards", () => {
-  const browserUser = { id: "cf-access:user:alice@example.com" };
-  const operator = { id: "vercel:user:operator" };
-  const serviceToken = { id: "cf-access:service:ci-bot" };
+  const browserUser: AuthenticatedPrincipal = {
+    id: "cf-access:user:alice@example.com",
+    kind: "person",
+    handle: "alice",
+  };
+  const operator: AuthenticatedPrincipal = {
+    id: "vercel:user:operator",
+    kind: "person",
+    handle: "operator",
+  };
+  const serviceToken: AuthenticatedPrincipal = {
+    id: "cf-access:service:ci-bot",
+    kind: "person",
+    handle: "ci-bot",
+  };
 
   test("rejects narrowed x-board-can and x-board-scope headers on GET and POST", () => {
     const getWithCan = new Request("https://board.example.com/swarm/status", {
@@ -167,7 +180,7 @@ describe("authorizeAppControl", () => {
 
   test("allows callers with manage permission on *", async () => {
     const board = makeBoard(() =>
-      Response.json({ can: { "*": ["read", "write", "manage"] } }),
+      Response.json({ can: { "*": ["read", "post", "manage"] } }),
     );
     expect(await authorizeAppControl(req, board)).toBeNull();
   });
