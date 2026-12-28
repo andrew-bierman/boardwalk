@@ -126,7 +126,7 @@ export function buildFactoryChecklist(
       configured: bindings.r2Blobs,
       detail: bindings.r2Blobs
         ? "Bound for durable attachments & direct uploads"
-        : "Optional — attachments use DO SQLite inline storage",
+        : "Optional — attachments disabled (501 no_files) until BOARD_BLOBS is bound",
     },
     {
       key: "assets",
