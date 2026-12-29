@@ -1424,4 +1424,107 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
       cluster.closeAll();
     }
   });
+
+  test("the live dashboard's script refreshes stats on board events and surfaces stop errors", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const app = createBoardwalkApp({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+      });
+      const env: BoardwalkAppEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "live-secret",
+        BOARD_URL: "https://boardwalk.example",
+      };
+      const headers = { authorization: "Bearer live-secret" };
+      const script = await (
+        await app.fetch(
+          new Request("https://boardwalk.example/swarm/live.js", { headers }),
+          env,
+        )
+      ).text();
+
+      const fetchedUrls: string[] = [];
+      const listeners = new Map<string, (ev: { data: string }) => void>();
+      const runsListeners = new Map<
+        string,
+        (ev: unknown) => Promise<void> | void
+      >();
+      const feed = {
+        innerHTML: "",
+        children: [],
+        prepend: () => {},
+      };
+      const stats = { innerHTML: "" };
+      const feedback = { textContent: "" };
+      const runsEl = {
+        innerHTML: "",
+        addEventListener: (
+          name: string,
+          cb: (ev: unknown) => Promise<void> | void,
+        ) => {
+          runsListeners.set(name, cb);
+        },
+      };
+      const page = {
+        getElementById: (id: string) => {
+          if (id === "event-feed") return feed;
+          if (id === "task-stats") return stats;
+          if (id === "runs-body") return runsEl;
+          if (id === "launch-feedback") return feedback;
+          return null;
+        },
+        createElement: () => ({ className: "", textContent: "" }),
+      };
+      class Source {
+        addEventListener(name: string, run: (ev: { data: string }) => void) {
+          listeners.set(name, run);
+        }
+      }
+      class FakeButton {
+        disabled = false;
+        dataset: Record<string, string> = { stop: "run-1" };
+      }
+      const mockFetch = async (url: string) => {
+        fetchedUrls.push(url);
+        if (url === "/swarm/api/live?once=1") {
+          return new Response(
+            'event: snapshot\ndata: {"tasksByState":{"ready":[{"id":"t1"}]},"runs":[],"recentEvents":[]}\n\n',
+            { status: 200 },
+          );
+        }
+        return Response.json(
+          { error: { message: "permission denied" } },
+          { status: 403 },
+        );
+      };
+
+      new Function(
+        "document",
+        "EventSource",
+        "fetch",
+        "HTMLButtonElement",
+        script,
+      )(page, Source, mockFetch, FakeButton);
+
+      listeners.get("board")!({
+        data: JSON.stringify({
+          type: "task.created",
+          createdAt: "2026-12-29T00:00:00Z",
+        }),
+      });
+      await Bun.sleep(220);
+      expect(fetchedUrls).toContain("/swarm/api/live?once=1");
+      expect(stats.innerHTML).toContain("ready");
+
+      const btn = new FakeButton();
+      await runsListeners.get("click")!({ target: btn });
+      expect(btn.disabled).toBe(false);
+      expect(feedback.textContent).toBe("Stop failed: permission denied");
+    } finally {
+      cluster.closeAll();
+    }
+  });
 });
