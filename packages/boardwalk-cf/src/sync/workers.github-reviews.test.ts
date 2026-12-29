@@ -312,7 +312,10 @@ describe("GitHub pull request reviews", () => {
     const send = receiver(team);
     for (const body of [null, "", "  \n"]) {
       expect(
-        await send("pull_request_review", reviewEvent("commented", 1, { body })),
+        await send(
+          "pull_request_review",
+          reviewEvent("commented", 1, { body }),
+        ),
       ).toMatchObject({ ignored: true, reason: "empty_review" });
     }
     expect(
