@@ -70,6 +70,29 @@ const SLACK_SKIN_TONE_PATTERN = /::skin-tone-\d+$/;
 const DEFAULT_ROUTER_BASE_PATH = "/webhooks";
 const DEFAULT_LINEAR_TOLERANCE_SECONDS = 300;
 
+/** The newest review verdict on a pull request's thread, and when it was submitted. */
+const REVIEW_LABEL = "github.review";
+const REVIEW_MARK = "github.review_submitted_at";
+/** A failing workflow's conclusion on a pull request's thread: one label per workflow. */
+const CHECKS_PREFIX = "github.checks.";
+/** When the run behind a workflow's label started, under the same workflow name. */
+const CHECKS_MARK_PREFIX = "github.checks_at.";
+/** The longest key a board label has, per the protocol. */
+const LABEL_KEY_MAX = 64;
+/** Conclusions that mean a workflow failed. A cancelled run was usually superseded. */
+const FAILED_CONCLUSIONS: ReadonlySet<string> = new Set([
+  "failure",
+  "timed_out",
+  "startup_failure",
+]);
+/** Who CI results are posted as, so they don't read as the person who pushed. */
+const GITHUB_ACTIONS_USER = {
+  id: 41898282,
+  login: "github-actions[bot]",
+  name: "GitHub Actions",
+  type: "Bot",
+};
+
 /** Per-Board serialization chain for `ensureSyncEntriesRegistered`. */
 const registrationChains = new WeakMap<Board, Promise<void>>();
 
@@ -155,6 +178,28 @@ function orderAgainst(
   const last = applied === undefined ? null : providerTimeMs(applied);
   if (incoming === null || last === null || incoming > last) return "newer";
   return incoming === last ? "same" : "older";
+}
+
+/**
+ * The failing-workflow labels a push at `pushedAt` leaves behind: those whose
+ * run started before it. A run the push itself started keeps its label, however
+ * late the push's own event arrives.
+ */
+function outdatedChecks(
+  held: Record<string, string>,
+  pushedAt: string | null,
+): string[] {
+  return Object.keys(held).filter((name) => {
+    if (!name.startsWith(CHECKS_PREFIX)) return false;
+    const startedAt = usableStamp(
+      held[`${CHECKS_MARK_PREFIX}${name.slice(CHECKS_PREFIX.length)}`],
+    );
+    return (
+      startedAt === null ||
+      pushedAt === null ||
+      orderAgainst(startedAt, pushedAt) === "older"
+    );
+  });
 }
 
 /**
@@ -341,6 +386,28 @@ async function ensureSyncEntriesRegistered(
   }
 }
 
+/**
+ * What makes a lifecycle event a verdict on its subject (a review, a CI run)
+ * rather than a change to it: it never touches the subject's title or body, and
+ * is ordered only against verdicts of its own kind.
+ */
+interface VerdictDelivery {
+  /**
+   * The label holding when the last verdict of this kind was given. It stands in
+   * for the subject's lifecycle mark, so neither can make the other look stale.
+   */
+  markLabel: string;
+  /** The labels of the reply itself; the event's own labels go on the thread. */
+  replyLabels: Record<string, string>;
+  /**
+   * The labels of the thread's root when this event has to open the thread, or
+   * null for an event that knows its subject only by number. Such an event opens
+   * the thread with its own text, as an early comment does, and the subject's
+   * details land as a reply once they arrive.
+   */
+  rootLabels: Record<string, string> | null;
+}
+
 interface DeliveryInput {
   board: Board;
   syncKey: string;
@@ -377,6 +444,8 @@ interface DeliveryInput {
    * text up to date.
    */
   carriesText?: boolean;
+  /** Set when the event is a verdict on the thread's subject. */
+  verdict?: VerdictDelivery;
 }
 
 interface DeliveryResult {
@@ -708,7 +777,9 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
       );
       const rootOriginMessage = `root:${ev.thread}`;
 
-      const markLabel = `${input.platform}.lifecycle_updated_at`;
+      const verdict = input.verdict;
+      const markLabel =
+        verdict?.markLabel ?? `${input.platform}.lifecycle_updated_at`;
       const marked: Record<string, string> =
         stamp === null ? labels : { ...labels, [markLabel]: stamp };
 
@@ -727,13 +798,30 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
           if (!isRefusal(error)) throw error;
         }
         const applied = root?.labels[markLabel];
+        const held: Record<string, string> = root?.labels ?? {};
+        const unset = [
+          ...ev.unset.filter(
+            (name) => root === null || Object.hasOwn(held, name),
+          ),
+          ...(ev.owns?.includes(CHECKS_PREFIX) === true
+            ? outdatedChecks(held, stamp)
+            : []),
+        ];
+        const unsetting = unset.length > 0 ? { unset } : {};
         if (stamp !== null && root !== null) {
-          const held = root.labels;
           const order = orderAgainst(stamp, applied);
-          stale = order === "older";
+          // A review and its dismissal carry the same time, and the dismissal is
+          // always the later of the two.
+          const dismissed =
+            order === "same" &&
+            held[REVIEW_LABEL] === "dismissed" &&
+            labels[REVIEW_LABEL] !== undefined &&
+            labels[REVIEW_LABEL] !== "dismissed";
+          stale = order === "older" || dismissed;
           sameStamp = order === "same";
           unchanged =
             order === "same" &&
+            unset.length === 0 &&
             Object.entries(labels).every(
               ([name, value]) => held[name] === value,
             );
@@ -769,6 +857,7 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
             try {
               await input.board.label(existing.thread, {
                 set: marked,
+                ...unsetting,
                 ...(root !== null
                   ? { if: { [markLabel]: applied ?? null } }
                   : {}),
@@ -780,9 +869,18 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
           }
           if (
             (stamp === null || markRefused) &&
-            Object.keys(labels).length > 0
+            (Object.keys(labels).length > 0 || unset.length > 0)
           ) {
-            await input.board.label(existing.thread, { set: labels });
+            try {
+              await input.board.label(existing.thread, {
+                set: labels,
+                ...unsetting,
+              });
+            } catch (error) {
+              // A verdict's reply says all its label does, so a thread that
+              // takes no more labels must not cost it the reply.
+              if (verdict === undefined || !isRefusal(error)) throw error;
+            }
           }
         }
 
@@ -845,7 +943,9 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
           titled !== null &&
           titled.text !== rootText &&
           !titled.text.startsWith(`${rootText}\n\n`);
-        if (ev.retitled === true || ev.reply === null || outdated) {
+        // A verdict with nothing to say has only labels to bring up to date.
+        const restates = ev.reply === null && verdict === undefined;
+        if (ev.retitled === true || restates || outdated) {
           if (hasLifecycleRoot) {
             // The lifecycle root is named by its own origin message: when a
             // comment arrived first it is a reply, and the thread's root is
@@ -895,7 +995,7 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
             author: ev.author,
             re: existing.thread,
             text: ev.reply,
-            labels,
+            labels: verdict?.replyLabels ?? labels,
             origin: {
               channel: ev.channel,
               thread: ev.thread,
@@ -922,6 +1022,50 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
           eventId,
           messageId: null,
           channel: ev.channel,
+        };
+      }
+
+      if (verdict !== undefined) {
+        // A verdict with nothing to say doesn't open a thread.
+        if (ev.reply === null) {
+          return {
+            mode: "import",
+            eventId,
+            messageId: null,
+            channel: input.boardChannel,
+          };
+        }
+        const opened = await input.board.syncImport({
+          op: "post",
+          from: input.syncKey,
+          author: ev.author,
+          channel: input.boardChannel,
+          text: verdict.rootLabels === null ? ev.reply : rootText,
+          labels: verdict.rootLabels ?? { ...verdict.replyLabels, ...marked },
+          origin: {
+            channel: ev.channel,
+            thread: ev.thread,
+            subthread: null,
+            message:
+              verdict.rootLabels === null
+                ? `lifecycle:${eventId}`
+                : rootOriginMessage,
+            context: null,
+          },
+          id:
+            verdict.rootLabels === null
+              ? eventId
+              : await boundEventId(`${input.eventId}:root`),
+        });
+        // With the subject's own root in place, the verdict lands as a reply.
+        if (verdict.rootLabels !== null && opened.message !== null) {
+          return deliverSyncEvent(input);
+        }
+        return {
+          mode: "import",
+          eventId,
+          messageId: opened.message,
+          channel: input.boardChannel,
         };
       }
 
@@ -975,10 +1119,24 @@ export interface GitHubWebhookHandlerOptions {
       ) => string | null | undefined);
   /** `"inbox"` (default) calls `board.inboxPush`; `"import"` calls `board.syncImport`. */
   mode?: SyncDeliveryMode;
-  /** Ignore webhook events authored by GitHub bot accounts (default `false`). */
+  /**
+   * Ignore webhook events authored by GitHub bot accounts (default `false`).
+   * Reviews count by their reviewer. CI results are never ignored: a run is
+   * GitHub's verdict on the commit, whichever account pushed it, and a pull
+   * request a bot opened needs its failures most.
+   */
   ignoreBots?: boolean;
-  /** Ignore webhook events authored by this GitHub numeric user ID. */
+  /**
+   * Ignore webhook events authored by this GitHub numeric user ID. CI results
+   * are exempt, as they are from `ignoreBots`.
+   */
   botUserId?: number;
+  /**
+   * Which completed workflow runs post a reply: `"failures"` (default) only
+   * those that failed, `"all"` every one. A passing run still clears its
+   * workflow's `github.checks.*` label either way.
+   */
+  ciReplies?: "failures" | "all";
   /** Auto-register `{ key: syncKey, platform: "github" }` in `"import"` mode (default `true`). */
   autoRegister?: boolean;
   /** Maximum accepted webhook body size in bytes (default `1_048_576` = 1 MiB). */
@@ -1022,9 +1180,242 @@ function extractGitHubRepo(payload: Record<string, unknown>): string | null {
   return null;
 }
 
+/** The event-specific half of a `DeliveryInput`. */
+type EventDelivery = Pick<
+  DeliveryInput,
+  "eventId" | "event" | "updatedAt" | "verdict"
+>;
+
+/** What a review's reply opens with, by its state. */
+function reviewHeadline(
+  state: string,
+  number: number,
+  reviewer: string,
+  actor: string,
+): string {
+  switch (state) {
+    case "approved":
+      return `Pull request #${number} approved by @${reviewer}`;
+    case "changes_requested":
+      return `Changes requested on pull request #${number} by @${reviewer}`;
+    case "dismissed":
+      return `Review of pull request #${number} by @${reviewer} dismissed by @${actor}`;
+    default:
+      return `Pull request #${number} reviewed by @${reviewer}`;
+  }
+}
+
+/** A submitted or dismissed review as a reply in its pull request's thread. */
+function reviewDelivery(input: {
+  syncKey: string;
+  repo: string;
+  number: number;
+  pull: Record<string, unknown>;
+  review: Record<string, unknown>;
+  state: string;
+  actor: NormalizedAuthor;
+  eventId: string;
+}): EventDelivery {
+  const { syncKey, repo, number, pull, review, state, actor } = input;
+  const reviewer = parseGitHubAuthor(syncKey, review.user).author.handle;
+  const reviewUrl = asNonEmptyString(review.html_url);
+  const body = asNonEmptyString(review.body);
+  // A comment is no verdict, so it leaves the last one standing.
+  const decides =
+    state === "approved" ||
+    state === "changes_requested" ||
+    state === "dismissed";
+  const reviewId = asNumber(review.id);
+  const pullUpdatedAt = usableStamp(asNonEmptyString(pull.updated_at));
+  const merged =
+    pull.merged === true || asNonEmptyString(pull.merged_at) !== null;
+
+  return {
+    eventId: input.eventId,
+    event: {
+      channel: `${syncKey}:${repo}`,
+      thread: `${syncKey}:${repo}#${number}`,
+      kind: "lifecycle",
+      type: state === "dismissed" ? "review.dismissed" : "review.submitted",
+      title: `#${number}: ${asNonEmptyString(pull.title) ?? `#${number}`}`,
+      url: asNonEmptyString(pull.html_url),
+      body: asString(pull.body),
+      labels: decides ? { [REVIEW_LABEL]: state } : {},
+      unset: [],
+      reply: fitText(
+        [
+          reviewHeadline(state, number, reviewer, actor.handle),
+          ...(reviewUrl === null ? [] : [`\n${reviewUrl}`]),
+          ...(body === null ? [] : [`\n\n${body}`]),
+        ].join(""),
+      ),
+      createRoot: false,
+      author: actor,
+    },
+    updatedAt: decides ? asNonEmptyString(review.submitted_at) : null,
+    verdict: {
+      markLabel: REVIEW_MARK,
+      replyLabels: {
+        "github.repo": repo,
+        "github.kind": "review",
+        "github.number": String(number),
+        ...(reviewId === null ? {} : { "github.review_id": String(reviewId) }),
+        [REVIEW_LABEL]: state,
+      },
+      rootLabels: {
+        "github.repo": repo,
+        "github.kind": "pr",
+        "github.number": String(number),
+        "github.state": asNonEmptyString(pull.state) ?? "open",
+        ...(merged ? { "github.merged": "true" } : {}),
+        ...(pullUpdatedAt === null
+          ? {}
+          : { "github.lifecycle_updated_at": pullUpdatedAt }),
+      },
+    },
+  };
+}
+
+/** A workflow as a label key names it: its file's name, which a rename of its title keeps. */
+function workflowSlug(run: Record<string, unknown>): string {
+  const path = asNonEmptyString(run.path)?.replace(/@.*$/, "");
+  const file = path?.slice(path.lastIndexOf("/") + 1).replace(/\.ya?ml$/i, "");
+  const slug = (file ?? asNonEmptyString(run.name) ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, LABEL_KEY_MAX - CHECKS_MARK_PREFIX.length);
+  return slug.length > 0
+    ? slug
+    : `workflow-${String(asNumber(run.workflow_id) ?? "unknown")}`;
+}
+
+/**
+ * The pull requests of this repository a run is still a verdict on, by number.
+ * A run of a commit its pull request has moved past says nothing about it now.
+ */
+function currentPullNumbers(
+  run: Record<string, unknown>,
+  repository: Record<string, unknown>,
+): number[] {
+  const pulls = Array.isArray(run.pull_requests) ? run.pull_requests : [];
+  const repoId = asNumber(repository.id);
+  const numbers = new Set<number>();
+  for (const pull of pulls) {
+    if (!isRecord(pull)) continue;
+    const number = asNumber(pull.number);
+    const head = isRecord(pull.head) ? asNonEmptyString(pull.head.sha) : null;
+    const base = isRecord(pull.base) ? pull.base : {};
+    const baseRepoId = isRecord(base.repo) ? asNumber(base.repo.id) : null;
+    if (number === null) continue;
+    if (head !== null && head !== run.head_sha) continue;
+    // A fork's run lists the pull request it has open upstream.
+    if (repoId !== null && baseRepoId !== null && baseRepoId !== repoId) {
+      continue;
+    }
+    numbers.add(number);
+  }
+  return [...numbers];
+}
+
+/** A completed workflow run as a verdict in one of its pull requests' threads. */
+function workflowRunDelivery(input: {
+  syncKey: string;
+  repo: string;
+  repoUrl: string;
+  number: number;
+  run: Record<string, unknown>;
+  conclusion: string;
+  replies: boolean;
+  eventId: string;
+}): EventDelivery {
+  const { syncKey, repo, number, run, conclusion } = input;
+  const slug = workflowSlug(run);
+  const checkLabel = `${CHECKS_PREFIX}${slug}`;
+  const failed = FAILED_CONCLUSIONS.has(conclusion);
+  const passed = conclusion === "success";
+  const name = asNonEmptyString(run.name) ?? slug;
+  const sha = asNonEmptyString(run.head_sha);
+  const runUrl = asNonEmptyString(run.html_url);
+  const runId = asNumber(run.id);
+
+  return {
+    eventId: input.eventId,
+    event: {
+      channel: `${syncKey}:${repo}`,
+      thread: `${syncKey}:${repo}#${number}`,
+      kind: "lifecycle",
+      type: failed ? "ci.failed" : passed ? "ci.passed" : "ci.completed",
+      title: `#${number}`,
+      url: `${input.repoUrl}/pull/${number}`,
+      labels: failed ? { [checkLabel]: conclusion } : {},
+      unset: passed ? [checkLabel] : [],
+      reply: input.replies
+        ? fitText(
+            [
+              `${name} concluded ${conclusion} on pull request #${number}`,
+              ...(sha === null ? [] : [` at ${sha.slice(0, 7)}`]),
+              ...(runUrl === null ? [] : [`\n${runUrl}`]),
+            ].join(""),
+          )
+        : null,
+      createRoot: false,
+      author: parseGitHubAuthor(syncKey, GITHUB_ACTIONS_USER).author,
+    },
+    // A re-run keeps its run's id and creation time, but starts again.
+    updatedAt:
+      failed || passed
+        ? (asNonEmptyString(run.run_started_at) ??
+          asNonEmptyString(run.updated_at))
+        : null,
+    verdict: {
+      markLabel: `${CHECKS_MARK_PREFIX}${slug}`,
+      replyLabels: {
+        "github.repo": repo,
+        "github.kind": "workflow_run",
+        "github.number": String(number),
+        "github.checks": conclusion,
+        ...(runId === null ? {} : { "github.run_id": String(runId) }),
+        ...(sha === null ? {} : { "github.head_sha": sha }),
+      },
+      rootLabels: null,
+    },
+  };
+}
+
 /**
  * Creates a Cloudflare Worker `fetch` handler for GitHub Issues & PRs webhooks
- * (`ping`, `issues`, `issue_comment`, `pull_request`, `pull_request_review_comment`).
+ * (`ping`, `issues`, `issue_comment`, `pull_request`,
+ * `pull_request_review_comment`, `pull_request_review`, `workflow_run`).
+ *
+ * Reviews and CI results are verdicts: replies in the pull request's own
+ * thread, by the reviewer and by GitHub Actions.
+ *
+ * - A `submitted` or `dismissed` review replies with its verdict and body. The
+ *   thread's `github.review` label is the newest verdict (`approved`,
+ *   `changes_requested`, `dismissed`), not GitHub's merge decision over every
+ *   reviewer. A `commented` review leaves it as it was, and one with no body is
+ *   ignored: it only holds inline comments, which arrive on their own.
+ * - A `completed` workflow run replies when it failed (see `ciReplies`), labeled
+ *   `github.checks=<conclusion>`. The thread carries
+ *   `github.checks.<workflow file>=<conclusion>` for each workflow whose latest
+ *   run failed, until that workflow passes or a new commit is pushed; one
+ *   workflow's pass never hides another's failure. A run for several pull
+ *   requests lands in each one's thread. A run with no pull request at its
+ *   commit is ignored, which includes those of forks: GitHub names none on them.
+ *
+ * In `"import"` mode each kind of verdict is ordered by its own mark
+ * (`github.review_submitted_at`, `github.checks_at.<workflow file>`), never by
+ * `github.lifecycle_updated_at`. So a late verdict can't make a newer pull
+ * request event look stale, and an older review or run delivered late still
+ * replies but doesn't change the label. In `"inbox"` mode events are queued as
+ * they arrive, and ordering is up to whoever reads the inbox.
+ *
+ * When the board has no thread for the pull request yet, a review opens it with
+ * the title and body it carries, then replies. A failed run knows only the
+ * number, so its result opens the thread, as an early comment does, and the
+ * pull request's details land as a reply when they arrive. A run that posts no
+ * reply opens nothing.
  */
 export function createGitHubWebhookHandler(
   options: GitHubWebhookHandlerOptions,
@@ -1033,6 +1424,7 @@ export function createGitHubWebhookHandler(
   const ignoreBots = options.ignoreBots ?? false;
   const autoRegister = options.autoRegister ?? true;
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_WEBHOOK_BODY_MAX_BYTES;
+  const ciReplies = options.ciReplies ?? "failures";
 
   return async (request: Request): Promise<Response> => {
     if (request.method !== "POST") {
@@ -1076,7 +1468,9 @@ export function createGitHubWebhookHandler(
       eventName !== "issues" &&
       eventName !== "issue_comment" &&
       eventName !== "pull_request" &&
-      eventName !== "pull_request_review_comment"
+      eventName !== "pull_request_review_comment" &&
+      eventName !== "pull_request_review" &&
+      eventName !== "workflow_run"
     ) {
       return jsonResponse({
         ok: true,
@@ -1086,10 +1480,10 @@ export function createGitHubWebhookHandler(
       });
     }
 
-    // Guard against swapped X-GitHub-Event header delivering a comment payload under issues/pull_request
+    // Guard against swapped X-GitHub-Event header delivering a comment or review payload under issues/pull_request
     if (
       (eventName === "issues" || eventName === "pull_request") &&
-      isRecord(parsed.comment)
+      (isRecord(parsed.comment) || isRecord(parsed.review))
     ) {
       return jsonResponse({
         ok: true,
@@ -1127,14 +1521,135 @@ export function createGitHubWebhookHandler(
     const bodyHash = (await sha256Hex(bodyRead.bytes)).slice(0, 32);
     const externalChannel = `${options.syncKey}:${repo}`;
 
+    if (eventName === "workflow_run") {
+      const ignored = (reason: string): Response =>
+        jsonResponse({
+          ok: true,
+          ignored: true,
+          reason,
+          event: eventName,
+          action,
+          repo,
+        });
+      if (action !== "completed") return ignored("unsupported_action");
+      const run = isRecord(parsed.workflow_run) ? parsed.workflow_run : null;
+      const conclusion = run ? asNonEmptyString(run.conclusion) : null;
+      if (run === null || conclusion === null) {
+        return jsonResponse({ ok: false, error: "missing_workflow_run" }, 400);
+      }
+      const replies = ciReplies === "all" || FAILED_CONCLUSIONS.has(conclusion);
+      if (!replies && conclusion !== "success") {
+        return ignored("inconclusive_run");
+      }
+      const repository = isRecord(parsed.repository) ? parsed.repository : {};
+      const numbers = currentPullNumbers(run, repository);
+      if (numbers.length === 0) return ignored("no_pull_request");
+
+      const deliveries: (DeliveryResult & { number: number })[] = [];
+      for (const number of numbers) {
+        const delivered = await deliverOrRefuse({
+          board: options.board,
+          syncKey: options.syncKey,
+          platform: "github",
+          mode: delivery.mode,
+          autoRegister,
+          boardChannel: delivery.channel,
+          raw: parsed,
+          ...workflowRunDelivery({
+            syncKey: options.syncKey,
+            repo,
+            repoUrl:
+              asNonEmptyString(repository.html_url) ??
+              `https://github.com/${repo}`,
+            number,
+            run,
+            conclusion,
+            replies,
+            // One run is one event in each of its pull requests' threads.
+            eventId: `${options.syncKey}:github:${eventName}:${action}:${number}:${bodyHash}`,
+          }),
+        });
+        // GitHub redelivers the whole run, and what already landed dedupes.
+        if (delivered instanceof Response) return delivered;
+        deliveries.push({ number, ...delivered });
+      }
+      return jsonResponse({
+        ok: true,
+        event: eventName,
+        action,
+        repo,
+        conclusion,
+        deliveries,
+      });
+    }
+
     let event: NormalizedEvent;
     let eventId: string;
     let actorMeta: { author: NormalizedAuthor; userId: number | null };
-    let importLabels: Record<string, string>;
-    let updatedAt: string | null;
+    let importLabels: Record<string, string> | undefined;
+    let updatedAt: string | null | undefined;
     let carriesText = false;
+    let verdict: VerdictDelivery | undefined;
 
-    if (eventName === "issues" || eventName === "pull_request") {
+    if (eventName === "pull_request_review") {
+      const review = isRecord(parsed.review) ? parsed.review : null;
+      const pull = isRecord(parsed.pull_request) ? parsed.pull_request : null;
+      const number = pull ? asNumber(pull.number) : null;
+      if (review === null || pull === null || number === null) {
+        return jsonResponse({ ok: false, error: "missing_review" }, 400);
+      }
+      if (action !== "submitted" && action !== "dismissed") {
+        return jsonResponse({
+          ok: true,
+          ignored: true,
+          reason: "unsupported_action",
+          event: eventName,
+          action,
+          repo,
+        });
+      }
+
+      // A dismissal is by whoever dismissed the review, not by its reviewer.
+      actorMeta = parseGitHubAuthor(
+        options.syncKey,
+        action === "dismissed"
+          ? (parsed.sender ?? review.user)
+          : (review.user ?? parsed.sender),
+      );
+      if (
+        (options.botUserId !== undefined &&
+          actorMeta.userId === options.botUserId) ||
+        (ignoreBots && actorMeta.author.isBot)
+      ) {
+        return jsonResponse({ ok: true, ignored: true, reason: "bot_event" });
+      }
+
+      const state =
+        action === "dismissed"
+          ? "dismissed"
+          : (asNonEmptyString(review.state)?.toLowerCase() ?? "commented");
+      if (state === "commented" && asNonEmptyString(review.body) === null) {
+        return jsonResponse({
+          ok: true,
+          ignored: true,
+          reason: "empty_review",
+          event: eventName,
+          action,
+          repo,
+        });
+      }
+
+      ({ event, eventId, updatedAt, verdict } = reviewDelivery({
+        syncKey: options.syncKey,
+        repo,
+        number,
+        pull,
+        review,
+        state,
+        actor: actorMeta.author,
+        eventId: `${options.syncKey}:github:${eventName}:${action}:${bodyHash}`,
+      }));
+    } else if (eventName === "issues" || eventName === "pull_request") {
       const subjectKey = eventName === "issues" ? "issue" : "pull_request";
       const subject = isRecord(parsed[subjectKey])
         ? (parsed[subjectKey] as Record<string, unknown>)
@@ -1192,6 +1707,8 @@ export function createGitHubWebhookHandler(
         reply: replyText,
         createRoot: action === "opened",
         ...(action === "edited" ? { retitled: true } : {}),
+        // The checks of the commits before a push say nothing about it.
+        ...(action === "synchronize" ? { owns: [CHECKS_PREFIX] } : {}),
         author: actorMeta.author,
       };
       eventId = `${options.syncKey}:github:${eventName}:${action}:${bodyHash}`;
@@ -1306,6 +1823,7 @@ export function createGitHubWebhookHandler(
       importLabels,
       updatedAt,
       carriesText,
+      verdict,
     });
     if (delivered instanceof Response) return delivered;
 
