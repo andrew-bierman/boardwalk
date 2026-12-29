@@ -47,6 +47,18 @@ function tree(files: Record<string, string>): string {
 
 const json = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`;
 
+/** Runs the script the way the workflow does, as a process of its own. */
+function cli(args: readonly string[]): { code: number; stdout: string } {
+  const result = Bun.spawnSync(
+    [process.execPath, "run", here("./upstream-drift.ts"), ...args],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  return {
+    code: result.exitCode,
+    stdout: new TextDecoder().decode(result.stdout),
+  };
+}
+
 /** A workspace shaped like this repo: some members pin upstream, one does not. */
 function workspace(version = "0.87.1"): string {
   return tree({
@@ -195,6 +207,13 @@ describe("readConformance", () => {
   test("is null without a receipt", () => {
     expect(readConformance(join(tree({}), "receipt.json"))).toBeNull();
   });
+
+  test("rejects a receipt that has no list of checks", () => {
+    const root = tree({ "receipt.json": json({ ok: true }) });
+    expect(() => readConformance(join(root, "receipt.json"))).toThrow(
+      "has no checks",
+    );
+  });
 });
 
 describe("parseGate", () => {
@@ -279,6 +298,85 @@ describe("renderReport", () => {
         conformance: null,
       }),
     ).toBe("`@vercel/board` is in sync: pinned 0.89.0, latest 0.89.0.\n");
+  });
+});
+
+describe("the command line", () => {
+  test("status prints the step outputs the workflow reads", () => {
+    const pinned = readPinnedVersion(findPins(here("..")));
+    const { code, stdout } = cli(["status", "--latest", "999.0.0"]);
+    expect(code).toBe(0);
+    expect(stdout.split("\n")).toEqual([
+      `pinned=${pinned}`,
+      "latest=999.0.0",
+      "drift=true",
+      `title=${issueTitle(pinned, "999.0.0")}`,
+      "",
+    ]);
+  });
+
+  test("status reports no drift at the pinned version", () => {
+    const pinned = readPinnedVersion(findPins(here("..")));
+    const { code, stdout } = cli(["status", "--latest", pinned]);
+    expect(code).toBe(0);
+    expect(stdout.split("\n")).toContain("drift=false");
+  });
+
+  test("status fails before a drift line when latest is not a version", () => {
+    const { code, stdout } = cli(["status", "--latest", "latest"]);
+    expect(code).not.toBe(0);
+    expect(stdout).not.toContain("drift=");
+  });
+
+  test("report writes the gates and the receipt it is given", () => {
+    const root = tree({
+      "receipt.json": json({
+        checks: [
+          { group: "core", name: "posts", status: "passed" },
+          { group: "tasks", name: "claims", status: "failed" },
+        ],
+      }),
+    });
+    const out = join(root, "report.md");
+    const { code } = cli([
+      "report",
+      "--pinned",
+      "0.87.1",
+      "--latest",
+      "0.89.0",
+      "--gate",
+      "bun test=failure",
+      "--gate",
+      "conformance=skipped",
+      "--receipt",
+      join(root, "receipt.json"),
+      "--run-url",
+      "https://example.test/run/1",
+      "--out",
+      out,
+    ]);
+    expect(code).toBe(0);
+    expect(readFileSync(out, "utf8")).toBe(
+      renderReport({
+        pinned: "0.87.1",
+        latest: "0.89.0",
+        gates: [
+          { name: "bun test", outcome: "failure" },
+          { name: "conformance", outcome: "skipped" },
+        ],
+        conformance: {
+          passed: 1,
+          failed: 1,
+          skipped: 0,
+          failures: [{ group: "tasks", name: "claims" }],
+        },
+        runUrl: "https://example.test/run/1",
+      }),
+    );
+  });
+
+  test("an unknown command fails", () => {
+    expect(cli(["bump", "--latest", "0.89.0"]).code).not.toBe(0);
   });
 });
 
