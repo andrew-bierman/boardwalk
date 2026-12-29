@@ -839,7 +839,13 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
         let titled: MessageView | null = null;
         if (lifecycleRoot === existing.thread) {
           titled = root;
-        } else if (lifecycleRoot !== null && stamp !== null && !stale) {
+        } else if (
+          lifecycleRoot !== null &&
+          stamp !== null &&
+          !stale &&
+          // A verdict never retitles, so it has no use for the read.
+          verdict === undefined
+        ) {
           // A read the board refuses leaves the retitle to apply unguarded.
           try {
             titled = await readThreadMessage(input.board, lifecycleRoot);
@@ -1058,8 +1064,13 @@ async function deliverSyncEvent(input: DeliveryInput): Promise<DeliveryResult> {
               : await boundEventId(`${input.eventId}:root`),
         });
         // With the subject's own root in place, the verdict lands as a reply.
+        // The second run carries no root to open, so it can't come back here:
+        // a board that doesn't find the thread yet takes the verdict's own text.
         if (verdict.rootLabels !== null && opened.message !== null) {
-          return deliverSyncEvent(input);
+          return deliverSyncEvent({
+            ...input,
+            verdict: { ...verdict, rootLabels: null },
+          });
         }
         return {
           mode: "import",
@@ -1298,7 +1309,9 @@ function currentPullNumbers(
   run: Record<string, unknown>,
   repository: Record<string, unknown>,
 ): number[] {
-  const pulls = Array.isArray(run.pull_requests) ? run.pull_requests : [];
+  const pulls: unknown[] = Array.isArray(run.pull_requests)
+    ? run.pull_requests
+    : [];
   const repoId = asNumber(repository.id);
   const numbers = new Set<number>();
   for (const pull of pulls) {
