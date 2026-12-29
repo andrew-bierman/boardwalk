@@ -1424,4 +1424,141 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
       cluster.closeAll();
     }
   });
+
+  test("serves /factory interactive dispatch form, /factory/factory.js, and POST /factory/sync-project", async () => {
+    const cluster = createInProcessCluster();
+    try {
+      const graphqlCalls: Array<{ query: string; variables: unknown }> = [];
+      const mockGithubFetch = (async (
+        _input: string | URL | Request,
+        init?: RequestInit,
+      ) => {
+        const payload = JSON.parse(String(init?.body ?? "{}")) as {
+          query: string;
+          variables: unknown;
+        };
+        graphqlCalls.push(payload);
+        if (payload.query.includes("fields(")) {
+          return Response.json({
+            data: {
+              node: {
+                id: "PVT_123",
+                fields: {
+                  nodes: [
+                    {
+                      __typename: "ProjectV2SingleSelectField",
+                      id: "FLD_1",
+                      name: "Status",
+                      options: [
+                        { id: "OPT_TODO", name: "Todo" },
+                        { id: "OPT_DONE", name: "Done" },
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
+          });
+        }
+        return Response.json({
+          data: {
+            updateProjectV2ItemFieldValue: {
+              projectV2Item: { id: "PVTI_1" },
+            },
+          },
+        });
+      }) as typeof globalThis.fetch;
+
+      const app = createBoardwalkApp({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+        pushFetch: mockGithubFetch,
+      });
+      const baseEnv: BoardwalkAppEnv = {
+        BOARD: cluster.binding,
+        BOARD_TOKEN: "factory-sync-secret",
+        BOARD_URL: "https://boardwalk.example",
+      };
+      const authHeaders = {
+        authorization: "Bearer factory-sync-secret",
+      };
+
+      const htmlRes = await app.fetch(
+        new Request("https://boardwalk.example/factory", {
+          headers: { ...authHeaders, accept: "text/html" },
+        }),
+        baseEnv,
+      );
+      expect(htmlRes.status).toBe(200);
+      const html = await htmlRes.text();
+      expect(html).toContain('id="factory-dispatch-form"');
+      expect(html).toContain('src="/factory/factory.js"');
+
+      const jsRes = await app.fetch(
+        new Request("https://boardwalk.example/factory/factory.js", {
+          headers: authHeaders,
+        }),
+        baseEnv,
+      );
+      expect(jsRes.status).toBe(200);
+      expect(jsRes.headers.get("content-type")).toContain("text/javascript");
+      expect(await jsRes.text()).toContain("/factory/dispatch");
+
+      // Unconfigured GITHUB_TOKEN -> 501
+      const unconfiguredRes = await app.fetch(
+        new Request("https://boardwalk.example/factory/sync-project", {
+          method: "POST",
+          headers: { ...authHeaders, "content-type": "application/json" },
+          body: JSON.stringify({ taskId: "m1", projectId: "PVT_123" }),
+        }),
+        baseEnv,
+      );
+      expect(unconfiguredRes.status).toBe(501);
+
+      // Create a factory task and sync it outbound to GitHub Projects v2
+      const dispatchRes = await app.fetch(
+        new Request("https://boardwalk.example/factory/dispatch", {
+          method: "POST",
+          headers: { ...authHeaders, "content-type": "application/json" },
+          body: JSON.stringify({
+            repo: "acme/app",
+            prompt: "Sync me",
+          }),
+        }),
+        baseEnv,
+      );
+      expect(dispatchRes.status).toBe(201);
+      const { taskId } = (await dispatchRes.json()) as { taskId: string };
+
+      const syncEnv: BoardwalkAppEnv = {
+        ...baseEnv,
+        GITHUB_TOKEN: "ghp_test_token",
+        GITHUB_PROJECTS_ID: "PVT_123",
+      };
+      const syncRes = await app.fetch(
+        new Request("https://boardwalk.example/factory/sync-project", {
+          method: "POST",
+          headers: { ...authHeaders, "content-type": "application/json" },
+          body: JSON.stringify({ taskId, itemId: "PVTI_1" }),
+        }),
+        syncEnv,
+      );
+      expect(syncRes.status).toBe(200);
+      const syncJson = (await syncRes.json()) as {
+        ok: boolean;
+        taskId: string;
+        state: string;
+        result: { updated: boolean; statusName: string };
+      };
+      expect(syncJson.ok).toBe(true);
+      expect(syncJson.taskId).toBe(taskId);
+      expect(syncJson.state).toBe("ready");
+      expect(syncJson.result.updated).toBe(true);
+      expect(syncJson.result.statusName).toBe("Todo");
+      expect(graphqlCalls.length).toBe(2);
+    } finally {
+      cluster.closeAll();
+    }
+  });
 });

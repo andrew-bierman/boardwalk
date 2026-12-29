@@ -6,6 +6,12 @@
  */
 import type { Board } from "@vercel/board";
 import type { LayeredAuthenticator } from "boardwalk-cf";
+import {
+  GitHubGraphQLError,
+  GitHubProjectsClient,
+  syncTaskToGitHubProject,
+  type FetchLike,
+} from "boardwalk-cf/sync";
 import { CloudflareSandboxRunner } from "./runners/sandbox.ts";
 import type {
   Runner,
@@ -25,6 +31,7 @@ import {
   isValidRepoIdentifier,
   mapAppError,
   readBoundedJsonObject,
+  SECURITY_HEADERS,
 } from "./security.ts";
 
 export interface FactoryChecklistItem {
@@ -57,6 +64,10 @@ export interface FactoryHandlerContext {
   boardUrl: string;
   defaultChannel?: string;
   bindings: FactoryBindingsStatus;
+  githubToken?: string;
+  githubProjectsId?: string;
+  githubProjectsStatusField?: string;
+  githubFetch?: FetchLike;
   resolveRunner: (kind: RunnerKind, mode: RunnerMode) => Runner;
   authenticate: LayeredAuthenticator;
   now?: () => number;
@@ -330,6 +341,30 @@ function renderFactoryHtml(options: {
     overflow-x: auto;
     font-size: 12px;
   }
+  form.dispatch {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 0.6rem;
+    align-items: end;
+    margin-bottom: 0.75rem;
+  }
+  label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 12px; color: var(--muted); }
+  input, select, button {
+    font: inherit;
+    padding: 0.45rem 0.6rem;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--fg);
+  }
+  button {
+    cursor: pointer;
+    background: var(--accent);
+    color: #fff;
+    border-color: transparent;
+    font-weight: 600;
+  }
+  .status-dot { font-size: 12px; color: var(--muted); margin: 0.35rem 0 0; }
 </style>
 </head>
 <body>
@@ -348,6 +383,25 @@ function renderFactoryHtml(options: {
 </header>
 <main>
   <section class="card">
+    <h2>🚀 Dispatch a Factory Task</h2>
+    <form id="factory-dispatch-form" class="dispatch">
+      <label>Repository (owner/repo)
+        <input name="repo" placeholder="acme/app" required>
+      </label>
+      <label>Channel
+        <input name="channel" value="${escapeHtml(options.defaultChannel)}" placeholder="factory">
+      </label>
+      <label>Role
+        <input name="role" value="work" placeholder="work">
+      </label>
+      <label>Prompt
+        <input name="prompt" placeholder="Investigate failing CI test" required>
+      </label>
+      <button type="submit">Dispatch</button>
+    </form>
+    <p id="dispatch-feedback" class="status-dot"></p>
+  </section>
+  <section class="card">
     <h2>☀️ Live Setup Checklist</h2>
     <table>
       <thead>
@@ -365,9 +419,47 @@ function renderFactoryHtml(options: {
   -d '{"repo":"owner/repo","channel":"${escapeHtml(options.defaultChannel)}","prompt":"Fix flaky test"}'</pre>
   </section>
 </main>
+<script type="module" src="/factory/factory.js"></script>
 </body>
 </html>`;
 }
+
+const FACTORY_CLIENT_JS = `const formEl = document.getElementById("factory-dispatch-form");
+const feedbackEl = document.getElementById("dispatch-feedback");
+
+if (formEl) {
+  formEl.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const fd = new FormData(formEl);
+    const body = {
+      repo: String(fd.get("repo") || "").trim(),
+      channel: String(fd.get("channel") || "").trim(),
+      role: String(fd.get("role") || "work").trim(),
+      prompt: String(fd.get("prompt") || "").trim(),
+    };
+    try {
+      const res = await fetch("/factory/dispatch", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (feedbackEl) {
+        feedbackEl.textContent = res.ok
+          ? "Dispatched task " + (data.taskId || "") + " (" + (data.dispatch?.runId || "") + ")"
+          : "Dispatch failed: " + (data.error?.message || res.status);
+      }
+      if (res.ok) {
+        formEl.reset();
+      }
+    } catch {
+      if (feedbackEl) {
+        feedbackEl.textContent = "Dispatch failed: network error";
+      }
+    }
+  });
+}
+`;
 
 function prefersHtml(request: Request): boolean {
   const accept = request.headers.get("accept")?.toLowerCase() ?? "";
@@ -420,6 +512,25 @@ export async function handleFactoryRequest(
   const reading = request.method === "GET" || request.method === "HEAD";
 
   try {
+    // GET /factory/factory.js -> client script for interactive dispatch form
+    if (subpath === "/factory.js") {
+      if (!reading) {
+        return appJsonError(405, "method_not_allowed", "method not allowed", {
+          allow: "GET, HEAD",
+        });
+      }
+      return new Response(
+        request.method === "HEAD" ? null : FACTORY_CLIENT_JS,
+        {
+          status: 200,
+          headers: {
+            ...SECURITY_HEADERS,
+            "content-type": "text/javascript; charset=utf-8",
+          },
+        },
+      );
+    }
+
     // GET /factory/index.md -> always markdown
     if (subpath === "/index.md") {
       if (!reading) {
@@ -683,6 +794,98 @@ export async function handleFactoryRequest(
         },
         dispatch.ok ? 201 : 502,
       );
+    }
+
+    // POST /factory/sync-project -> outbound GitHub Projects v2 status sync
+    if (subpath === "/sync-project" || subpath === "/sync-project/") {
+      if (request.method !== "POST") {
+        return appJsonError(405, "method_not_allowed", "method not allowed", {
+          allow: "POST",
+        });
+      }
+
+      const token = ctx.githubToken?.trim() ?? "";
+      if (token.length === 0) {
+        return appJsonError(
+          501,
+          "github_token_not_configured",
+          "GITHUB_TOKEN is required for outbound GitHub Projects v2 sync",
+        );
+      }
+
+      const bodyResult = await readBoundedJsonObject(request);
+      if (!bodyResult.ok) return bodyResult.response;
+      const body = bodyResult.value;
+
+      const taskId = typeof body.taskId === "string" ? body.taskId.trim() : "";
+      if (taskId.length === 0) {
+        return appJsonError(
+          400,
+          "invalid_request",
+          "taskId must be a non-empty string",
+        );
+      }
+
+      const projectId =
+        typeof body.projectId === "string" && body.projectId.trim().length > 0
+          ? body.projectId.trim()
+          : (ctx.githubProjectsId?.trim() ?? "");
+      if (projectId.length === 0) {
+        return appJsonError(
+          400,
+          "invalid_request",
+          "projectId (or GITHUB_PROJECTS_ID) is required",
+        );
+      }
+
+      const thread = await ctx.board.thread(taskId);
+      if (!thread.message.task) {
+        return appJsonError(
+          400,
+          "invalid_request",
+          `message ${taskId} is not a task`,
+        );
+      }
+
+      const client = new GitHubProjectsClient({
+        token,
+        ...(ctx.githubFetch ? { fetch: ctx.githubFetch } : {}),
+      });
+      const statusFieldName =
+        typeof body.statusFieldName === "string" &&
+        body.statusFieldName.trim().length > 0
+          ? body.statusFieldName.trim()
+          : ctx.githubProjectsStatusField?.trim() || undefined;
+
+      try {
+        const result = await syncTaskToGitHubProject({
+          client,
+          projectId,
+          task: thread.message.task,
+          labels: thread.message.labels,
+          board: ctx.board,
+          messageId: thread.message.id,
+          ...(typeof body.itemId === "string" && body.itemId.trim().length > 0
+            ? { itemId: body.itemId.trim() }
+            : {}),
+          ...(typeof body.contentId === "string" &&
+          body.contentId.trim().length > 0
+            ? { contentId: body.contentId.trim() }
+            : {}),
+          ...(statusFieldName ? { statusFieldName } : {}),
+        });
+        return appJson({
+          ok: true,
+          taskId: thread.message.id,
+          state: thread.message.task.state,
+          result,
+        });
+      } catch (error) {
+        if (error instanceof GitHubGraphQLError) {
+          return appJsonError(502, "github_graphql_error", error.message);
+        }
+        throw error;
+      }
     }
 
     return appJsonError(404, "not_found", `unknown factory route: ${subpath}`);
