@@ -1102,6 +1102,25 @@ async function refreshRuns() {
   }
 }
 
+let refreshTimer = null;
+function scheduleLiveRefresh() {
+  if (refreshTimer !== null) return;
+  refreshTimer = setTimeout(async () => {
+    refreshTimer = null;
+    try {
+      const res = await fetch("/swarm/api/live?once=1", { headers: { accept: "text/event-stream" } });
+      if (!res.ok) return;
+      const text = await res.text();
+      const dataPrefix = "data: ";
+      const idx = text.indexOf(dataPrefix);
+      if (idx === -1) return;
+      const lineEnd = text.indexOf("\\n", idx);
+      const raw = lineEnd === -1 ? text.slice(idx + dataPrefix.length) : text.slice(idx + dataPrefix.length, lineEnd);
+      renderSnapshot(JSON.parse(raw));
+    } catch {}
+  }, 150);
+}
+
 if (runsEl) {
   runsEl.addEventListener("click", async (event) => {
     const target = event.target;
@@ -1109,12 +1128,44 @@ if (runsEl) {
     const slug = target.dataset.stop;
     if (!slug) return;
     target.disabled = true;
-    await fetch("/swarm/api/runs/" + encodeURIComponent(slug) + "/stop", { method: "POST" });
-    await refreshRuns();
+    try {
+      const res = await fetch("/swarm/api/runs/" + encodeURIComponent(slug) + "/stop", { method: "POST" });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        target.disabled = false;
+        if (feedbackEl) {
+          feedbackEl.textContent = "Stop failed: " + (data.error?.message || res.status);
+        }
+        return;
+      }
+      await refreshRuns();
+    } catch {
+      target.disabled = false;
+      if (feedbackEl) {
+        feedbackEl.textContent = "Stop failed: network error";
+      }
+    }
   });
 }
 
 if (formEl) {
+  const runnerSelect = formEl.querySelector('select[name="runner"]');
+  const modeSelect = formEl.querySelector('select[name="runnerMode"]');
+  const syncRunnerMode = () => {
+    if (!(runnerSelect instanceof HTMLSelectElement) || !(modeSelect instanceof HTMLSelectElement)) return;
+    const isSandbox = runnerSelect.value === "sandbox";
+    const pullOption = modeSelect.querySelector('option[value="pull"]');
+    if (pullOption instanceof HTMLOptionElement) {
+      pullOption.disabled = isSandbox;
+    }
+    if (isSandbox) {
+      modeSelect.value = "push";
+    }
+  };
+  if (runnerSelect) {
+    runnerSelect.addEventListener("change", syncRunnerMode);
+    syncRunnerMode();
+  }
   formEl.addEventListener("submit", async (event) => {
     event.preventDefault();
     const fd = new FormData(formEl);
@@ -1139,6 +1190,7 @@ if (formEl) {
     }
     if (res.ok) {
       formEl.reset();
+      syncRunnerMode();
       await refreshRuns();
     }
   });
@@ -1161,6 +1213,7 @@ source.addEventListener("board", (ev) => {
       feedEl.lastElementChild?.remove();
     }
   } catch {}
+  scheduleLiveRefresh();
 });
 source.onerror = () => {
   if (statusEl) statusEl.textContent = "☀️ Reconnecting…";
