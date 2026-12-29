@@ -44,6 +44,8 @@ jobs:
       - run: bun run build
       - run: bun run scripts/stage-inspect-assets.ts
       - run: bun run scripts/stage-inspect-assets.ts templates/inspector/public/inspect
+      - name: Verify staged assets leave no tracked git diff
+        run: git diff --exit-code
       - run: bun check
       - run: ./node_modules/.bin/tsc -p apps/boardwalk/tsconfig.json --noEmit
       - run: ./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit
