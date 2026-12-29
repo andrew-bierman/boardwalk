@@ -2,7 +2,7 @@ name: ci
 
 # Public repo: GitHub-hosted runners. Private repo: the local self-hosted runner, which never runs untrusted fork PRs.
 # Runs on same-repo PRs, main pushes, and manual runs (private: manual runs on main only).
-# A branch push alone runs nothing: open a PR, or start a manual run on the branch.
+# A branch push alone runs nothing: open a PR, or (public repo only) start a manual run on the branch.
 on:
   push:
     branches: [main]
@@ -52,14 +52,18 @@ jobs:
         run: git diff --exit-code
       - run: bun check
       - name: Typecheck app and templates
+        shell: bash
         run: |
+          projects=(apps/boardwalk templates/{worker,inspector,swarm,factory})
           pids=()
-          for project in apps/boardwalk templates/{worker,inspector,swarm,factory}; do
+          for project in "${projects[@]}"; do
             ./node_modules/.bin/tsc -p "$project/tsconfig.json" --noEmit &
             pids+=("$!")
           done
           failed=0
-          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          for i in "${!pids[@]}"; do
+            wait "${pids[$i]}" || { echo "::error::typecheck failed: ${projects[$i]}"; failed=1; }
+          done
           exit "$failed"
       - run: bun test --timeout 30000
       - run: bun run conformance
