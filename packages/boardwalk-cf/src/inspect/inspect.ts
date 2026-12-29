@@ -336,7 +336,9 @@ export function renderInspectHtml(options: {
                 ? `${item.slug} — ${item.title}`
                 : item.slug;
             const activeClass =
-              item.slug === options.board ? ' class="bw-active"' : "";
+              item.slug === options.board
+                ? ' class="bw-active" aria-current="page"'
+                : "";
             return `<a href="${escapeHtml(safePath)}"${activeClass}>${escapeHtml(label)}</a>`;
           })
           .join("")}</nav></details>`
@@ -450,6 +452,10 @@ export function renderInspectHtml(options: {
   }
   .bw-menu a:hover, .bw-menu a.bw-active { background: var(--bw-menu-hover); }
   .bw-menu a.bw-active { color: var(--bw-accent); font-weight: 600; }
+  .bw-btn:focus-visible, .bw-link:focus-visible, .bw-menu a:focus-visible {
+    outline: 2px solid var(--bw-accent);
+    outline-offset: 2px;
+  }
 </style>
 </head>
 <body>
