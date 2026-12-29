@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { HttpError } from "@vercel/board";
 import { ShimD1Database } from "../storage/d1-shim.ts";
 import { applyDirectoryMigrations, createBoardDirectory } from "./directory.ts";
+import { DIRECTORY_MIGRATION_SQL } from "./schema.ts";
 
 describe("D1 BoardDirectory over drizzle-orm/d1", () => {
   test("creates, lists, updates, and deletes boards with unique slugs and fresh ids", async () => {
@@ -175,5 +178,31 @@ describe("D1 BoardDirectory over drizzle-orm/d1", () => {
     } finally {
       d1.close();
     }
+  });
+
+  test("DIRECTORY_MIGRATION_SQL stays in parity with app and worker template SQL migrations", () => {
+    const normalizeSql = (sql: string): string =>
+      sql.replace(/;\s*/g, ";").replace(/\s+/g, " ").trim();
+    const repoRoot = resolve(import.meta.dir, "../../../..");
+    const appMigration = readFileSync(
+      resolve(
+        repoRoot,
+        "apps/boardwalk/migrations/0000_create_boards_directory.sql",
+      ),
+      "utf8",
+    );
+    const templateMigration = readFileSync(
+      resolve(
+        repoRoot,
+        "templates/worker/migrations/0000_create_boards_directory.sql",
+      ),
+      "utf8",
+    );
+    const schemaSql = DIRECTORY_MIGRATION_SQL.map((stmt) => `${stmt};`).join(
+      " ",
+    );
+
+    expect(normalizeSql(appMigration)).toBe(normalizeSql(schemaSql));
+    expect(normalizeSql(templateMigration)).toBe(normalizeSql(schemaSql));
   });
 });
