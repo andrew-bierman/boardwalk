@@ -453,9 +453,9 @@ describe("GitHub workflow runs", () => {
     expect(thread.message.text).toContain("Ship the widget");
 
     for (const conclusion of ["cancelled", "skipped", "neutral"]) {
-      expect(
-        await send("workflow_run", runEvent(conclusion, 4)),
-      ).toMatchObject({ ignored: true, reason: "inconclusive_run" });
+      expect(await send("workflow_run", runEvent(conclusion, 4))).toMatchObject(
+        { ignored: true, reason: "inconclusive_run" },
+      );
     }
     for (const action of ["requested", "in_progress"]) {
       expect(
@@ -631,9 +631,7 @@ describe("GitHub workflow runs", () => {
     const rootId = messageIdOf(
       await send("pull_request", pullEvent("opened", 0)),
     );
-    const held = Object.keys(
-      (await team.thread(rootId)).message.labels,
-    ).length;
+    const held = Object.keys((await team.thread(rootId)).message.labels).length;
     await team.label(rootId, {
       set: Object.fromEntries(
         Array.from({ length: 64 - held }, (_, i) => [`fill${i}`, "x"]),
