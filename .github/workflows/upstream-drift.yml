@@ -1,0 +1,158 @@
+name: upstream-drift
+
+# Runs the gates against the latest published @vercel/board and keeps one tracking issue up to date
+# with the result. The pins change only in this job's checkout: nothing is committed, pushed or
+# opened as a PR, and raising the pin stays a reviewed change.
+# A gate that fails here does not fail the run; the issue and the job summary carry the result.
+on:
+  schedule:
+    - cron: "17 13 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  # Installs and runs a release nobody has reviewed yet, so this job's token can only read.
+  check:
+    if: ${{ toJSON(github.event.repository.private) == 'false' }}
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64"]') || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    outputs:
+      drift: ${{ steps.versions.outputs.drift }}
+      title: ${{ steps.versions.outputs.title }}
+      report: ${{ steps.report.outputs.report }}
+    steps:
+      - name: Configure TMPDIR
+        run: echo "TMPDIR=${RUNNER_TEMP}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - name: Compare the pin with the latest release
+        id: versions
+        run: |
+          latest="$(npm view @vercel/board version)"
+          bun run scripts/upstream-drift.ts status --latest "${latest}" > "${RUNNER_TEMP}/versions"
+          cat "${RUNNER_TEMP}/versions" | tee -a "$GITHUB_OUTPUT"
+      - name: Report in sync
+        if: ${{ steps.versions.outputs.drift != 'true' }}
+        env:
+          PINNED: ${{ steps.versions.outputs.pinned }}
+          LATEST: ${{ steps.versions.outputs.latest }}
+        run: |
+          bun run scripts/upstream-drift.ts report --pinned "${PINNED}" --latest "${LATEST}" --out "${RUNNER_TEMP}/report.md"
+          cat "${RUNNER_TEMP}/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Point the pins at the latest release (this checkout only)
+        if: ${{ steps.versions.outputs.drift == 'true' }}
+        env:
+          LATEST: ${{ steps.versions.outputs.latest }}
+        run: bun run scripts/upstream-drift.ts rewrite --latest "${LATEST}"
+      - name: Install
+        id: install
+        if: ${{ steps.versions.outputs.drift == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: bun install
+      - name: Build
+        id: build
+        if: ${{ steps.install.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: bun run build
+      - name: Stage inspector assets
+        id: assets
+        if: ${{ steps.install.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          bun run scripts/stage-inspect-assets.ts
+          bun run scripts/stage-inspect-assets.ts templates/inspector/public/inspect
+      - name: Typecheck
+        id: typecheck
+        if: ${{ steps.install.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: bun check
+      - name: Test
+        id: test
+        if: ${{ steps.install.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        run: bun test --timeout 30000
+      - name: Conformance
+        id: conformance
+        if: ${{ steps.install.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        # An absolute path keeps the receipt away from the tracked one in evidence/.
+        run: bun run conformance --json "out=${RUNNER_TEMP}/conformance-latest.json"
+
+      - name: Write the report
+        id: report
+        if: ${{ steps.versions.outputs.drift == 'true' }}
+        env:
+          PINNED: ${{ steps.versions.outputs.pinned }}
+          LATEST: ${{ steps.versions.outputs.latest }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          bun run scripts/upstream-drift.ts report \
+            --pinned "${PINNED}" \
+            --latest "${LATEST}" \
+            --gate "bun install=${{ steps.install.outcome }}" \
+            --gate "bun run build=${{ steps.build.outcome }}" \
+            --gate "inspector assets=${{ steps.assets.outcome }}" \
+            --gate "bun check=${{ steps.typecheck.outcome }}" \
+            --gate "bun test=${{ steps.test.outcome }}" \
+            --gate "conformance=${{ steps.conformance.outcome }}" \
+            --receipt "${RUNNER_TEMP}/conformance-latest.json" \
+            --run-url "${RUN_URL}" \
+            --out "${RUNNER_TEMP}/report.md"
+          cat "${RUNNER_TEMP}/report.md" >> "$GITHUB_STEP_SUMMARY"
+          delimiter="report-$(node -p 'crypto.randomUUID()')"
+          {
+            echo "report<<${delimiter}"
+            cat "${RUNNER_TEMP}/report.md"
+            echo "${delimiter}"
+          } >> "$GITHUB_OUTPUT"
+
+  # Holds the token that can write issues, and runs nothing from the checkout or from upstream.
+  # A manual run on another branch stops at the job summary.
+  issue:
+    needs: check
+    if: ${{ needs.check.outputs.drift == 'true' && github.ref == 'refs/heads/main' }}
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64"]') || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Create or update the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # scripts/upstream-drift.test.ts holds this to the prefix of the title it is given.
+          TITLE_PREFIX: "Upstream drift: @vercel/board "
+          TITLE: ${{ needs.check.outputs.title }}
+          REPORT: ${{ needs.check.outputs.report }}
+        run: |
+          # Only an issue this workflow opened: anyone can open one with the same title.
+          numbers="$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/issues?state=open&creator=github-actions%5Bbot%5D&sort=created&direction=asc&per_page=100" \
+            --jq '.[] | select(.pull_request == null) | select(.title | startswith(env.TITLE_PREFIX)) | .number')"
+          number="${numbers%%$'\n'*}"
+          if [ -n "${number}" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/${number}" \
+              -f title="${TITLE}" -f body="${REPORT}" --jq .html_url
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues" \
+              -f title="${TITLE}" -f body="${REPORT}" --jq .html_url
+          fi

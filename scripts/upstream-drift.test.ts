@@ -12,6 +12,8 @@ import { fileURLToPath } from "node:url";
 import {
   findPins,
   isDrifted,
+  ISSUE_TITLE_PREFIX,
+  issueTitle,
   parseGate,
   readConformance,
   readPinnedVersion,
@@ -278,4 +280,11 @@ describe("renderReport", () => {
       }),
     ).toBe("`@vercel/board` is in sync: pinned 0.89.0, latest 0.89.0.\n");
   });
+});
+
+test("the workflow looks for the tracking issue by the title prefix used here", () => {
+  expect(issueTitle("0.87.1", "0.89.0")).toStartWith(`${ISSUE_TITLE_PREFIX} `);
+  expect(
+    readFileSync(here("../.github/workflows/upstream-drift.yml"), "utf8"),
+  ).toContain(`TITLE_PREFIX: "${ISSUE_TITLE_PREFIX} "`);
 });
