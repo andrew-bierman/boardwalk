@@ -51,11 +51,16 @@ jobs:
       - name: Verify staged assets leave no tracked git diff
         run: git diff --exit-code
       - run: bun check
-      - run: ./node_modules/.bin/tsc -p apps/boardwalk/tsconfig.json --noEmit
-      - run: ./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit
-      - run: ./node_modules/.bin/tsc -p templates/inspector/tsconfig.json --noEmit
-      - run: ./node_modules/.bin/tsc -p templates/swarm/tsconfig.json --noEmit
-      - run: ./node_modules/.bin/tsc -p templates/factory/tsconfig.json --noEmit
+      - name: Typecheck app and templates
+        run: |
+          pids=()
+          for project in apps/boardwalk templates/{worker,inspector,swarm,factory}; do
+            ./node_modules/.bin/tsc -p "$project/tsconfig.json" --noEmit &
+            pids+=("$!")
+          done
+          failed=0
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          exit "$failed"
       - run: bun test --timeout 30000
       - run: bun run conformance
       - run: bun run receipt:workerd
