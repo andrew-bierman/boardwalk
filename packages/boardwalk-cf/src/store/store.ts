@@ -1214,13 +1214,12 @@ export class BoardStore {
               const taskIds = JSON.parse(
                 String(existingBatch.task_ids),
               ) as number[];
-              const tasks: MessageView[] = [];
-              for (const id of taskIds) {
-                const msg = this.readIn(tx, id);
-                if (!msg.ok) return msg;
-                tasks.push(msg.value);
-              }
-              return { ok: true, value: { reused: true as boolean, tasks } };
+              const tasks = this.readBatchIn(tx, taskIds);
+              if (!tasks.ok) return tasks;
+              return {
+                ok: true,
+                value: { reused: true as boolean, tasks: tasks.value },
+              };
             }
             const existingClient = tx.rows(
               "SELECT id FROM messages WHERE client = ? LIMIT 1",
@@ -1348,13 +1347,12 @@ export class BoardStore {
             );
           }
 
-          const tasks: MessageView[] = [];
-          for (const id of ids) {
-            const msg = this.readIn(tx, id);
-            if (!msg.ok) return msg;
-            tasks.push(msg.value);
-          }
-          return { ok: true, value: { reused: false, tasks } };
+          const tasks = this.readBatchIn(tx, ids);
+          if (!tasks.ok) return tasks;
+          return {
+            ok: true,
+            value: { reused: false, tasks: tasks.value },
+          };
         },
       }),
     );
@@ -2248,12 +2246,10 @@ export class BoardStore {
       .get();
     if (!row) return { ok: false, code: "not_found" };
     const taskIds = JSON.parse(row.taskIds) as number[];
-    const read = this.reader();
     const tasks: MessageView[] = [];
-    for (const taskId of taskIds) {
-      const msg = this.readMessage(read, taskId);
-      if (!msg.ok) return { ok: false, code: "not_found" };
-      tasks.push(msg.value);
+    for (const result of this.readMessages(this.reader(), taskIds)) {
+      if (!result.ok) return { ok: false, code: "not_found" };
+      tasks.push(result.value);
     }
     return {
       ok: true,
@@ -2299,9 +2295,10 @@ export class BoardStore {
 
   /** Reads one page of replies in order, skipping rows that don't decode. */
   private readReplies(page: { id: number }[]): MessageView[] {
-    const read = this.reader();
-    return page
-      .map((reply) => this.readMessage(read, reply.id))
+    return this.readMessages(
+      this.reader(),
+      page.map((reply) => reply.id),
+    )
       .filter((entry): entry is { ok: true; value: MessageView } => entry.ok)
       .map((entry) => entry.value);
   }
@@ -2335,9 +2332,7 @@ export class BoardStore {
             )
             .toArray();
     const ids = rows.slice(0, limit).map((row) => Number(row.id));
-    const read = this.reader();
-    const messages = ids
-      .map((id) => this.readMessage(read, id))
+    const messages = this.readMessages(this.reader(), ids)
       .filter((entry): entry is { ok: true; value: MessageView } => entry.ok)
       .map((entry) => entry.value);
     const last = ids[ids.length - 1];
@@ -2389,9 +2384,7 @@ export class BoardStore {
             )
             .toArray();
     const ids = rows.map((row) => Number(row.id));
-    const read = this.reader();
-    const messages = ids
-      .map((id) => this.readMessage(read, id))
+    const messages = this.readMessages(this.reader(), ids)
       .filter((entry): entry is { ok: true; value: MessageView } => entry.ok)
       .map((entry) => entry.value);
     const last = ids[ids.length - 1];
@@ -2718,26 +2711,52 @@ export class BoardStore {
     const boundaryRow = ascending ? rows[rows.length - 1] : rows[0];
     const olderRow = rows[rows.length - 1];
     const orderedRows = ascending ? rows : [...rows].reverse();
+    const rootIds = rows.map((row) => Number(row.id));
+    const countsByThread = new Map<
+      number,
+      { replies: number; lastId: number | null }
+    >();
+    if (rootIds.length > 0) {
+      const countRows = read(
+        `SELECT thread, COUNT(CASE WHEN deleted = 0 THEN 1 END) AS replies, MAX(CASE WHEN deleted = 0 THEN id END) AS last_id
+         FROM messages
+         WHERE thread IN (SELECT value FROM json_each(?)) AND id != thread
+         GROUP BY thread`,
+        JSON.stringify(rootIds),
+      );
+      for (const countRow of countRows) {
+        countsByThread.set(Number(countRow.thread), {
+          replies: Number(countRow.replies ?? 0),
+          lastId:
+            countRow.last_id === null || countRow.last_id === undefined
+              ? null
+              : Number(countRow.last_id),
+        });
+      }
+    }
+    const lastIds: number[] = [];
+    for (const id of rootIds) {
+      const lastId = countsByThread.get(id)?.lastId;
+      if (lastId !== null && lastId !== undefined) lastIds.push(lastId);
+    }
+    const hydrationIds = [...rootIds, ...lastIds];
+    const hydrated = this.readMessages(read, hydrationIds);
+    const viewById = new Map<number, MessageView>();
+    for (let i = 0; i < hydrationIds.length; i++) {
+      const entry = hydrated[i];
+      if (entry?.ok) viewById.set(hydrationIds[i]!, entry.value);
+    }
     const threads: ThreadSummary[] = [];
     for (const row of orderedRows) {
       const id = Number(row.id);
-      const root = this.readMessage(read, id);
-      if (!root.ok) continue;
-      const counts = this.storage.sql
-        .exec(
-          "SELECT COUNT(CASE WHEN deleted = 0 THEN 1 END) AS replies, MAX(CASE WHEN deleted = 0 THEN id END) AS last_id FROM messages WHERE thread = ? AND id != thread",
-          id,
-        )
-        .toArray()[0];
-      const lastId =
-        counts?.last_id === null || counts?.last_id === undefined
-          ? null
-          : Number(counts.last_id);
-      const last = lastId === null ? null : this.readMessage(read, lastId);
+      const root = viewById.get(id);
+      if (root === undefined) continue;
+      const counts = countsByThread.get(id);
+      const lastId = counts?.lastId ?? null;
       threads.push({
-        message: root.value,
-        replies: Number(counts?.replies ?? 0),
-        last: last !== null && last.ok ? last.value : null,
+        message: root,
+        replies: counts?.replies ?? 0,
+        last: lastId === null ? null : (viewById.get(lastId) ?? null),
       });
     }
 
@@ -2867,9 +2886,10 @@ export class BoardStore {
               state,
             )
             .toArray();
-    const read = this.reader();
-    return rows
-      .map((row) => this.readMessage(read, Number(row.message_id)))
+    return this.readMessages(
+      this.reader(),
+      rows.map((row) => Number(row.message_id)),
+    )
       .filter((entry): entry is { ok: true; value: MessageView } => entry.ok)
       .map((entry) => entry.value);
   }
@@ -3198,50 +3218,142 @@ export class BoardStore {
     read: ReadSql,
     id: number,
   ): { ok: true; value: MessageView } | NotFound {
-    const row = read("SELECT * FROM messages WHERE id = ?", id)[0];
-    if (!row) return { ok: false, code: "not_found" };
-    const view = rowToMessage(row);
-    if (!view.ok) return { ok: false, code: "not_found" };
-    let message = view.value;
-    if (!message.deleted) {
+    return this.readMessages(read, [id])[0] ?? { ok: false, code: "not_found" };
+  }
+
+  /**
+   * Hydrates messages and their attachments, links, and task surface in a fixed
+   * number of batched reads, so a page of N messages costs the same statement
+   * count as one.
+   */
+  private readMessages(
+    read: ReadSql,
+    ids: readonly number[],
+  ): Array<{ ok: true; value: MessageView } | NotFound> {
+    if (ids.length === 0) return [];
+    const uniqueIds = [...new Set(ids)];
+    const idParam = JSON.stringify(uniqueIds);
+    const rows = read(
+      "SELECT * FROM messages WHERE id IN (SELECT value FROM json_each(?))",
+      idParam,
+    );
+    const rowsById = new Map<number, SqlRow>();
+    for (const row of rows) rowsById.set(Number(row.id), row);
+
+    const views = new Map<number, MessageView>();
+    const liveIds: number[] = [];
+    for (const id of uniqueIds) {
+      const row = rowsById.get(id);
+      if (!row) continue;
+      const view = rowToMessage(row);
+      if (!view.ok) continue;
+      views.set(id, view.value);
+      if (!view.value.deleted) liveIds.push(id);
+    }
+
+    if (liveIds.length > 0) {
+      const liveParam = JSON.stringify(liveIds);
       const attachmentRows = read(
-        "SELECT data FROM message_attachments WHERE message_id = ? ORDER BY position ASC",
-        id,
+        "SELECT message_id, data FROM message_attachments WHERE message_id IN (SELECT value FROM json_each(?)) ORDER BY message_id ASC, position ASC",
+        liveParam,
       );
-      if (attachmentRows.length > 0) {
-        const attachments: Attachment[] = [];
-        for (const attRow of attachmentRows) {
-          try {
-            attachments.push(JSON.parse(String(attRow.data)) as Attachment);
-          } catch {
-            // Skip corrupted attachment metadata rather than poisoning message reads.
-          }
+      const attachmentsById = new Map<number, Attachment[]>();
+      for (const attRow of attachmentRows) {
+        const id = Number(attRow.message_id);
+        let attachments = attachmentsById.get(id);
+        if (attachments === undefined) {
+          attachments = [];
+          attachmentsById.set(id, attachments);
         }
-        message = { ...message, attachments };
+        try {
+          attachments.push(JSON.parse(String(attRow.data)) as Attachment);
+        } catch {
+          // Skip corrupted attachment metadata rather than poisoning message reads.
+        }
       }
-      const linkRow = read(
-        "SELECT links FROM message_links WHERE message_id = ?",
-        id,
-      )[0];
-      if (linkRow !== undefined && typeof linkRow.links === "string") {
+      for (const [id, attachments] of attachmentsById) {
+        const message = views.get(id);
+        if (message !== undefined && attachments.length > 0) {
+          views.set(id, { ...message, attachments });
+        }
+      }
+
+      const linkRows = read(
+        "SELECT message_id, links FROM message_links WHERE message_id IN (SELECT value FROM json_each(?))",
+        liveParam,
+      );
+      for (const linkRow of linkRows) {
+        if (typeof linkRow.links !== "string") continue;
         try {
           const parsedLinks = JSON.parse(linkRow.links) as LinkView[];
-          if (Array.isArray(parsedLinks)) {
-            message = { ...message, links: parsedLinks };
+          const message = views.get(Number(linkRow.message_id));
+          if (Array.isArray(parsedLinks) && message !== undefined) {
+            views.set(Number(linkRow.message_id), {
+              ...message,
+              links: parsedLinks,
+            });
           }
         } catch {
           // Skip corrupted link JSON rather than poisoning message reads.
         }
       }
-      const task = this.readTask(read, id);
-      if (task) {
-        message = { ...message, task };
-        // The task's state is its root's `board.task` label too: views keep
-        // the two in agreement even while a claim's expiry is only derived.
-        message.labels = { ...message.labels, [TASK_LABEL]: task.state };
+
+      const taskRows = read(
+        "SELECT * FROM task_state WHERE message_id IN (SELECT value FROM json_each(?))",
+        liveParam,
+      );
+      const taskRowsById = new Map<number, SqlRow>();
+      for (const taskRow of taskRows) {
+        taskRowsById.set(Number(taskRow.message_id), taskRow);
+      }
+      const needsById = new Map<number, number[]>();
+      if (taskRowsById.size > 0) {
+        const taskParam = JSON.stringify([...taskRowsById.keys()]);
+        const needsRows = read(
+          "SELECT message_id, needs_id FROM task_needs WHERE message_id IN (SELECT value FROM json_each(?)) ORDER BY message_id ASC, needs_id ASC",
+          taskParam,
+        );
+        for (const edge of needsRows) {
+          const id = Number(edge.message_id);
+          const needs = needsById.get(id) ?? [];
+          needs.push(Number(edge.needs_id));
+          needsById.set(id, needs);
+        }
+      }
+      for (const [id, taskRow] of taskRowsById) {
+        const message = views.get(id);
+        if (message === undefined) continue;
+        const task = this.taskViewOf(taskRow, needsById.get(id) ?? []);
+        views.set(id, {
+          ...message,
+          task,
+          // The task's state is its root's `board.task` label too: views keep
+          // the two in agreement even while a claim's expiry is only derived.
+          labels: { ...message.labels, [TASK_LABEL]: task.state },
+        });
       }
     }
-    return { ok: true, value: message };
+
+    return ids.map((id) => {
+      const value = views.get(id);
+      return value === undefined
+        ? { ok: false, code: "not_found" }
+        : { ok: true, value };
+    });
+  }
+
+  /** A batch message read for use inside a commit: any miss is the typed refusal. */
+  private readBatchIn(
+    tx: Tx,
+    ids: readonly number[],
+  ):
+    { ok: true; value: MessageView[] } | { ok: false; conflict: StoreRefusal } {
+    const values: MessageView[] = [];
+    for (const entry of this.readMessages(tx.rows, ids)) {
+      if (!entry.ok) return { ok: false, conflict: entry };
+      values.push(entry.value);
+    }
+    return { ok: true, value: values };
   }
 
   /** A message read for use inside a commit: a miss is the typed refusal. */
@@ -3256,11 +3368,15 @@ export class BoardStore {
   private readTask(read: ReadSql, id: number): TaskView | null {
     const row = read("SELECT * FROM task_state WHERE message_id = ?", id)[0];
     if (!row) return null;
-    const record = this.taskRecordOf(row);
     const needs = read(
       "SELECT needs_id FROM task_needs WHERE message_id = ? ORDER BY needs_id",
       id,
-    ).map((edge) => messageRef(Number(edge.needs_id)));
+    ).map((edge) => Number(edge.needs_id));
+    return this.taskViewOf(row, needs);
+  }
+
+  private taskViewOf(row: SqlRow, needs: number[]): TaskView {
+    const record = this.taskRecordOf(row);
     const live = this.claimLive(row);
     const state = String(row.state);
     return {
@@ -3272,7 +3388,7 @@ export class BoardStore {
           ? null
           : String(row.assignee),
       assignedBy: record.assignedBy ?? null,
-      needs,
+      needs: needs.map(messageRef),
       needsBy: needs.length === 0 ? null : (record.needsBy ?? null),
       epoch: Number(row.epoch),
       claim:
