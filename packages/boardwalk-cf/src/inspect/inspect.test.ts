@@ -878,4 +878,22 @@ describe("built-in /inspect UI and hardened in-process proxy", () => {
     expect(() => parseProfileHeader("123")).toThrow();
     expect(() => parseProfileHeader("fixer;avatar=nope")).toThrow();
   });
+
+  test("renderInspectHtml marks active board with aria-current and includes focus-visible styles", () => {
+    const html = renderInspectHtml({
+      basePath: "/boards/alpha/inspect",
+      board: "alpha",
+      adminHealthPath: "/boards/alpha/admin/health",
+      profile: null,
+      boards: [
+        { slug: "alpha", title: "Alpha", inspectPath: "/boards/alpha/inspect" },
+        { slug: "beta", title: "Beta", inspectPath: "/boards/beta/inspect" },
+      ],
+    });
+    expect(html).toContain(
+      '<a href="/boards/alpha/inspect" class="bw-active" aria-current="page">alpha — Alpha</a>',
+    );
+    expect(html).toContain('<a href="/boards/beta/inspect">beta — Beta</a>');
+    expect(html).toContain(":focus-visible");
+  });
 });
