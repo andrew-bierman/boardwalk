@@ -1039,18 +1039,13 @@ export class BoardStore {
           }
           // The whole task is one write: its root, its state, its waits, and
           // its event land together or not at all.
-          if (!this.validNeeds(tx.rows, needs)) {
+          const checkedNeeds = this.evaluateNeeds(tx.rows, needs);
+          if (!checkedNeeds.valid) {
             return { ok: false, conflict: { code: "invalid_needs" } };
           }
           const id = tx.nextId("message");
           const epoch = claim ? 1 : 0;
-          const needsMet = needs.every((need) => {
-            const row = tx.rows(
-              "SELECT state FROM task_state WHERE message_id = ?",
-              need,
-            )[0];
-            return row !== undefined && String(row.state) === "completed";
-          });
+          const needsMet = checkedNeeds.met;
           // A task with needs starts waiting, then transitions to ready if its
           // needs are already met.
           const initialState: TaskStateName =
@@ -1230,9 +1225,11 @@ export class BoardStore {
             }
           }
 
-          if (!this.validNeeds(tx.rows, externalNeeds)) {
+          const checkedExternal = this.evaluateNeeds(tx.rows, externalNeeds);
+          if (!checkedExternal.valid) {
             return { ok: false, conflict: { code: "invalid_needs" } };
           }
+          const stateById = checkedExternal.states;
 
           const ids = input.tasks.map(() => tx.nextId("message"));
           const lastId = ids[ids.length - 1];
@@ -1262,14 +1259,14 @@ export class BoardStore {
               }
               if (!needs.includes(resolved)) needs.push(resolved);
             }
-            const needsMet = needs.every((need) => {
-              const row = this.taskRow(tx.rows, need);
-              return row !== null && String(row.state) === "completed";
-            });
+            const needsMet = needs.every(
+              (need) => stateById.get(need) === "completed",
+            );
             const initialState: TaskStateName =
               needs.length > 0 ? "waiting" : "ready";
             const finalState: TaskStateName =
               needs.length > 0 && needsMet ? "ready" : initialState;
+            stateById.set(id, finalState);
 
             this.insertMessage(
               tx,
@@ -1383,16 +1380,11 @@ export class BoardStore {
           if (message.value.task !== undefined) {
             return { ok: false, conflict: { code: "already_a_task" } };
           }
-          if (
-            !this.validNeeds(tx.rows, needs) ||
-            this.wouldCycle(tx.rows, numeric, needs)
-          ) {
+          const checkedNeeds = this.evaluateNeeds(tx.rows, needs);
+          if (!checkedNeeds.valid || this.wouldCycle(tx.rows, numeric, needs)) {
             return { ok: false, conflict: { code: "invalid_needs" } };
           }
-          const needsMet = needs.every((need) => {
-            const row = this.taskRow(tx.rows, need);
-            return row !== null && String(row.state) === "completed";
-          });
+          const needsMet = checkedNeeds.met;
           const initialState: TaskStateName =
             needs.length > 0 ? "waiting" : "ready";
           const finalState: TaskStateName =
@@ -1883,10 +1875,8 @@ export class BoardStore {
           ) {
             return { ok: false, conflict: { code: "task_finished" } };
           }
-          if (
-            !this.validNeeds(tx.rows, needs) ||
-            this.wouldCycle(tx.rows, numeric, needs)
-          ) {
+          const checkedNeeds = this.evaluateNeeds(tx.rows, needs);
+          if (!checkedNeeds.valid || this.wouldCycle(tx.rows, numeric, needs)) {
             return { ok: false, conflict: { code: "invalid_needs" } };
           }
           const existingNeeds = tx
@@ -1933,7 +1923,7 @@ export class BoardStore {
             });
             current = "ready";
           }
-          const met = this.needsMet(tx.rows, numeric);
+          const met = checkedNeeds.met;
           const byActor = input.by?.actor ?? null;
           const byField: Record<string, JsonValue> =
             input.by !== undefined ? { by: input.by } : {};
@@ -2607,17 +2597,31 @@ export class BoardStore {
       options.text !== undefined && options.text.length > 0
         ? options.text.toLowerCase()
         : null;
-    if (
-      needle !== null &&
-      hasMinTrigramLength(needle) &&
-      !needle.includes("\0")
-    ) {
+    const hasFtsFilter =
+      needle !== null && hasMinTrigramLength(needle) && !needle.includes("\0");
+    if (hasFtsFilter) {
       where.push(
         "m.id IN (SELECT msg.thread FROM messages_fts f JOIN messages msg ON msg.id = f.rowid WHERE messages_fts MATCH ? AND msg.deleted = 0)",
       );
       args.push(ftsTrigramQuery(needle));
     }
 
+    // Root predicates narrow which threads exist; the activity aggregate only
+    // needs to scan messages belonging to those candidate threads.
+    const scopeWhere = [...where];
+    const scopeArgs = [...args];
+    const hasScopeFilter =
+      options.channel !== undefined ||
+      options.thread !== undefined ||
+      reId !== null ||
+      hasFtsFilter;
+    const activityJoin = hasScopeFilter
+      ? `JOIN (SELECT scoped.thread AS thread, MAX(COALESCE(scoped.edited_at, scoped.created_at)) AS activity, MAX(scoped.id) AS last_id
+           FROM messages scoped
+           WHERE scoped.thread IN (SELECT m.id FROM messages m WHERE ${scopeWhere.join(" AND ")})
+           GROUP BY scoped.thread) a ON a.thread = m.thread`
+      : `JOIN (SELECT thread, MAX(COALESCE(edited_at, created_at)) AS activity, MAX(id) AS last_id FROM messages GROUP BY thread) a
+             ON a.thread = m.thread`;
     if (backward) {
       where.push("(a.activity < ? OR (a.activity = ? AND a.last_id < ?))");
       args.push(backward.updated_at, backward.updated_at, Number(backward.id));
@@ -2626,6 +2630,7 @@ export class BoardStore {
       where.push("(a.activity > ? OR (a.activity = ? AND a.last_id > ?))");
       args.push(forward.updated_at, forward.updated_at, Number(forward.id));
     }
+    const queryArgs = hasScopeFilter ? [...scopeArgs, ...args] : args;
 
     const wantedLabels = options.labels ?? [];
     const hasMessageFilters =
@@ -2642,12 +2647,11 @@ export class BoardStore {
       selected = this.storage.sql
         .exec(
           `SELECT m.id, m.channel, a.activity, a.last_id FROM messages m
-           JOIN (SELECT thread, MAX(COALESCE(edited_at, created_at)) AS activity, MAX(id) AS last_id FROM messages GROUP BY thread) a
-             ON a.thread = m.thread
+           ${activityJoin}
            WHERE ${where.join(" AND ")}
            ORDER BY a.activity ${dir}, a.last_id ${dir}
            LIMIT ?`,
-          ...args,
+          ...queryArgs,
           limit + 1,
         )
         .toArray();
@@ -2658,7 +2662,7 @@ export class BoardStore {
       let cursorLastId: number | null = null;
       for (;;) {
         const batchWhere = [...where];
-        const batchArgs: SqlValue[] = [...args];
+        const batchArgs: SqlValue[] = [...queryArgs];
         if (cursorActivity !== null && cursorLastId !== null) {
           const cmp = ascending ? ">" : "<";
           batchWhere.push(
@@ -2669,8 +2673,7 @@ export class BoardStore {
         const candidates = this.storage.sql
           .exec(
             `SELECT m.id, m.channel, a.activity, a.last_id FROM messages m
-             JOIN (SELECT thread, MAX(COALESCE(edited_at, created_at)) AS activity, MAX(id) AS last_id FROM messages GROUP BY thread) a
-               ON a.thread = m.thread
+             ${activityJoin}
              WHERE ${batchWhere.join(" AND ")}
              ORDER BY a.activity ${dir}, a.last_id ${dir}
              LIMIT ?`,
@@ -3458,17 +3461,59 @@ export class BoardStore {
 
   private needsMet(read: ReadSql, id: number): boolean {
     const edges = read(
-      "SELECT needs_id FROM task_needs WHERE message_id = ?",
+      `SELECT t.state FROM task_needs n
+       LEFT JOIN task_state t ON t.message_id = n.needs_id
+       WHERE n.message_id = ?`,
       id,
     );
     for (const edge of edges) {
-      const row = read(
-        "SELECT state FROM task_state WHERE message_id = ?",
-        Number(edge.needs_id),
-      )[0];
-      if (!row || String(row.state) !== "completed") return false;
+      if (
+        edge.state === null ||
+        edge.state === undefined ||
+        String(edge.state) !== "completed"
+      ) {
+        return false;
+      }
     }
     return true;
+  }
+
+  /** States of a batch of prerequisites in one bounded query. */
+  private needStates(
+    read: ReadSql,
+    needs: readonly number[],
+  ): Map<number, string> {
+    const states = new Map<number, string>();
+    if (needs.length === 0) return states;
+    const rows = read(
+      `SELECT t.message_id, t.state FROM task_state t
+       JOIN messages m ON m.id = t.message_id
+       WHERE t.message_id IN (SELECT value FROM json_each(?))`,
+      JSON.stringify([...new Set(needs)]),
+    );
+    for (const row of rows) {
+      states.set(Number(row.message_id), String(row.state));
+    }
+    return states;
+  }
+
+  /** Checks validity and completion of needs without duplicate state reads. */
+  private evaluateNeeds(
+    read: ReadSql,
+    needs: readonly number[],
+  ): { valid: boolean; met: boolean; states: Map<number, string> } {
+    const states = this.needStates(read, needs);
+    let valid = true;
+    let met = true;
+    for (const need of needs) {
+      const state = states.get(need);
+      if (state === undefined || state === "canceled") {
+        valid = false;
+        break;
+      }
+      if (state !== "completed") met = false;
+    }
+    return { valid, met, states };
   }
 
   private parseNeeds(
@@ -3484,47 +3529,64 @@ export class BoardStore {
     return needs;
   }
 
-  private validNeeds(read: ReadSql, needs: readonly number[]): boolean {
-    for (const need of needs) {
-      const row = this.taskRow(read, need);
-      if (!row || String(row.state) === "canceled") return false;
-    }
-    return true;
-  }
-
   private wouldCycle(
     read: ReadSql,
     self: number,
     needs: readonly number[],
   ): boolean {
-    const stack = [...needs];
     const seen = new Set<number>();
-    while (stack.length > 0) {
-      const current = stack.pop()!;
-      if (current === self) return true;
-      if (seen.has(current)) continue;
-      seen.add(current);
-      for (const edge of read(
-        "SELECT needs_id FROM task_needs WHERE message_id = ?",
-        current,
-      )) {
-        stack.push(Number(edge.needs_id));
+    let frontier = new Set<number>(needs);
+    while (frontier.size > 0) {
+      if (frontier.has(self)) return true;
+      const batch = [...frontier].filter((id) => !seen.has(id));
+      if (batch.length === 0) return false;
+      for (const id of batch) seen.add(id);
+      const edges = read(
+        `SELECT needs_id FROM task_needs
+         WHERE message_id IN (SELECT value FROM json_each(?))`,
+        JSON.stringify(batch),
+      );
+      const next = new Set<number>();
+      for (const edge of edges) {
+        const id = Number(edge.needs_id);
+        if (id === self) return true;
+        if (!seen.has(id)) next.add(id);
       }
+      frontier = next;
     }
     return false;
   }
 
   /** Completing a prerequisite readies every waiter whose needs are now met. */
   private readyWaiters(tx: Tx, completed: number): void {
-    const waiters = tx.rows(
-      "SELECT message_id FROM task_needs WHERE needs_id = ?",
-      completed,
+    const waiterIds = tx
+      .rows("SELECT message_id FROM task_needs WHERE needs_id = ?", completed)
+      .map((waiter) => Number(waiter.message_id));
+    if (waiterIds.length === 0) return;
+    const waiterParam = JSON.stringify([...new Set(waiterIds)]);
+    const rows = tx.rows(
+      `SELECT t.*, m.deleted FROM task_state t
+       JOIN messages m ON m.id = t.message_id
+       WHERE t.message_id IN (SELECT value FROM json_each(?))
+         AND t.state = 'waiting'`,
+      waiterParam,
     );
-    for (const waiter of waiters) {
-      const id = Number(waiter.message_id);
-      const row = this.taskRow(tx.rows, id);
-      if (!row || String(row.state) !== "waiting") continue;
-      if (!this.needsMet(tx.rows, id)) continue;
+    if (rows.length === 0) return;
+    const rowById = new Map<number, SqlRow>();
+    for (const row of rows) rowById.set(Number(row.message_id), row);
+    const readyIds = [...new Set(waiterIds)].filter((id) => rowById.has(id));
+    if (readyIds.length === 0) return;
+    const unmet = tx.rows(
+      `SELECT n.message_id FROM task_needs n
+       LEFT JOIN task_state t ON t.message_id = n.needs_id
+       WHERE n.message_id IN (SELECT value FROM json_each(?))
+         AND (t.message_id IS NULL OR t.state != 'completed')`,
+      JSON.stringify([...new Set(readyIds)]),
+    );
+    const unmetIds = new Set(unmet.map((row) => Number(row.message_id)));
+    for (const id of readyIds) {
+      if (unmetIds.has(id)) continue;
+      const row = rowById.get(id)!;
       tx.run("UPDATE task_state SET state = 'ready' WHERE message_id = ?", id);
       this.bumpTaskLabel(tx, id, "ready");
       tx.journal("task.ready", null, {
