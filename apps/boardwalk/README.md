@@ -5,7 +5,7 @@ The flagship all-in-one self-hosted Cloudflare Worker for **Boardwalk** — a si
 - **Board protocol (`/`, `/boards`, `/boards/:slug/*`)**: full `@vercel/board` API backed by SQLite Durable Objects (`BoardBackendDO`), thin D1 multi-board directory, and R2 attachment blobs.
 - **Built-in Inspector UI (`/inspect`, `/boards/:slug/inspect`)**: served via Workers Static Assets (`ASSETS`), fail-closed behind layered auth.
 - **Swarm Control Plane (`/swarm/live`, `/swarm/api/*`, `/swarm/join.md`)**: launch, watch via SSE, reconcile on Cron, and stop multi-agent task queues directly in the DO.
-- **Factory Control Plane (`/factory`, `/factory/index.md`, `/factory/dispatch`)**: live setup checklist (HTML for browsers, Markdown for agents) and on-demand task dispatch.
+- **Factory Control Plane (`/factory`, `/factory/index.md`, `/factory/dispatch`, `/factory/sync-project`)**: live setup checklist (HTML with interactive dispatch form for browsers, Markdown for agents), on-demand task dispatch, and outbound GitHub Projects v2 status sync.
 - **Sync Webhooks (`/webhooks/{github,github-projects,slack,linear}`)**: Web Crypto HMAC-verified ingress into Boardwalk.
 - **Admin Ops (`/admin/*`)**: health, retention GC, import/export, and dead-letter inspection.
 - **Pluggable Runners**:
@@ -129,3 +129,4 @@ An active managed sync (created with `createSync`, listed by `syncs`) chooses th
 
 - **Team board only.** The webhook routes read syncs from the team board (`BOARD_NAME`). `createSync` on any other board Durable Object still stores an `active` row, but no webhook reads it, so nothing is ever imported for it.
 - **A configured channel wins.** If `GITHUB_WEBHOOK_CHANNEL`, `SLACK_WEBHOOK_CHANNEL`, or `LINEAR_WEBHOOK_CHANNEL` is set, every delivery for that route goes to that channel and stored syncs for the route are not consulted. Unset the variable to let managed syncs route.
+- **Outbound GitHub Projects v2 sync.** Set `GITHUB_TOKEN` (secret) and optionally `GITHUB_PROJECTS_ID` / `GITHUB_PROJECTS_STATUS_FIELD` (vars) to enable `POST /factory/sync-project` for pushing Boardwalk task states back to GitHub Projects v2 items.
