@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@vercel/board": "0.87.1",
+    "@vercel/board": "0.89.0",
     "boardwalk-cf": "workspace:*"
   },
   "devDependencies": {
