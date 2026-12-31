@@ -33,7 +33,7 @@
   //   {
   //     "binding": "BOARDS_DB",
   //     "database_name": "boardwalk-directory",
-  //     "database_id": "00000000-0000-0000-0000-000000000000",
+  //     // No database_id: wrangler resolves the database by name.
   //   },
   // ],
 }

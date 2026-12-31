@@ -16,7 +16,11 @@
     {
       "binding": "BOARDS_DB",
       "database_name": "boardwalk-directory",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      // No database_id: wrangler resolves the existing database by name
+      // (`d1 migrations apply BOARDS_DB --remote` looks it up by
+      // database_name, and `deploy` inherits the binding already on the
+      // Worker or connects by name). Do not put an instance-specific id
+      // here; this file is shared by every deployment.
       "migrations_dir": "migrations",
     },
   ],
