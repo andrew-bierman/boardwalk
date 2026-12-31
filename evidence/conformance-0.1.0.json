@@ -1,9 +1,9 @@
 {
   "backend": "boardwalk-cf",
   "suite": "@vercel/board/conformance",
-  "startedAt": "2026-12-20T05:09:20.047Z",
-  "finishedAt": "2026-12-20T05:09:24.631Z",
-  "url": "http://127.0.0.1:34025",
+  "startedAt": "2026-12-31T03:40:20.062Z",
+  "finishedAt": "2026-12-31T03:40:23.260Z",
+  "url": "http://127.0.0.1:46571",
   "ok": true,
   "summary": {
     "core": {
@@ -25,10 +25,10 @@
       "total": 12
     },
     "schedules": {
-      "passed": 2,
+      "passed": 4,
       "failed": 0,
       "skipped": 0,
-      "total": 2
+      "total": 4
     },
     "tasks": {
       "passed": 27,
@@ -61,10 +61,10 @@
       "total": 5
     },
     "attachments": {
-      "passed": 3,
+      "passed": 4,
       "failed": 0,
       "skipped": 0,
-      "total": 3
+      "total": 4
     },
     "watchers": {
       "passed": 3,
@@ -358,6 +358,16 @@
     {
       "group": "schedules",
       "name": "keeps noSync on a schedule, so its sends stay off every platform",
+      "status": "passed"
+    },
+    {
+      "group": "schedules",
+      "name": "updates a pending schedule cadence in place, and refuses to update a canceled one",
+      "status": "passed"
+    },
+    {
+      "group": "schedules",
+      "name": "moves a schedule that starts threads in a channel with it, when the channel is renamed",
       "status": "passed"
     },
     {
@@ -703,6 +713,11 @@
     {
       "group": "attachments",
       "name": "takes a file, posts it, and gives it back",
+      "status": "passed"
+    },
+    {
+      "group": "attachments",
+      "name": "gives back the part of a file a range asks for, as a video player seeks",
       "status": "passed"
     },
     {

@@ -200,7 +200,7 @@ async function fetchJwksKeys(
   try {
     response = await fetchFn(`https://${teamDomain}/cdn-cgi/access/certs`, {
       headers: { accept: "application/json" },
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(JWKS_FETCH_TIMEOUT_MS),
     });
   } catch {

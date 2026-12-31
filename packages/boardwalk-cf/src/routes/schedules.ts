@@ -76,7 +76,7 @@ const labelApi = createLabels();
 
 export type SchedulesRoutes = Pick<
   ProtocolMethods,
-  "schedule" | "schedules" | "cancelSchedule"
+  "schedule" | "schedules" | "cancelSchedule" | "updateSchedule"
 >;
 
 export interface SchedulesRoutesOptions {
@@ -965,6 +965,69 @@ export function createSchedulesRoutes(
       }
 
       return { schedules: views };
+    },
+
+    async updateSchedule(
+      caller,
+      { id, every },
+    ): Promise<Protocol["updateSchedule"]["output"]> {
+      const identity = identityOf(caller);
+      const numericId = parseScheduleRef(id);
+      if (numericId === null) throw scheduleNotFound(id);
+      const existing = scheduleStore.get(numericId);
+      if (existing === null) throw scheduleNotFound(id);
+      const channelNow = channelNowOf(existing);
+      if (!createdBy(existing, channelNow, identity)) {
+        if (!identity.access.readable(channelNow)) {
+          throw scheduleNotFound(id);
+        }
+        throw forbidden("only its creator may update a schedule");
+      }
+      if (Object.keys(existing.labels).length > 0) {
+        ensurePermission(identity, "label", channelNow);
+      }
+      if (existing.nextMs === null) {
+        throw new HttpError(
+          409,
+          "schedule_ended",
+          "this schedule is already done or canceled",
+        );
+      }
+      if (existing.everyMs === null) {
+        throw badRequest(
+          "only repeating schedules have an `every` interval to update",
+        );
+      }
+      const everyMs = parseDuration(every);
+      if (everyMs < MIN_EVERY_MS) {
+        throw badRequest("`every` is at least 1m");
+      }
+      if (everyMs > MAX_SPAN_MS) {
+        throw badRequest("`every` is at most a year");
+      }
+      if (everyMs === existing.everyMs) {
+        return {
+          schedule: blindScheduleView(
+            toScheduleView(existing, channelNow),
+            identity.access,
+            identity.actorId,
+          ),
+        };
+      }
+      const nextMs = now() + everyMs;
+      if (existing.untilMs !== null && nextMs > existing.untilMs) {
+        throw badRequest("the schedule stops before its next send");
+      }
+      const updated = scheduleStore.updateEvery(numericId, everyMs, nextMs);
+      if (updated === null) throw scheduleNotFound(id);
+      await syncAlarm();
+      return {
+        schedule: blindScheduleView(
+          toScheduleView(updated, channelNow),
+          identity.access,
+          identity.actorId,
+        ),
+      };
     },
 
     async cancelSchedule(

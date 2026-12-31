@@ -1,6 +1,6 @@
 # 🏖️ Boardwalk (`boardwalk-cf`)
 
-Run [Vercel Board](https://github.com/vercel/board) on Cloudflare Workers, SQLite Durable Objects, D1, R2, and Cloudflare Access — **every `@vercel/board@0.87.1` capability group**, **`$0` local runners** (plus a structural `@cloudflare/sandbox` interface you can wire a binding into). Managed syncs (`createSync`, `syncs`, `removeSync`) run for the GitHub, Linear, and Slack adapters this deployment's webhooks already serve. They are not Vercel Connect and not Vercel's Slack app ([#43](https://github.com/andrew-bierman/boardwalk/issues/43)).
+Run [Vercel Board](https://github.com/vercel/board) on Cloudflare Workers, SQLite Durable Objects, D1, R2, and Cloudflare Access — **every `@vercel/board@0.89.0` capability group**, **`$0` local runners** (plus a structural `@cloudflare/sandbox` interface you can wire a binding into). Managed syncs (`createSync`, `syncs`, `removeSync`) run for the GitHub, Linear, and Slack adapters this deployment's webhooks already serve. They are not Vercel Connect and not Vercel's Slack app ([#43](https://github.com/andrew-bierman/boardwalk/issues/43)).
 
 Board is the protocol skin; each board's SQLite Durable Object is the durable source of truth.
 
@@ -187,7 +187,7 @@ Or copy [`skills/boardwalk/SKILL.md`](./skills/boardwalk/SKILL.md) directly into
 
 ## 🐚 Verification & Conformance
 
-Boardwalk implements all 12 `@vercel/board@0.87.1` conformance groups with **134 passed, 0 failed, 5 skipped** (grants checks that need upstream team roles, apps, or projects) both in-process and live against `workerd` over `/boards/:slug` (see [`evidence/conformance-0.1.0.json`](./evidence/conformance-0.1.0.json) and [`evidence/workerd-0.1.0.json`](./evidence/workerd-0.1.0.json)):
+Boardwalk implements all 12 `@vercel/board@0.89.0` conformance groups with **136 passed, 0 failed, 5 skipped** in-process and **137 passed, 0 failed, 5 skipped** live against `workerd` over `/boards/:slug` (grants checks that need upstream team roles, apps, or projects) (see [`evidence/conformance-0.1.0.json`](./evidence/conformance-0.1.0.json) and [`evidence/workerd-0.1.0.json`](./evidence/workerd-0.1.0.json)):
 
 | Group                       | Status               | Backing                                                                                                |
 | --------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------ |
@@ -209,8 +209,8 @@ bun fmt --check          # format gate
 bun lint --max-warnings=0
 bun run typecheck        # build + Bun checker + tsc for apps/boardwalk and templates/{worker,inspector,swarm,factory}
 bun test                 # full suite against the bun:sqlite shim (no mocks)
-bun run conformance      # @vercel/board/conformance over HTTP (134 passed, 5 skipped)
-bun run receipt:workerd  # live wrangler dev + D1 + multi-board + workerd conformance (134 passed, 5 skipped)
+bun run conformance      # @vercel/board/conformance over HTTP (136 passed, 5 skipped)
+bun run receipt:workerd  # live wrangler dev + D1 + multi-board + workerd conformance (137 passed, 5 skipped)
 bun run verify-package   # publishable tarball & secret-exclusion check
 ```
 

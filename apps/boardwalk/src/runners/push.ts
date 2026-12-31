@@ -308,7 +308,7 @@ export class PushRunner implements Runner {
         method: "POST",
         headers,
         body: rawBody,
-        redirect: "error",
+        redirect: "manual",
         signal: combineSignal(signal, this.timeoutMs),
       });
     } catch (error) {
@@ -368,7 +368,7 @@ export class PushRunner implements Runner {
       const response = await this.fetchFn(targetUrl, {
         method: "GET",
         headers,
-        redirect: "error",
+        redirect: "manual",
         signal: combineSignal(signal, this.timeoutMs),
       });
       if (!response.ok) {
@@ -406,7 +406,7 @@ export class PushRunner implements Runner {
         method: "POST",
         headers,
         body: rawBody,
-        redirect: "error",
+        redirect: "manual",
         signal: combineSignal(signal, this.timeoutMs),
       });
       if (!response.ok) {

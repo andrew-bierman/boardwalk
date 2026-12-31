@@ -302,15 +302,21 @@ function createRemoteTeamFetch(options: {
       outboundDeadlineMs(request, options.timeoutMs),
     );
     try {
-      return await options.fetchFn(
+      const upstream = await options.fetchFn(
         new Request(target, {
           method: request.method,
           headers,
-          redirect: "error",
+          redirect: "manual",
           signal: AbortSignal.any([request.signal, deadline.signal]),
           ...(body !== undefined ? { body } : {}),
         }),
       );
+      // workerd cannot refuse redirects for us, so refuse one here.
+      if (upstream.status >= 300 && upstream.status < 400) {
+        await upstream.body?.cancel().catch(() => {});
+        return jsonError(502, "unreachable", "upstream board redirected");
+      }
+      return upstream;
     } finally {
       clearTimeout(timer);
     }
@@ -455,7 +461,7 @@ export function createInspectorWorker(options: InspectorWorkerOptions = {}): {
                 authorization: `Bearer ${upstreamToken}`,
                 accept: "application/json",
               },
-              redirect: "error",
+              redirect: "manual",
               signal: combineTimeoutSignal(request.signal, outboundTimeoutMs),
             }),
           );

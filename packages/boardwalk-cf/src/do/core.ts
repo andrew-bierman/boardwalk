@@ -73,6 +73,7 @@ export const METHODS: readonly Method[] = [
   "schedule",
   "schedules",
   "cancelSchedule",
+  "updateSchedule",
   "createSync",
   "syncs",
   "removeSync",
