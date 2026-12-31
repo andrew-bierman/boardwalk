@@ -1,4 +1,6 @@
 # The Xcode project is generated from project.yml, so it is not kept in the repo.
 *.xcodeproj/
+AppHost/Info-iOS.plist
+AppHost/Info-macOS.plist
 .DS_Store
 .build/
