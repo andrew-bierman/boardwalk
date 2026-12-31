@@ -18,6 +18,7 @@ const SCHEDULE_TABLES: readonly string[] = [
     no_sync INTEGER NOT NULL DEFAULT 0,
     attachments TEXT NOT NULL DEFAULT '[]',
     first_ms INTEGER NOT NULL,
+    anchor_ms INTEGER,
     every_ms INTEGER,
     until_ms INTEGER,
     times INTEGER,
@@ -62,6 +63,8 @@ export interface StoredSchedule {
   noSync: boolean;
   attachments: ScheduleView["attachments"];
   firstMs: number;
+  /** The grid the next-send calculation snaps to: the first send, re-anchored by an `every` update. */
+  anchorMs: number;
   everyMs: number | null;
   untilMs: number | null;
   times: number | null;
@@ -124,6 +127,10 @@ function rowToSchedule(row: SqlRow): StoredSchedule {
     noSync: Number(row.no_sync) === 1,
     attachments: parseJson<ScheduleView["attachments"]>(row.attachments, []),
     firstMs: Number(row.first_ms),
+    anchorMs:
+      row.anchor_ms === null || row.anchor_ms === undefined
+        ? Number(row.first_ms)
+        : Number(row.anchor_ms),
     everyMs:
       row.every_ms === null || row.every_ms === undefined
         ? null
@@ -186,6 +193,14 @@ export class ScheduleStore {
           "ALTER TABLE schedules ADD COLUMN nonce TEXT NOT NULL DEFAULT ''",
         );
       }
+      if (
+        columns.length > 0 &&
+        !columns.some((col) => col.name === "anchor_ms")
+      ) {
+        this.storage.sql.exec(
+          "ALTER TABLE schedules ADD COLUMN anchor_ms INTEGER",
+        );
+      }
     });
   }
 
@@ -209,9 +224,9 @@ export class ScheduleStore {
       const id = this.nextId();
       this.storage.sql.exec(
         `INSERT INTO schedules
-          (id, nonce, channel, re, text, labels, no_sync, attachments, first_ms, every_ms,
+          (id, nonce, channel, re, text, labels, no_sync, attachments, first_ms, anchor_ms, every_ms,
            until_ms, times, sent, next_ms, last_msg_id, canceled_json, as_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?)`,
         id,
         nonce,
         input.channel,
@@ -220,6 +235,7 @@ export class ScheduleStore {
         JSON.stringify(input.labels),
         input.noSync ? 1 : 0,
         JSON.stringify(input.attachments ?? []),
+        input.firstMs,
         input.firstMs,
         input.everyMs,
         input.untilMs,
@@ -354,9 +370,10 @@ export class ScheduleStore {
         return null;
       }
       this.storage.sql.exec(
-        `UPDATE schedules SET every_ms = ?, next_ms = ?
+        `UPDATE schedules SET every_ms = ?, next_ms = ?, anchor_ms = ?
          WHERE id = ? AND next_ms IS NOT NULL AND every_ms IS NOT NULL`,
         everyMs,
+        nextMs,
         nextMs,
         id,
       );
