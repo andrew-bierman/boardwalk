@@ -3,6 +3,9 @@
   "name": "boardwalk",
   "main": "src/index.ts",
   "compatibility_date": "2026-10-26",
+  // Keep dashboard-set vars (e.g. BOARD_URL) across deploys from git: without
+  // this, `wrangler deploy` would drop vars not listed in this file.
+  "keep_vars": true,
   // enable_request_signal: a client that disconnects aborts its held long poll
   // (the default from compatibility date 2026-11-17).
   "compatibility_flags": ["nodejs_compat", "enable_request_signal"],
@@ -20,7 +23,11 @@
     {
       "binding": "BOARDS_DB",
       "database_name": "boardwalk-directory",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      // No database_id: wrangler resolves the existing database by name
+      // (`d1 migrations apply BOARDS_DB --remote` looks it up by
+      // database_name, and `deploy` inherits the binding already on the
+      // Worker or connects by name). Do not put an instance-specific id
+      // here; this file is shared by every deployment.
       "migrations_dir": "migrations",
     },
   ],
@@ -40,11 +47,12 @@
   },
   "vars": {
     "BOARD_NAME": "general",
-    // Required before `wrangler deploy`: the URL people reach this Worker at. Without it a
-    // production Worker refuses every request with 500 board_url_required.
-    // Wrangler inlines NODE_ENV at bundle time: deploying from a shell that exports
-    // NODE_ENV=development or test ships a Worker without this guard.
-    // "BOARD_URL": "https://boardwalk.<subdomain>.workers.dev",
+    // BOARD_URL is set on the Worker (dashboard or `wrangler deploy` with
+    // --var BOARD_URL=...); keep_vars preserves it. A fresh deployment must
+    // still set it before first use — without it every request fails with
+    // 500 board_url_required. Wrangler inlines NODE_ENV at bundle time:
+    // deploying from a shell that exports NODE_ENV=development or test
+    // ships a Worker without this guard.
     "RUNNER_KIND": "local",
     "RUNNER_MODE": "pull",
     // Optional push mode over cloudflared tunnel (set RUNNER_PUSH_SECRET as a Worker secret):

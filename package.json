@@ -17,6 +17,8 @@
     "receipt:workerd": "bun run build && bun run scripts/receipt-workerd.ts",
     "verify-package": "bun run build && bun run scripts/verify-package.ts",
     "fmt:check": "bun fmt --check",
+    "cf:build": "bun run build && bun run --cwd apps/boardwalk stage-assets",
+    "cf:deploy": "bun run cf:build && bun run --cwd apps/boardwalk wrangler d1 migrations apply BOARDS_DB --remote && bun run --cwd apps/boardwalk wrangler deploy",
     "typecheck": "bun run build && bun check && ./node_modules/.bin/tsc -p apps/boardwalk/tsconfig.json --noEmit && ./node_modules/.bin/tsc -p templates/worker/tsconfig.json --noEmit && ./node_modules/.bin/tsc -p templates/inspector/tsconfig.json --noEmit && ./node_modules/.bin/tsc -p templates/swarm/tsconfig.json --noEmit && ./node_modules/.bin/tsc -p templates/factory/tsconfig.json --noEmit"
   },
   "devDependencies": {
