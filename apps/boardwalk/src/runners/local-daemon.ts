@@ -378,7 +378,7 @@ function createBoardClient(config: LocalRunnerBaseConfig) {
       method: "POST",
       headers: buildHeaders(true),
       body: JSON.stringify(body),
-      redirect: "error",
+      redirect: "manual",
       signal: boundedSignal,
     });
     const text = await response.text();

@@ -799,7 +799,7 @@ function createRemoteSwarmBoard(
     const res = await fetchFn(`${baseUrl}${path}`, {
       method: init.method ?? "GET",
       headers,
-      redirect: "error",
+      redirect: "manual",
       signal: combineTimeoutSignal(
         init.signal,
         init.timeoutMs ?? OUTBOUND_TIMEOUT_MS,
@@ -974,7 +974,7 @@ export async function dispatchToRunner(
           "x-boardwalk-event": event,
         },
         body: JSON.stringify({ event, ...payload }),
-        redirect: "error",
+        redirect: "manual",
         signal: combineTimeoutSignal(options.signal),
       },
     );
@@ -1032,7 +1032,7 @@ export async function dispatchToRunner(
     method: "POST",
     headers,
     body,
-    redirect: "error",
+    redirect: "manual",
     signal: combineTimeoutSignal(options.signal),
   });
   await response.body?.cancel().catch(() => {});
