@@ -88,17 +88,25 @@ receipts and package report with the commit SHA recorded above.
 
 ## 3. Credential readiness
 
-### npm publishing (`NPM_TOKEN` and OIDC provenance)
+### npm publishing (Trusted Publishing)
 
-[`.github/workflows/release.yml`](../.github/workflows/release.yml) runs `npm publish --provenance` with `permissions: id-token: write` and `NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}`, then creates the GitHub Release using `contents: write` (`gh release create "${GITHUB_REF_NAME}" --generate-notes --verify-tag`).
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) publishes with [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers): the job's `id-token: write` permission gets a short-lived OIDC credential, and npm attaches provenance by itself. There is no npm token or repository secret. It then creates the GitHub Release using `contents: write`.
 
-Verify the repository secret is configured before publishing:
+npm must have a trusted publisher for `boardwalk-cf` naming this repository and `release.yml`. Check it with `npm trust list boardwalk-cf`.
+
+#### One-time setup (first publish only)
+
+A trusted publisher can only be added to a package that already exists, so a maintainer publishes a placeholder `0.0.0` by hand from a clean checkout of `main`, then trusts the workflow. This needs npm 11.15.0 or newer and 2FA on the npm account.
 
 ```bash
-gh secret list
+npm login
+bun install --frozen-lockfile && bun run build
+(cd packages/boardwalk-cf && npm publish --ignore-scripts)
+npm trust github boardwalk-cf --repo andrew-bierman/boardwalk --file release.yml --allow-publish
+git fetch --tags && gh workflow run release.yml --ref "$(git tag --sort=-v:refname | head -1)"
 ```
 
-Confirm `NPM_TOKEN` is listed and holds a valid npm automation token with publish access to `boardwalk-cf`.
+Run the workflow straight away: npm drops a new trusted publisher that has not published successfully within 2 days. After it succeeds, set the package's **Settings > Publishing access** to "Require two-factor authentication and disallow tokens" and run `npm logout`.
 
 ### Cloudflare credentials (for Worker deployment / live verification)
 
@@ -120,7 +128,7 @@ Once prerequisites, local verification, and credentials are confirmed:
    gh workflow run release.yml --ref vX.Y.Z
    ```
 
-2. Monitor the `release` workflow run until all steps (tag check, install, format check, lint, build, typecheck, Worker template typecheck, tests, conformance, workerd receipt, Worker dry-run bundle, package verification, `npm publish --provenance`, and GitHub Release creation) succeed:
+2. Monitor the `release` workflow run until all steps (tag check, install, format check, lint, build, typecheck, Worker template typecheck, tests, conformance, workerd receipt, Worker dry-run bundle, package verification, `npm publish`, and GitHub Release creation) succeed:
 
    ```bash
    gh run list --workflow=release.yml --limit 5
@@ -136,7 +144,7 @@ Once prerequisites, local verification, and credentials are confirmed:
 
 ## 5. Manual operator fallback
 
-If headless automation lacks permission to merge PRs, start workflows, or access `NPM_TOKEN`:
+If headless automation lacks permission to merge PRs, or start workflows:
 
 1. **Merge pending PRs manually** once CI is green:
 
@@ -154,19 +162,17 @@ If headless automation lacks permission to merge PRs, start workflows, or access
 
    Complete [Pre-release local verification](#2-pre-release-local-verification) before proceeding.
 
-3. **Configure `NPM_TOKEN` if missing** in GitHub repository settings (**Settings → Secrets and variables → Actions**) or via `gh secret set NPM_TOKEN`.
-
-4. **Publish the tag** (or publish manually without provenance only if CI cannot run):
+3. **Publish the tag**:
 
    - Preferred (CI provenance publish): start the `release` workflow on the tag, from the Actions tab or with `gh workflow run release.yml --ref vX.Y.Z`.
 
-   - Direct local fallback (only if GitHub Actions is unavailable; requires `npm login` or `NPM_TOKEN` in the local environment). Run it from the checked-out tag, never from `main`, where the version reads `0.0.0`:
+   - Direct local fallback (only if GitHub Actions is unavailable; requires `npm login`, and has no provenance). Run it from the checked-out tag, never from `main`, where the version reads `0.0.0`:
 
      ```bash
-     (cd packages/boardwalk-cf && npm publish --access public)
+     (cd packages/boardwalk-cf && npm publish)
      ```
 
-5. **Verify publication**:
+4. **Verify publication**:
 
    ```bash
    npm view boardwalk-cf@X.Y.Z
