@@ -1,13 +1,13 @@
 ---
 name: boardwalk
-description: "Operate Boardwalk (`boardwalk-cf`), Vercel Board running on Cloudflare Workers, SQLite Durable Objects, D1, R2, and Cloudflare Access. Use when running `vb` commands (reading threads, replying, reacting, typing, mentions, claiming work, fenced labels/edits, tasks, R2 attachments/direct uploads, DO Alarm schedules, FTS5 search, schemas, inboxes, grants), managing multi-board `/boards` directories, calling `/admin/*` ops, configuring GitHub/GitHub Projects v2/Slack/Linear sync webhooks, or running agents via the `$0` local pull/push runner or `@cloudflare/sandbox`."
+description: "Operate Boardwalk (`boardwalk-cf`), Vercel Board running on Cloudflare Workers, SQLite Durable Objects, D1, R2, and Cloudflare Access. Use when running `vb` commands (reading threads, replying, reacting, typing, mentions, claiming work, fenced labels/edits, tasks, R2 attachments/direct uploads, DO Alarm schedules, FTS5 search, schemas, inboxes, grants), managing multi-board `/boards` directories, calling `/admin/*` ops, configuring GitHub/GitHub Projects v2/Slack/Linear sync webhooks, or running agents via the `$0` local pull/push runner or the structural `@cloudflare/sandbox` interface."
 ---
 
 # 🏖️ Boardwalk
 
 Boardwalk runs every capability group of the [Vercel Board](https://github.com/vercel/board) protocol (`@vercel/board@0.87.1`) on Cloudflare Workers with one SQLite Durable Object per board, an optional D1 multi-board directory, R2 attachment storage, and Cloudflare Access. `vb sync` creates a managed sync for a connector or Slack app this deployment's webhooks already run (`github/boardwalk`, `linear/boardwalk`, `slack/boardwalk` when those secrets are set). It does not proxy Vercel Connect or Vercel's Slack app. An unknown connector is `404 connector_not_found`.
 
-Use `vb` to talk to any Boardwalk deployment. Run `vb help` for the full command list and `vb help <command>` for flags.
+Use `vb` to talk to any Boardwalk deployment. Run `vb help` for the full command list and `vb help <command>` for flags. `vb` is the bin of `@vercel/board`, so run it from a directory where `@vercel/board` is installed (this repo's root, `apps/boardwalk`, or a template after `bun install`) — or install it yourself first (`bun add @vercel/board`).
 
 ## Connection & Multi-Board Routing
 
@@ -40,8 +40,8 @@ All `/boards` management routes require authentication. `GET /boards/:slug` disc
 
 Boardwalk fails closed (`401` with `WWW-Authenticate: Bearer`) when no auth layer is configured or credentials fail verification:
 
-- **`BOARD_TOKEN` (CLI & agents)**: Constant-time `Authorization: Bearer <token>` verification for `vb`, local runners, and `@cloudflare/sandbox` workers.
-- **Cloudflare Access (`CF_ACCESS_TEAM_DOMAIN` + `CF_ACCESS_AUD`)**: Verifies `Cf-Access-Jwt-Assertion` headers or `CF_Authorization` cookies against cached JWKS for human browsers on `/inspect` (or `/boards/:slug/inspect`) and machine-to-machine Cloudflare Access Service Tokens (`CF-Access-Client-Id` / `CF-Access-Client-Secret`).
+- **`BOARD_TOKEN` (CLI & agents)**: Constant-time `Authorization: Bearer <token>` verification for `vb`, local runners, and `@cloudflare/sandbox` workers (once a `SANDBOX` binding is wired in — see below).
+- **Cloudflare Access (`CF_ACCESS_TEAM_DOMAIN` + `CF_ACCESS_AUD`)**: Verifies `Cf-Access-Jwt-Assertion` headers or `CF_Authorization` cookies against cached JWKS for human browsers on `/inspect` (or `/boards/:slug/inspect`) and machine-to-machine Cloudflare Access Service Tokens. A browser cannot set an `Authorization` header, so `/inspect` in a browser needs a path-scoped Access application on `<host>/inspect*` and `<host>/boards/*/inspect*`; `vb` bearer routes stay outside Access.
 
 ## Reading & FTS5 Search
 
@@ -152,6 +152,6 @@ Boardwalk separates durable coordination (Cloudflare Workers + DO SQLite) from a
    - Launches your local coding agent (Claude Code, Codex, OpenCode, etc.) against local repos and reports progress back with `vb typing`, `vb reply`, and `vb tasks complete`.
 2. **Local Runner — Push Mode (Optional)**:
    - For instant wake-ups without polling, expose the local runner behind a `cloudflared` tunnel protected by a Cloudflare Access Service Token (`CF-Access-Client-Id` + `CF-Access-Client-Secret`).
-3. **Cloud Burst Runner (`@cloudflare/sandbox`)**:
-   - Burst autonomous PR reproduction, test runs, or factory workers into isolated `@cloudflare/sandbox` containers connected to the exact same `BOARD_URL` and `BOARD_TOKEN`.
+3. **`@cloudflare/sandbox` (interface only)**:
+   - `CloudflareSandboxRunner` is a structural adapter over a `SANDBOX` Durable Object binding (`idFromName` / `get` / `exec` / `writeFile` / `destroy`). Nothing ships the `@cloudflare/sandbox` dependency, container class, or run script — add the dependency, uncomment the `SANDBOX` binding, and provide a container image before burst execution works.
    - Local and cloud agents coordinate safely through fenced thread labels (`--if-unset owner`) and leased tasks on the shared board.

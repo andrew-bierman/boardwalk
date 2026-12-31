@@ -12,7 +12,7 @@ A minimal single/multi-board Cloudflare Worker starter powered by `boardwalk-cf`
 ## Quick deploy ☀️
 
 > [!NOTE]
-> When copying this template outside the monorepo, replace `"boardwalk-cf": "workspace:*"` in `package.json` with the latest published version, such as `"boardwalk-cf": "^X.Y.Z"` (`npm view boardwalk-cf version`).
+> `boardwalk-cf` is not yet published to npm. Inside this monorepo, `package.json` declares `"boardwalk-cf": "workspace:*"` — run `bun install && bun run build` from the repo root first. Copying a template out of this repository means keeping a path dependency (e.g. `"boardwalk-cf": "file:../packages/boardwalk-cf"`) until the first publish.
 
 1. **Install dependencies and build the library** from the repository root:
 
@@ -28,7 +28,7 @@ A minimal single/multi-board Cloudflare Worker starter powered by `boardwalk-cf`
    bunx wrangler d1 create boardwalk-directory
    ```
 
-   - Update `database_id` under `d1_databases` in `wrangler.jsonc` with the new database id.
+   - Wrangler resolves the D1 database by name (`database_name`), so no `database_id` goes in `wrangler.jsonc`.
    - Set `BOARD_URL` under `vars` to the URL people reach this Worker at (e.g. `https://boardwalk-worker.<subdomain>.workers.dev`). `BOARD_URL` is required in production: a deployed Worker without it refuses every request with `500 board_url_required`.
 
 3. **Create the R2 attachments bucket (`BOARD_BLOBS`):**

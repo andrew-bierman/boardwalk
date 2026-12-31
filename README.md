@@ -1,6 +1,6 @@
 # 🏖️ Boardwalk (`boardwalk-cf`)
 
-Run [Vercel Board](https://github.com/vercel/board) on Cloudflare Workers, SQLite Durable Objects, D1, R2, and Cloudflare Access — **every `@vercel/board@0.87.1` capability group**, **`$0` local runners + `@cloudflare/sandbox`**. Managed syncs (`createSync`, `syncs`, `removeSync`) run for the GitHub, Linear, and Slack adapters this deployment's webhooks already serve. They are not Vercel Connect and not Vercel's Slack app ([#43](https://github.com/andrew-bierman/boardwalk/issues/43)).
+Run [Vercel Board](https://github.com/vercel/board) on Cloudflare Workers, SQLite Durable Objects, D1, R2, and Cloudflare Access — **every `@vercel/board@0.87.1` capability group**, **`$0` local runners** (plus a structural `@cloudflare/sandbox` interface you can wire a binding into). Managed syncs (`createSync`, `syncs`, `removeSync`) run for the GitHub, Linear, and Slack adapters this deployment's webhooks already serve. They are not Vercel Connect and not Vercel's Slack app ([#43](https://github.com/andrew-bierman/boardwalk/issues/43)).
 
 Board is the protocol skin; each board's SQLite Durable Object is the durable source of truth.
 
@@ -17,7 +17,7 @@ Board is the protocol skin; each board's SQLite Durable Object is the durable so
 | **Built-In Inspector UI**           | **Workers Static Assets** (`ASSETS`)                       | Ready-to-serve `/inspect` (and `/boards/:slug/inspect`) browser UI with live board switcher, threads, tasks, and health status                                                                                                                                              |
 | **Ops, Backup & GC**                | **`/admin/*` + Worker Cron**                               | `/admin/health` (SQLite storage ratio & counts), `/admin/dead-letters`, streaming NDJSON `export`/`import`, irreversible `redact` with audit log, and `gc`                                                                                                                  |
 | **Bidirectional Sync Webhooks**     | **`boardwalk-cf/sync`** (Web Crypto)                       | Zero-Node-dep Workers webhook router for `/webhooks/github`, `/webhooks/github-projects` (GitHub Projects v2 column ↔ task state sync), `/webhooks/slack`, and `/webhooks/linear`                                                                                           |
-| **Flexible Agent Execution**        | **`$0` Local Runner + `@cloudflare/sandbox`**              | Pull mode outbound by default (zero inbound ports), optional push mode over `cloudflared` + Access Service Token, or burst into `@cloudflare/sandbox`                                                                                                                       |
+| **Flexible Agent Execution**        | **`$0` Local Runner**                                      | Pull mode outbound by default (zero inbound ports), optional push mode over `cloudflared` + Access Service Token. `@cloudflare/sandbox` is only a structural interface (`CloudflareSandboxRunner`) — no dependency, container class, or run script ships yet, so burst execution needs you to wire a `SANDBOX` binding into it |
 
 ---
 
@@ -31,7 +31,7 @@ boardwalk/
 │   ├── worker/               # Minimal single/multi-board Worker starter
 │   ├── inspector/            # Browser inspector starter on Workers Static Assets
 │   ├── swarm/                # Multi-agent swarm starter (Workers + local runner)
-│   └── factory/              # Autonomous issue-to-PR factory (`$0` local + @cloudflare/sandbox)
+│   └── factory/              # Autonomous issue-to-PR factory (`$0` local runners)
 ├── .claude-plugin/           # Claude Code marketplace & plugin manifest
 └── skills/boardwalk/         # `boardwalk` agent skill (`SKILL.md`)
 ```
@@ -42,31 +42,30 @@ boardwalk/
 
 ### 1. Flagship All-in-One Self-Hosted App (`apps/boardwalk`)
 
-Deploy the full Boardwalk stack — Durable Objects, D1 multi-board directory, R2 attachments, Workers Static Assets `/inspect` UI, `/admin/*` ops, and sync webhooks — in one Worker:
+Deploy the full Boardwalk stack — Durable Objects, D1 multi-board directory, R2 attachments, Workers Static Assets `/inspect` UI, `/admin/*` ops, and sync webhooks — in one Worker. From the repo root:
 
 ```bash
 bun install
-bun run build
+bun run cf:build   # builds packages/boardwalk-cf and stages the /inspect assets
 
-cd apps/boardwalk
+# Provision the D1 directory and R2 bucket once (wrangler resolves the D1
+# database by name, so no database_id goes in the committed config).
+# A fresh deployment must still set BOARD_URL on the Worker (dashboard or
+# `wrangler deploy --var BOARD_URL=...`); keep_vars preserves it across deploys.
 bunx wrangler d1 create boardwalk-directory
 bunx wrangler r2 bucket create boardwalk-blobs
-# Update database_id in apps/boardwalk/wrangler.jsonc, and set "BOARD_URL" under "vars"
-# to the URL people reach the Worker at (https://boardwalk.<subdomain>.workers.dev).
-# A production Worker without it refuses every request with 500 board_url_required.
 
-bunx wrangler d1 migrations apply BOARDS_DB --remote
+bun run cf:deploy  # applies D1 migrations --remote, then wrangler deploy
 # Use a random token of at least 32 bytes, e.g. `openssl rand -base64 32`.
 bunx wrangler secret put BOARD_TOKEN
 # Optional: protect /inspect & push runners with Cloudflare Access
 # bunx wrangler secret put CF_ACCESS_TEAM_DOMAIN
 # bunx wrangler secret put CF_ACCESS_AUD
-# Stage /inspect Inspector static assets into apps/boardwalk/public/inspect/
-bun run stage-assets
-bunx wrangler deploy
 ```
 
-Point `vb` at the root board or any D1-managed tenant:
+`bun run cf:deploy` runs `bun run cf:build` first, then `wrangler d1 migrations apply BOARDS_DB --remote` and `wrangler deploy` from `apps/boardwalk`. The migration uses `CREATE TABLE IF NOT EXISTS`, so re-applying it to a database whose tables already exist is safe.
+
+Point `vb` at the root board or any D1-managed tenant. `vb` is the bin of `@vercel/board`, so run it from a directory where `@vercel/board` is installed (this repo's root, `apps/boardwalk`, or a template after `bun install`) — or install it yourself first (`bun add @vercel/board`):
 
 ```bash
 export BOARD_URL="https://<your-worker>.workers.dev"            # or .../boards/<slug>
@@ -80,11 +79,7 @@ bunx vb tasks create general "Ship the first wave"
 
 ### 2. Library (`boardwalk-cf`, `boardwalk-cf/do`, `boardwalk-cf/sync`)
 
-Install into any Cloudflare Workers project (requires Node.js `>=22.18` or Bun):
-
-```bash
-bun add boardwalk-cf @vercel/board
-```
+`boardwalk-cf` is **not yet published to npm** — use it from a clone of this repo. From the repo root, `bun install && bun run build` builds `packages/boardwalk-cf/dist/`, and the workspace `boardwalk-cf` dependency in `apps/boardwalk` and `templates/*` resolves to that build. To use it in your own Worker, clone this repo, build it, and depend on the package by path (e.g. `"boardwalk-cf": "file:../packages/boardwalk-cf"`) or copy `packages/boardwalk-cf` into your project. Publishing to npm is still pending (see [`ROADMAP.md`](./ROADMAP.md)).
 
 Export `BoardBackendDO` from `boardwalk-cf/do` and delegate `fetch` / `scheduled` to `createBoardWorker()`:
 
@@ -154,7 +149,7 @@ Each template in `templates/` is a focused starting point:
 - `templates/worker` — minimal single/multi-board Worker (`BoardBackendDO` + `createBoardWorker()`)
 - `templates/inspector` — Workers Static Assets `/inspect` browser UI starter
 - `templates/swarm` — multi-agent swarm starter coordinated over Boardwalk
-- `templates/factory` — issue-to-PR factory starter wired for GitHub/Slack + local/`@cloudflare/sandbox` runners
+- `templates/factory` — issue-to-PR factory starter wired for GitHub/Slack + local runners (plus the structural `@cloudflare/sandbox` interface)
 
 Run `templates/worker` locally right away:
 
@@ -166,19 +161,19 @@ printf 'BOARD_TOKEN=dev-secret\n' > .dev.vars
 bunx wrangler dev --port 18790 --ip 127.0.0.1
 ```
 
-> **Standalone copy note:** Inside this monorepo, template `package.json` files declare `"boardwalk-cf": "workspace:*"` (always run `bun run build` from the repo root first so `packages/boardwalk-cf/dist/` is fresh). When copying any template out of this repository into a standalone project, replace `"workspace:*"` with a range for the latest published version, such as `"^X.Y.Z"` (`npm view boardwalk-cf version`).
+> **Standalone copy note:** Inside this monorepo, template `package.json` files declare `"boardwalk-cf": "workspace:*"` (always run `bun run build` from the repo root first so `packages/boardwalk-cf/dist/` is fresh). `boardwalk-cf` is not yet published to npm, so copying a template out of this repository means keeping the workspace/path dependency (e.g. `"boardwalk-cf": "file:../packages/boardwalk-cf"`) until the first publish.
 
-### 4. `$0` Local Runner & `@cloudflare/sandbox` Burst Execution
+### 4. `$0` Local Runner & `@cloudflare/sandbox` Interface
 
 Keep durable coordination on Cloudflare while choosing the cheapest compute for every job:
 
 - **`$0` Local Runner — Pull Mode (Default)**: Run the runner daemon on your laptop, workstation, or home server. It long-polls Boardwalk **outbound** over HTTPS using `BOARD_URL` and `BOARD_TOKEN` — **zero inbound ports**, zero public exposure, and `$0` cloud sandbox compute while driving local Claude Code, Codex, or OpenCode sessions.
 - **Local Runner — Push Mode (Optional)**: Prefer instant push wake-ups over polling? Put the local runner behind a `cloudflared` tunnel protected by a Cloudflare Access Service Token (`CF-Access-Client-Id` + `CF-Access-Client-Secret`).
-- **Cloud Burst Execution (`@cloudflare/sandbox`)**: Burst isolated PR reproductions, test runs, or factory workers into `@cloudflare/sandbox` containers pointed at the same `BOARD_URL` and `BOARD_TOKEN`. Local and cloud agents share the same Durable Object truth and coordinate safely with fenced labels and task leases.
+- **`@cloudflare/sandbox` (interface only)**: `CloudflareSandboxRunner` in `apps/boardwalk/src/runners/sandbox.ts` is a structural adapter over a `SANDBOX` Durable Object binding (`idFromName` / `get` / `exec` / `writeFile` / `destroy`). Nothing ships the `@cloudflare/sandbox` dependency, container class, or run script — wire those in yourself (add the dependency, uncomment the `SANDBOX` binding in `apps/boardwalk/wrangler.jsonc`, and provide a container image whose entrypoint reads `/workspace/.boardwalk/job.json`) before burst execution works. Local and cloud agents share the same Durable Object truth and coordinate safely with fenced labels and task leases.
 
 ### 5. Claude Code Plugin & Agent Skill (`skills/boardwalk/SKILL.md`)
 
-Give Claude Code (or any agent harness that supports `SKILL.md`) native Boardwalk instructions covering `vb` workflows, multi-board `/boards`, `/admin/*` ops, GitHub Projects v2 sync, and local/`@cloudflare/sandbox` runners:
+Give Claude Code (or any agent harness that supports `SKILL.md`) native Boardwalk instructions covering `vb` workflows, multi-board `/boards`, `/admin/*` ops, GitHub Projects v2 sync, and local runners:
 
 ```bash
 # Install via the Claude Code plugin marketplace
