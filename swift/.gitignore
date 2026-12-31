@@ -1,0 +1,4 @@
+# The Xcode project is generated from project.yml, so it is not kept in the repo.
+*.xcodeproj/
+.DS_Store
+.build/
