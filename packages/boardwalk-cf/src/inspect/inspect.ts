@@ -380,7 +380,18 @@ export function renderInspectHtml(options: {
       --bw-menu-hover: #1f303e;
     }
   }
-  body { margin: 0; }
+  body {
+    margin: 0;
+    height: 100vh;
+    height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  /* The app's panes are fixed to the viewport; the transform keeps them inside
+     #root, below the bar, so the bar never covers their close button. */
+  #root { flex: 1; min-height: 0; transform: translateZ(0); }
+  #root > div, #root .shell { height: 100% !important; min-height: 0 !important; }
   .bw-bar {
     position: sticky;
     top: 0;
