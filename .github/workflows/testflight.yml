@@ -1,0 +1,44 @@
+name: testflight
+
+# Archives BoardwalkiOS and uploads it to TestFlight through the shared reusable workflow.
+# Started by hand on main: gh workflow run testflight.yml --ref main
+# Secrets: APP_STORE_CONNECT_API_KEY_ID, APP_STORE_CONNECT_ISSUER_ID,
+# APP_STORE_CONNECT_API_KEY_BASE64 (base64 of the .p8).
+on:
+  workflow_dispatch:
+    inputs:
+      force_upload:
+        description: Bypass 60m upload cooldown and already-uploaded guards
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testflight-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ios:
+    if: ${{ github.event.repository.private == false }}
+    uses: andrew-bierman/.github/.github/workflows/apple-testflight.yml@main
+    with:
+      platform: ios
+      project: swift/Boardwalk.xcodeproj
+      scheme: BoardwalkiOS
+      export_options_plist: swift/ExportOptions-AppStore.plist
+      team_id: 666HGMV2LU
+      runner: xcode-27
+      bundle_id: com.biermancollective.boardwalk.app
+      cooldown_minutes: 60
+      force_upload: ${{ inputs.force_upload == true }}
+      pre_archive_cmd: |
+        set -euo pipefail
+        sw_vers
+        xcodebuild -version
+        swift --version
+        command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+        cd swift
+        xcodegen generate
+    secrets: inherit
