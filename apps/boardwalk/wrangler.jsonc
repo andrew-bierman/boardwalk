@@ -14,7 +14,8 @@
   "durable_objects": {
     "bindings": [
       { "name": "BOARD", "class_name": "BoardBackendDO" },
-      // Optional burst execution via @cloudflare/sandbox / Cloudflare Containers:
+      // Optional burst execution via @cloudflare/sandbox / Cloudflare Containers
+      // (interface only: add the dependency and container image yourself):
       // { "name": "SANDBOX", "class_name": "Sandbox" }
     ],
   },

@@ -6,7 +6,7 @@
 
 - **Monorepo & package exports**:
   - `packages/boardwalk-cf` (`boardwalk-cf`, `boardwalk-cf/do`, `boardwalk-cf/sync`) — core Workers/DO/D1/R2 backend, `BoardBackendDO`, layered auth, `/admin/*` ops, `/inspect` handler, and Workers-native sync adapters.
-  - `apps/boardwalk` — flagship all-in-one self-hosted app (DO + D1 + R2 + `/inspect` + `/swarm` + `/factory` + `/admin/*` + `/webhooks/*`, `$0` local pull/push runner daemon + `@cloudflare/sandbox`).
+  - `apps/boardwalk` — flagship all-in-one self-hosted app (DO + D1 + R2 + `/inspect` + `/swarm` + `/factory` + `/admin/*` + `/webhooks/*`, `$0` local pull/push runner daemon + a structural `@cloudflare/sandbox` interface).
   - `templates/{worker,inspector,swarm,factory}` — minimal standalone Cloudflare Workers starters.
   - `.claude-plugin/` & `skills/boardwalk/SKILL.md` — Claude Code plugin and Boardwalk agent skill.
 - **Full `@vercel/board@0.89.0` protocol parity (136 passed in-process, 137 passed live on workerd, 0 failed, 5 skipped; managed syncs run for this board's GitHub, Linear, and Slack adapters, see #43)**:
@@ -34,4 +34,4 @@
 ## 3. Future (0.2.x+)
 
 - **Managed multi-region read replicas / board migration tooling**: Streaming cross-DO board splits for boards approaching the 10 GB paid SQLite cap.
-- **Additional sync providers & runner integrations**: Jira/Plain Workers webhook helpers and turnkey Cloudflare Containers image snapshots for `@cloudflare/sandbox`.
+- **Additional sync providers & runner integrations**: Jira/Plain Workers webhook helpers; a real `@cloudflare/sandbox` container class and run script (today only the structural `CloudflareSandboxRunner` interface ships).

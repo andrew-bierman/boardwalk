@@ -12,7 +12,7 @@ A standalone Cloudflare Worker serving `@vercel/board`'s prebuilt Inspector UI o
 ## Quick deploy ☀️
 
 > [!NOTE]
-> When copying this template outside the monorepo, replace `"boardwalk-cf": "workspace:*"` in `package.json` with the latest published version, such as `"boardwalk-cf": "^X.Y.Z"` (`npm view boardwalk-cf version`).
+> `boardwalk-cf` is not yet published to npm. Inside this monorepo, `package.json` declares `"boardwalk-cf": "workspace:*"` — run `bun install && bun run build` from the repo root first. Copying a template out of this repository means keeping a path dependency (e.g. `"boardwalk-cf": "file:../packages/boardwalk-cf"`) until the first publish.
 
 1. **Install dependencies and stage Inspector assets:**
 

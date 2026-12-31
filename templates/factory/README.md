@@ -11,18 +11,18 @@ A standalone Cloudflare Worker Coding Factory powered by `boardwalk-cf` and `boa
   - `POST /webhooks/linear` — Linear webhook sync
 - **Outbound Projects v2 sync**: `POST /api/sync-project` pushes any Boardwalk task's live state back to GitHub Projects v2 via `syncTaskToGitHubProject`.
 - **Pluggable agent runners**:
-  | `RUNNER_KIND`       | `RUNNER_MODE`      | How tasks execute                                                                                                                   |
-  | ------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
-  | `local` _(default)_ | `pull` _(default)_ | **$0** — outbound local coding agents claim tasks via `vb tasks claim --ready` (zero inbound ports)                                 |
-  | `local`             | `push`             | HTTPS-only HMAC-SHA256 signed webhooks (`X-Boardwalk-Signature-256`) + Cloudflare Access Service Token headers to `RUNNER_PUSH_URL` |
-  | `sandbox`           | —                  | Structural `@cloudflare/sandbox` Durable Object binding (`env.SANDBOX`) for cloud/burst execution                                   |
+  | `RUNNER_KIND`       | `RUNNER_MODE`      | How tasks execute                                                                                                                                                                                            |
+  | ------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+  | `local` _(default)_ | `pull` _(default)_ | **$0** — outbound local coding agents claim tasks via `vb tasks claim --ready` (zero inbound ports)                                                                                                          |
+  | `local`             | `push`             | HTTPS-only HMAC-SHA256 signed webhooks (`X-Boardwalk-Signature-256`) + Cloudflare Access Service Token headers to `RUNNER_PUSH_URL`                                                                          |
+  | `sandbox`           | —                  | Interface only: a structural `SANDBOX` binding (`idFromName` / `get` / `exec` / `writeFile` / `destroy`) — no `@cloudflare/sandbox` dependency, container class, or run script ships; wire those in yourself |
 - **Agent-friendly launcher**: `GET /` serves a clean HTML status checklist to browsers and plain Markdown to agents/CLI (`GET /index.md` always returns Markdown).
 - **15-minute Cron Trigger (`scheduled()`)**: runs Durable Object retention GC (`/__admin/gc`) and dispatches ready tasks to push/sandbox runners.
 
 ## Quick deploy ☀️
 
 > [!NOTE]
-> When copying this template outside the monorepo, replace `"boardwalk-cf": "workspace:*"` in `package.json` with the latest published version, such as `"boardwalk-cf": "^X.Y.Z"` (`npm view boardwalk-cf version`).
+> `boardwalk-cf` is not yet published to npm. Inside this monorepo, `package.json` declares `"boardwalk-cf": "workspace:*"` — run `bun install && bun run build` from the repo root first. Copying a template out of this repository means keeping a path dependency (e.g. `"boardwalk-cf": "file:../packages/boardwalk-cf"`) until the first publish.
 
 ```bash
 bun install

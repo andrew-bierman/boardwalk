@@ -74,8 +74,12 @@ export interface BoardwalkAppEnv extends BoardWorkerEnv {
   GITHUB_WEBHOOK_MODE?: string;
   /** Optional GitHub Projects v2 webhook secret enabling `/webhooks/github-projects`. */
   GITHUB_PROJECTS_WEBHOOK_SECRET?: string;
-  /** Optional GitHub ProjectV2 node ID filter. */
+  /** Optional GitHub token (PAT or App installation token with `project` scope) for outbound Projects v2 sync. */
+  GITHUB_TOKEN?: string;
+  /** Optional GitHub ProjectV2 node ID filter / default outbound project ID. */
   GITHUB_PROJECTS_ID?: string;
+  /** Optional GitHub Projects v2 single-select Status field name (defaults to `"Status"`). */
+  GITHUB_PROJECTS_STATUS_FIELD?: string;
   /** Optional board channel for GitHub Projects v2 lifecycle logs (defaults to `"projects"`). */
   GITHUB_PROJECTS_CHANNEL?: string;
   /** Optional Slack Events API signing secret enabling `/webhooks/slack`. */
@@ -489,6 +493,10 @@ export function createBoardwalkApp(options: BoardwalkAppOptions = {}): {
           boardUrl: baseUrl,
           defaultChannel: env.FACTORY_CHANNEL,
           bindings: buildBindingsStatus(env, options),
+          githubToken: env.GITHUB_TOKEN,
+          githubProjectsId: env.GITHUB_PROJECTS_ID,
+          githubProjectsStatusField: env.GITHUB_PROJECTS_STATUS_FIELD,
+          githubFetch: options.pushFetch,
           resolveRunner: (kind, mode) =>
             resolveRunner(env, kind, mode, baseUrl, ctx),
           authenticate,
