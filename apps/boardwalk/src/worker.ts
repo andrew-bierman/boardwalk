@@ -195,7 +195,7 @@ function buildBindingsStatus(
 
 /**
  * Composes the flagship Boardwalk Worker:
- * - All `@vercel/board@0.87.1` protocol routes, `/boards` D1 directory,
+ * - All `@vercel/board@0.89.0` protocol routes, `/boards` D1 directory,
  *   `/boards/:slug/*`, `/uploads/:ticket`, `/admin/*`, and `/inspect*`
  *   via `createBoardWorker()`
  * - `/swarm/*` live dashboard, SSE feed, run launcher/stopper, and `/swarm/join.md`

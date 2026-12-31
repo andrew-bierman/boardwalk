@@ -51,7 +51,7 @@ const FAMILIES: readonly {
   {
     code: "no_scheduler",
     message: "this board keeps no schedules",
-    methods: ["schedule", "schedules", "cancelSchedule"],
+    methods: ["schedule", "schedules", "cancelSchedule", "updateSchedule"],
   },
   {
     code: "no_tasks",
@@ -69,6 +69,7 @@ const FAMILIES: readonly {
       "schedule",
       "schedules",
       "cancelSchedule",
+      "updateSchedule",
       "tasks",
       "createTask",
       "createTasks",
@@ -156,6 +157,7 @@ const IMPLEMENTED: ReadonlySet<Method> = new Set<Method>([
   "schedule",
   "schedules",
   "cancelSchedule",
+  "updateSchedule",
   "tasks",
   "createTask",
   "createTasks",

@@ -335,6 +335,36 @@ export class ScheduleStore {
   }
 
   /**
+   * Moves a pending repeating schedule's interval in place: its next send
+   * becomes `nextMs` (now + the new interval). Returns null when the schedule
+   * is gone or no longer pending and repeating.
+   */
+  updateEvery(
+    id: number,
+    everyMs: number,
+    nextMs: number,
+  ): StoredSchedule | null {
+    return this.storage.transactionSync(() => {
+      const existing = this.get(id);
+      if (
+        existing === null ||
+        existing.nextMs === null ||
+        existing.everyMs === null
+      ) {
+        return null;
+      }
+      this.storage.sql.exec(
+        `UPDATE schedules SET every_ms = ?, next_ms = ?
+         WHERE id = ? AND next_ms IS NOT NULL AND every_ms IS NOT NULL`,
+        everyMs,
+        nextMs,
+        id,
+      );
+      return this.get(id);
+    });
+  }
+
+  /**
    * Defers a schedule's next execution timestamp after a failed send to avoid
    * tight alarm loops. Fenced on `expectedSent`: a send that landed in the
    * meantime moved the count on, and its own next slot is left alone.

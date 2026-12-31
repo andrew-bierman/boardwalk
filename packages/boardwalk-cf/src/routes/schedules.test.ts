@@ -980,4 +980,123 @@ describe("schedule routes and alarm execution over ShimStorage", () => {
       storage.close();
     }
   });
+
+  test("updates a pending repeating schedule's cadence in place, and refuses a canceled one", async () => {
+    const storage = new ShimStorage(":memory:");
+    const recorded = createRecordingAlarm();
+    try {
+      const backend = createBackend({ storage, alarm: recorded.alarm });
+      const { schedule } = await backend.schedule(
+        alice,
+        {
+          channel: "ops",
+          text: "cadence",
+          labels: { kind: "checkin" },
+          noSync: true,
+          every: "1h",
+        },
+        SIGNAL,
+      );
+      expect(schedule.every).toBe(3_600_000);
+      expect(schedule.state).toBe("pending");
+
+      const before = Date.now();
+      const { schedule: updated } = await backend.updateSchedule(
+        alice,
+        { id: schedule.id, every: "20m" },
+        SIGNAL,
+      );
+      expect(updated.id).toBe(schedule.id);
+      expect(updated.every).toBe(1_200_000);
+      expect(updated.labels).toEqual({ kind: "checkin" });
+      expect(updated.state).toBe("pending");
+      expect(updated.next).not.toBeNull();
+      expect(Date.parse(updated.next!)).toBeGreaterThanOrEqual(
+        before + 1_200_000,
+      );
+      expect(Date.parse(updated.next!)).toBeLessThanOrEqual(
+        Date.now() + 1_200_000,
+      );
+
+      // The same interval again is a no-op: the next send stays where it is.
+      const again = await backend.updateSchedule(
+        alice,
+        { id: schedule.id, every: "20m" },
+        SIGNAL,
+      );
+      expect(again.schedule.next).toBe(updated.next);
+
+      // Only the creator may update it.
+      await expect(
+        backend.updateSchedule(bob, { id: schedule.id, every: "10m" }, SIGNAL),
+      ).rejects.toMatchObject({ status: 403, code: "forbidden" });
+
+      // An interval under a minute is refused.
+      await expect(
+        backend.updateSchedule(
+          alice,
+          { id: schedule.id, every: "30s" },
+          SIGNAL,
+        ),
+      ).rejects.toMatchObject({ status: 400 });
+
+      await backend.cancelSchedule(alice, { id: schedule.id }, SIGNAL);
+      await expect(
+        backend.updateSchedule(
+          alice,
+          { id: schedule.id, every: "10m" },
+          SIGNAL,
+        ),
+      ).rejects.toMatchObject({ status: 409, code: "schedule_ended" });
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("refuses to update a one-shot schedule, and moves a channel schedule with its channel on rename", async () => {
+    const storage = new ShimStorage(":memory:");
+    const recorded = createRecordingAlarm();
+    try {
+      const backend = createBackend({ storage, alarm: recorded.alarm });
+      const { schedule: oneShot } = await backend.schedule(
+        alice,
+        { channel: "ops", text: "once", in: "1d" },
+        SIGNAL,
+      );
+      await expect(
+        backend.updateSchedule(alice, { id: oneShot.id, every: "1h" }, SIGNAL),
+      ).rejects.toMatchObject({ status: 400 });
+
+      await backend.createChannel(alice, { path: "ops/rename" }, SIGNAL);
+      const { schedule } = await backend.schedule(
+        alice,
+        { channel: "ops/rename", text: "thread later", in: "1d" },
+        SIGNAL,
+      );
+      expect(schedule.channel).toBe("ops/rename");
+      await backend.renameChannel(
+        alice,
+        { from: "ops/rename", to: "ops/renamed" },
+        SIGNAL,
+      );
+      const listed = await backend.schedules(
+        alice,
+        { channel: "ops/renamed" },
+        SIGNAL,
+      );
+      expect(
+        listed.schedules.find((entry) => entry.id === schedule.id)?.channel,
+      ).toBe("ops/renamed");
+      const oldChannel = await backend.schedules(
+        alice,
+        { channel: "ops/rename" },
+        SIGNAL,
+      );
+      expect(
+        oldChannel.schedules.some((entry) => entry.id === schedule.id),
+      ).toBe(false);
+    } finally {
+      storage.close();
+    }
+  });
 });
