@@ -763,7 +763,7 @@ function createRemoteFactoryBoard(
     const res = await fetchFn(`${baseUrl}${path}`, {
       method: init.method ?? "GET",
       headers,
-      redirect: "error",
+      redirect: "manual",
       signal: combineTimeoutSignal(init.signal),
       ...(body !== undefined ? { body } : {}),
     });
@@ -1142,7 +1142,7 @@ export async function dispatchFactoryTask(
           "x-boardwalk-event": "factory.dispatch",
         },
         body: JSON.stringify(payload),
-        redirect: "error",
+        redirect: "manual",
         signal: combineTimeoutSignal(options.signal),
       },
     );
@@ -1204,7 +1204,7 @@ export async function dispatchFactoryTask(
     method: "POST",
     headers,
     body,
-    redirect: "error",
+    redirect: "manual",
     signal: combineTimeoutSignal(options.signal),
   });
   await response.body?.cancel().catch(() => {});

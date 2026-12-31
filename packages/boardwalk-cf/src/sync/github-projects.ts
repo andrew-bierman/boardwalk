@@ -359,7 +359,7 @@ export class GitHubProjectsClient {
   ): Promise<T> {
     const response = await this.#fetch(this.#endpoint, {
       method: "POST",
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(this.#timeoutMs),
       headers: {
         authorization: `Bearer ${this.#token}`,

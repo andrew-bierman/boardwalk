@@ -143,7 +143,7 @@ describe("GitHubProjectsClient and outbound syncTaskToGitHubProject", () => {
       },
     });
     await client.addProjectItem("PVT_1", "I_1");
-    expect(seenInit?.redirect).toBe("error");
+    expect(seenInit?.redirect).toBe("manual");
     expect(seenInit?.signal).toBeInstanceOf(AbortSignal);
   });
 
