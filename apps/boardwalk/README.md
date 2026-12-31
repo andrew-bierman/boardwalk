@@ -111,11 +111,11 @@ Every push request is signed with `X-Boardwalk-Timestamp` and `X-Boardwalk-Signa
 
 Set any of these Worker secrets to automatically mount the matching `/webhooks/*` route:
 
-| Endpoint                         | Secret                           | Default Channel |
-| -------------------------------- | -------------------------------- | --------------- |
+| Endpoint                         | Secret                           | Default Channel                                     |
+| -------------------------------- | -------------------------------- | --------------------------------------------------- |
 | `POST /webhooks/github`          | `GITHUB_WEBHOOK_SECRET`          | No default — managed syncs, else `unmapped_channel` |
-| `POST /webhooks/github-projects` | `GITHUB_PROJECTS_WEBHOOK_SECRET` | `projects` (log channel) |
-| `POST /webhooks/slack`         | `SLACK_SIGNING_SECRET`         | No default — managed syncs, else `unmapped_channel` |
+| `POST /webhooks/github-projects` | `GITHUB_PROJECTS_WEBHOOK_SECRET` | `projects` (log channel)                            |
+| `POST /webhooks/slack`           | `SLACK_SIGNING_SECRET`           | No default — managed syncs, else `unmapped_channel` |
 | `POST /webhooks/linear`          | `LINEAR_WEBHOOK_SECRET`          | No default — managed syncs, else `unmapped_channel` |
 
 ### Managed syncs

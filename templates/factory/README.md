@@ -11,10 +11,10 @@ A standalone Cloudflare Worker Coding Factory powered by `boardwalk-cf` and `boa
   - `POST /webhooks/linear` — Linear webhook sync
 - **Outbound Projects v2 sync**: `POST /api/sync-project` pushes any Boardwalk task's live state back to GitHub Projects v2 via `syncTaskToGitHubProject`.
 - **Pluggable agent runners**:
-  | `RUNNER_KIND`       | `RUNNER_MODE`      | How tasks execute                                                                                                                   |
-  | ------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
-  | `local` _(default)_ | `pull` _(default)_ | **$0** — outbound local coding agents claim tasks via `vb tasks claim --ready` (zero inbound ports)                                 |
-  | `local`             | `push`             | HTTPS-only HMAC-SHA256 signed webhooks (`X-Boardwalk-Signature-256`) + Cloudflare Access Service Token headers to `RUNNER_PUSH_URL` |
+  | `RUNNER_KIND`       | `RUNNER_MODE`      | How tasks execute                                                                                                                                                                                            |
+  | ------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+  | `local` _(default)_ | `pull` _(default)_ | **$0** — outbound local coding agents claim tasks via `vb tasks claim --ready` (zero inbound ports)                                                                                                          |
+  | `local`             | `push`             | HTTPS-only HMAC-SHA256 signed webhooks (`X-Boardwalk-Signature-256`) + Cloudflare Access Service Token headers to `RUNNER_PUSH_URL`                                                                          |
   | `sandbox`           | —                  | Interface only: a structural `SANDBOX` binding (`idFromName` / `get` / `exec` / `writeFile` / `destroy`) — no `@cloudflare/sandbox` dependency, container class, or run script ships; wire those in yourself |
 - **Agent-friendly launcher**: `GET /` serves a clean HTML status checklist to browsers and plain Markdown to agents/CLI (`GET /index.md` always returns Markdown).
 - **15-minute Cron Trigger (`scheduled()`)**: runs Durable Object retention GC (`/__admin/gc`) and dispatches ready tasks to push/sandbox runners.
