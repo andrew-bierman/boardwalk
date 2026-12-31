@@ -1053,6 +1053,126 @@ describe("schedule routes and alarm execution over ShimStorage", () => {
     }
   });
 
+  test("a send after an updated cadence keeps the new interval, and the alarm moves earlier", async () => {
+    const storage = new ShimStorage(":memory:");
+    const recorded = createRecordingAlarm();
+    try {
+      const backend = createBackend({ storage, alarm: recorded.alarm });
+      const firstAt = Date.now() + 65 * 60_000;
+      const { schedule } = await backend.schedule(
+        alice,
+        {
+          channel: "ops",
+          text: "cadence",
+          at: new Date(firstAt).toISOString(),
+          every: "1h",
+        },
+        SIGNAL,
+      );
+      expect(schedule.every).toBe(3_600_000);
+      expect(recorded.calls[recorded.calls.length - 1]).toEqual({
+        op: "set",
+        at: firstAt,
+      });
+
+      const { schedule: updated } = await backend.updateSchedule(
+        alice,
+        { id: schedule.id, every: "20m" },
+        SIGNAL,
+      );
+      expect(updated.every).toBe(1_200_000);
+      expect(updated.next).not.toBeNull();
+      const updatedNext = Date.parse(updated.next!);
+      // Shrinking the interval reschedules the alarm earlier, at the new next.
+      expect(recorded.calls[recorded.calls.length - 1]).toEqual({
+        op: "set",
+        at: updatedNext,
+      });
+      expect(updatedNext).toBeLessThan(firstAt);
+
+      // Firing the updated send schedules the following one a full
+      // interval later, not on the old first-send grid.
+      expect(await backend.fireDueSchedules(updatedNext + 1)).toBe(1);
+      const listed = await backend.schedules(alice, { all: true }, SIGNAL);
+      const after = listed.schedules.find((entry) => entry.id === schedule.id);
+      expect(after?.next).toBe(new Date(updatedNext + 1_200_000).toISOString());
+      expect(recorded.calls[recorded.calls.length - 1]).toEqual({
+        op: "set",
+        at: updatedNext + 1_200_000,
+      });
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("updateSchedule reports 404 for an unreadable channel, 403 without label permission, and refuses an over-long interval or a next send past until", async () => {
+    const storage = new ShimStorage(":memory:");
+    const recorded = createRecordingAlarm();
+    try {
+      const backend = createBackend({ storage, alarm: recorded.alarm });
+      const { schedule } = await backend.schedule(
+        alice,
+        {
+          channel: "ops",
+          text: "labeled cadence",
+          labels: { kind: "checkin" },
+          every: "1h",
+        },
+        SIGNAL,
+      );
+
+      // A non-creator who cannot read the channel gets 404, not 403.
+      const bobOutside = verifiedCaller("vercel:user:bob", null, {
+        other: ["read"],
+      });
+      await expect(
+        backend.updateSchedule(
+          bobOutside,
+          { id: schedule.id, every: "20m" },
+          SIGNAL,
+        ),
+      ).rejects.toMatchObject({ status: 404, code: "schedule_not_found" });
+
+      // The creator without `label` permission on a labeled schedule gets 403.
+      const aliceNoLabel = verifiedCaller("vercel:user:alice", null, {
+        ops: ["read", "post"],
+      });
+      await expect(
+        backend.updateSchedule(
+          aliceNoLabel,
+          { id: schedule.id, every: "20m" },
+          SIGNAL,
+        ),
+      ).rejects.toMatchObject({ status: 403, code: "forbidden" });
+
+      // An interval over a year is refused.
+      await expect(
+        backend.updateSchedule(
+          alice,
+          { id: schedule.id, every: "367d" },
+          SIGNAL,
+        ),
+      ).rejects.toMatchObject({ status: 400 });
+
+      // A next send past the schedule's stop is refused.
+      const { schedule: bounded } = await backend.schedule(
+        alice,
+        {
+          channel: "ops",
+          text: "bounded",
+          every: "1h",
+          until: new Date(Date.now() + 90 * 60_000).toISOString(),
+        },
+        SIGNAL,
+      );
+      await expect(
+        backend.updateSchedule(alice, { id: bounded.id, every: "2h" }, SIGNAL),
+      ).rejects.toMatchObject({ status: 400 });
+    } finally {
+      storage.close();
+    }
+  });
+
   test("refuses to update a one-shot schedule, and moves a channel schedule with its channel on rename", async () => {
     const storage = new ShimStorage(":memory:");
     const recorded = createRecordingAlarm();

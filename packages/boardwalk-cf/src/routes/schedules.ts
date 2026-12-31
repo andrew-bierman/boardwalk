@@ -373,11 +373,13 @@ function nextSendMs(
 ): number | null {
   if (schedule.everyMs === null) return null;
   if (schedule.times !== null && n + 1 >= schedule.times) return null;
-  // A failed send is put off past its own time: count from the time it was for,
-  // so the ones after it keep theirs.
+  // Count from the time this send was due, snapped to the anchor grid, so
+  // a send put off past its own time keeps the slots after it, and an
+  // `every` update re-anchors the grid at its new next send instead of
+  // snapping to the first send's grid.
   const at =
-    schedule.firstMs +
-    Math.floor((dueMs - schedule.firstMs) / schedule.everyMs) *
+    schedule.anchorMs +
+    Math.floor((dueMs - schedule.anchorMs) / schedule.everyMs) *
       schedule.everyMs;
   const steps = Math.max(1, Math.floor((nowMs - at) / schedule.everyMs) + 1);
   const next = at + schedule.everyMs * steps;
@@ -1019,7 +1021,20 @@ export function createSchedulesRoutes(
         throw badRequest("the schedule stops before its next send");
       }
       const updated = scheduleStore.updateEvery(numericId, everyMs, nextMs);
-      if (updated === null) throw scheduleNotFound(id);
+      if (updated === null) {
+        // The checks above saw it pending and repeating, so a null now means
+        // it ended or was deleted while the update was landing: an ended
+        // schedule is 409, a gone one is 404, as upstream reports after
+        // appending its update.
+        if (scheduleStore.get(numericId) === null) {
+          throw scheduleNotFound(id);
+        }
+        throw new HttpError(
+          409,
+          "schedule_ended",
+          "this schedule is already done or canceled",
+        );
+      }
       await syncAlarm();
       return {
         schedule: blindScheduleView(
