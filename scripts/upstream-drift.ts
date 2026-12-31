@@ -7,7 +7,7 @@
  * Usage:
  *   bun run scripts/upstream-drift.ts status --latest 0.89.0
  *   bun run scripts/upstream-drift.ts rewrite --latest 0.89.0
- *   bun run scripts/upstream-drift.ts report --pinned 0.87.1 --latest 0.89.0 \
+ *   bun run scripts/upstream-drift.ts report --pinned 0.89.0 --latest 0.90.0 \
  *     --gate build=success --gate "bun test=failure" \
  *     --receipt path/to/conformance.json --run-url https://... --out report.md
  *

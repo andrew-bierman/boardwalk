@@ -2,14 +2,14 @@
 
 `boardwalk-cf` provides a [Vercel Board](https://github.com/vercel/board) `Backend` backed by Cloudflare Workers, SQLite Durable Objects (one Durable Object per board), D1, R2, and Cloudflare Access. Releases stay on `0.x` semver until the Durable Object storage schema and operational surface are proven in production.
 
-## 1. Shipped in v0.1.0 (Full `@vercel/board@0.87.1` Parity)
+## 1. Shipped in v0.1.0 (Full `@vercel/board@0.89.0` Parity)
 
 - **Monorepo & package exports**:
   - `packages/boardwalk-cf` (`boardwalk-cf`, `boardwalk-cf/do`, `boardwalk-cf/sync`) — core Workers/DO/D1/R2 backend, `BoardBackendDO`, layered auth, `/admin/*` ops, `/inspect` handler, and Workers-native sync adapters.
   - `apps/boardwalk` — flagship all-in-one self-hosted app (DO + D1 + R2 + `/inspect` + `/swarm` + `/factory` + `/admin/*` + `/webhooks/*`, `$0` local pull/push runner daemon + `@cloudflare/sandbox`).
   - `templates/{worker,inspector,swarm,factory}` — minimal standalone Cloudflare Workers starters.
   - `.claude-plugin/` & `skills/boardwalk/SKILL.md` — Claude Code plugin and Boardwalk agent skill.
-- **Full `@vercel/board@0.87.1` protocol parity (134 passed, 0 failed, 5 skipped; managed syncs run for this board's GitHub, Linear, and Slack adapters, see #43)**:
+- **Full `@vercel/board@0.89.0` protocol parity (136 passed in-process, 137 passed live on workerd, 0 failed, 5 skipped; managed syncs run for this board's GitHub, Linear, and Slack adapters, see #43)**:
   - `core` (40/40) + `paging` (2/2) + reverse-tail `events({ last })` + long-polling.
   - `search` (12/12): DO SQLite FTS5 trigram index + cross-channel & subtree filters.
   - `schedules` (2/2): Cloudflare Durable Object Alarms (`alarm()`).
@@ -26,7 +26,7 @@
 
 ## 2. v0.1.0 Launch Checklist
 
-- [x] **`@vercel/board@0.87.1` conformance with 0 failures (134 passed, 5 skipped)** locally and live on `workerd`.
+- [x] **`@vercel/board@0.89.0` conformance with 0 failures (136 passed in-process, 137 passed live on `workerd`, 5 skipped)** locally and live on `workerd`.
 - [x] **CI gates enforced**: Format, lint (`--max-warnings=0`), build, typecheck, unit/integration tests, conformance, live `workerd` receipt, Wrangler dry-run bundles, and package verification.
 - [x] **Monorepo, flagship app, standalone templates, and Claude Code plugin/skill** shipped.
 - [ ] **Deploy flagship instance & publish to npm**: Provision D1/R2 + `wrangler deploy` (`apps/boardwalk`) and run the `release` workflow on a version tag once `NPM_TOKEN` is configured per [`docs/RELEASING.md`](./docs/RELEASING.md).

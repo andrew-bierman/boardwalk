@@ -1,8 +1,8 @@
 {
   "backend": "boardwalk-cf",
   "suite": "scripts/receipt-workerd.ts",
-  "startedAt": "2026-12-20T05:18:17.394Z",
-  "finishedAt": "2026-12-20T05:22:47.111Z",
+  "startedAt": "2026-12-31T03:36:06.042Z",
+  "finishedAt": "2026-12-31T03:39:10.707Z",
   "ok": true,
   "checks": [
     {
@@ -38,7 +38,7 @@
     {
       "name": "narrowed x-board-can authorization across DO boundary",
       "ok": true,
-      "detail": "secret list=0, direct=404, events dev=5 secret=0"
+      "detail": "secret list=0, direct=404, events dev=6 secret=0"
     },
     {
       "name": "error status and code cross the DO boundary",
@@ -68,7 +68,7 @@
     {
       "name": "live @vercel/board/conformance over workerd /boards/:slug",
       "ok": true,
-      "detail": "passed=134 failed=0 skipped=5"
+      "detail": "passed=137 failed=0 skipped=5"
     }
   ]
 }
