@@ -504,6 +504,311 @@ describe("admin ops surface (/admin/* and /boards/:slug/admin/*)", () => {
     }
   });
 
+  test("GET /admin/audit lists entries newest-first with action/actor filters and before/limit pagination", async () => {
+    const storage = new ShimStorage(":memory:");
+    try {
+      await handleAdminRequest(
+        storage,
+        new Request("https://do.internal/__admin/health"),
+      );
+
+      const seeded: Array<{
+        action: string;
+        actor: string | null;
+        target: string;
+        detail: string;
+        createdAt: string;
+      }> = [
+        {
+          action: "message.redacted",
+          actor: "alice",
+          target: "1",
+          detail: '{"reason":"a"}',
+          createdAt: "2026-06-01T00:00:00.000Z",
+        },
+        {
+          action: "dead_letter.retried",
+          actor: "bob",
+          target: "dl-1",
+          detail: '{"attempt":1}',
+          createdAt: "2026-06-01T00:00:01.000Z",
+        },
+        {
+          action: "message.redacted",
+          actor: "bob",
+          target: "2",
+          detail: '{"reason":"b"}',
+          createdAt: "2026-06-01T00:00:02.000Z",
+        },
+        {
+          action: "message.redacted",
+          actor: "alice",
+          target: "3",
+          detail: '{"reason":"c"}',
+          createdAt: "2026-06-01T00:00:03.000Z",
+        },
+        {
+          action: "config.updated",
+          actor: "alice",
+          target: "general",
+          detail: "{}",
+          createdAt: "2026-06-01T00:00:04.000Z",
+        },
+      ];
+      for (const entry of seeded) {
+        storage.sql.exec(
+          `INSERT INTO admin_audit (action, actor, target, detail, created_at)
+           VALUES (?, ?, ?, ?, ?)`,
+          entry.action,
+          entry.actor,
+          entry.target,
+          entry.detail,
+          entry.createdAt,
+        );
+      }
+
+      type AuditBody = {
+        ok: true;
+        entries: Array<{
+          id: number;
+          action: string;
+          actor: string | null;
+          target: string;
+          detail: string;
+          createdAt: string;
+        }>;
+        next: string | null;
+        nextBefore: number | null;
+        hasMore: boolean;
+      };
+
+      const allRes = await handleAdminRequest(
+        storage,
+        new Request("https://do.internal/__admin/audit"),
+      );
+      expect(allRes.status).toBe(200);
+      const all = (await allRes.json()) as AuditBody;
+      expect(all.ok).toBe(true);
+      expect(all.entries.map((entry) => entry.id)).toEqual([5, 4, 3, 2, 1]);
+      expect(all.entries[4]).toEqual({
+        id: 1,
+        ...seeded[0]!,
+      });
+      expect(all.hasMore).toBe(false);
+      expect(all.next).toBeNull();
+      expect(all.nextBefore).toBeNull();
+
+      const byAction = (await (
+        await handleAdminRequest(
+          storage,
+          new Request(
+            "https://do.internal/__admin/audit?action=message.redacted",
+          ),
+        )
+      ).json()) as AuditBody;
+      expect(byAction.entries.map((entry) => entry.id)).toEqual([4, 3, 1]);
+
+      const byActor = (await (
+        await handleAdminRequest(
+          storage,
+          new Request("https://do.internal/__admin/audit?actor=alice"),
+        )
+      ).json()) as AuditBody;
+      expect(byActor.entries.map((entry) => entry.id)).toEqual([5, 4, 1]);
+
+      const combined = (await (
+        await handleAdminRequest(
+          storage,
+          new Request(
+            "https://do.internal/__admin/audit?action=message.redacted&actor=alice",
+          ),
+        )
+      ).json()) as AuditBody;
+      expect(combined.entries.map((entry) => entry.id)).toEqual([4, 1]);
+
+      const page1 = (await (
+        await handleAdminRequest(
+          storage,
+          new Request("https://do.internal/__admin/audit?limit=2"),
+        )
+      ).json()) as AuditBody;
+      expect(page1.entries.map((entry) => entry.id)).toEqual([5, 4]);
+      expect(page1.next).toBe("4");
+      expect(page1.nextBefore).toBe(4);
+      expect(page1.hasMore).toBe(true);
+
+      const page2 = (await (
+        await handleAdminRequest(
+          storage,
+          new Request("https://do.internal/__admin/audit?limit=2&before=4"),
+        )
+      ).json()) as AuditBody;
+      expect(page2.entries.map((entry) => entry.id)).toEqual([3, 2]);
+      expect(page2.next).toBe("2");
+      expect(page2.hasMore).toBe(true);
+
+      const page3 = (await (
+        await handleAdminRequest(
+          storage,
+          new Request("https://do.internal/__admin/audit?limit=2&before=2"),
+        )
+      ).json()) as AuditBody;
+      expect(page3.entries.map((entry) => entry.id)).toEqual([1]);
+      expect(page3.next).toBeNull();
+      expect(page3.nextBefore).toBeNull();
+      expect(page3.hasMore).toBe(false);
+
+      const byTimestamp = (await (
+        await handleAdminRequest(
+          storage,
+          new Request(
+            "https://do.internal/__admin/audit?before=2026-06-01T00:00:03.000Z",
+          ),
+        )
+      ).json()) as AuditBody;
+      expect(byTimestamp.entries.map((entry) => entry.id)).toEqual([3, 2, 1]);
+
+      for (const query of [
+        "limit=0",
+        "limit=501",
+        "limit=abc",
+        "before=not-a-cursor",
+      ]) {
+        const bad = await handleAdminRequest(
+          storage,
+          new Request(`https://do.internal/__admin/audit?${query}`),
+        );
+        expect(bad.status).toBe(400);
+        expect(
+          ((await bad.json()) as { error: { code: string } }).error.code,
+        ).toBe("invalid_request");
+      }
+
+      const wrongMethod = await handleAdminRequest(
+        storage,
+        new Request("https://do.internal/__admin/audit", { method: "POST" }),
+      );
+      expect(wrongMethod.status).toBe(405);
+      expect(wrongMethod.headers.get("allow")).toBe("GET");
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("GET /admin/audit uses the same admin authorization on single-board and multi-board routes", async () => {
+    const cluster = createInProcessCluster();
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      await applyDirectoryMigrations(d1);
+      const worker = createBoardWorker({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+        adminFor: cluster.adminFor,
+      });
+      const env: BoardWorkerEnv = {
+        BOARD: cluster.binding,
+        BOARDS_DB: d1,
+        BOARD_TOKEN: "audit-secret",
+        BOARD_URL: "https://boards.example",
+      };
+      const auth = {
+        authorization: "Bearer audit-secret",
+        "content-type": "application/json",
+      };
+
+      expect(
+        (
+          await worker.fetch(
+            new Request("https://boards.example/admin/audit"),
+            env,
+          )
+        ).status,
+      ).toBe(401);
+
+      expect(
+        (
+          await worker.fetch(
+            new Request("https://boards.example/admin/audit", {
+              headers: {
+                authorization: "Bearer audit-secret",
+                "x-board-can": "*=all",
+              },
+            }),
+            env,
+          )
+        ).status,
+      ).toBe(403);
+
+      expect(
+        (
+          await worker.fetch(
+            new Request("https://boards.example/admin/audit", {
+              headers: { authorization: "Bearer audit-secret" },
+            }),
+            env,
+          )
+        ).status,
+      ).toBe(200);
+
+      const created = await worker.fetch(
+        new Request("https://boards.example/boards", {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ slug: "ops", title: "Ops" }),
+        }),
+        env,
+      );
+      expect(created.status).toBe(201);
+      const { board: opsBoard } = (await created.json()) as {
+        board: { id: string };
+      };
+
+      // Initialize schema via health, then seed one audit row.
+      expect(
+        (
+          await worker.fetch(
+            new Request("https://boards.example/boards/ops/admin/health", {
+              headers: { authorization: "Bearer audit-secret" },
+            }),
+            env,
+          )
+        ).status,
+      ).toBe(200);
+      cluster.getBoard(opsBoard.id).storage.sql.exec(
+        `INSERT INTO admin_audit (action, actor, target, detail, created_at)
+         VALUES ('message.redacted', 'operator', '7', '{}', '2026-06-01T00:00:00.000Z')`,
+      );
+
+      expect(
+        (
+          await worker.fetch(
+            new Request("https://boards.example/boards/ops/admin/audit"),
+            env,
+          )
+        ).status,
+      ).toBe(401);
+
+      const multiRes = await worker.fetch(
+        new Request("https://boards.example/boards/ops/admin/audit", {
+          headers: { authorization: "Bearer audit-secret" },
+        }),
+        env,
+      );
+      expect(multiRes.status).toBe(200);
+      const multiBody = (await multiRes.json()) as {
+        entries: Array<{ action: string; actor: string | null }>;
+      };
+      expect(multiBody.entries).toHaveLength(1);
+      expect(multiBody.entries[0]).toMatchObject({
+        action: "message.redacted",
+        actor: "operator",
+      });
+    } finally {
+      d1.close();
+      cluster.closeAll();
+    }
+  });
+
   test("NDJSON export redacts deleted messages and import atomically restores FTS, tasks, schemas, grants, and counters idempotently", async () => {
     const sourceCluster = createInProcessCluster();
     const targetCluster = createInProcessCluster();

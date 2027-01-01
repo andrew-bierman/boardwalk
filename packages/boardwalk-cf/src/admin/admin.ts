@@ -174,6 +174,15 @@ export interface DeadLetterRecord {
   createdAt: string;
 }
 
+export interface AdminAuditEntry {
+  id: number;
+  action: string;
+  actor: string | null;
+  target: string;
+  detail: string;
+  createdAt: string;
+}
+
 export interface RetentionGcOptions {
   nowMs?: number;
   inboxRetentionMs?: number;
@@ -423,6 +432,17 @@ function decodeDeadLetter(row: SqlRow): DeadLetterRecord {
     attempts: Number(row.attempts),
     status: String(row.status),
     lastAttemptAt: String(row.last_attempt_at),
+    createdAt: String(row.created_at),
+  };
+}
+
+function decodeAuditEntry(row: SqlRow): AdminAuditEntry {
+  return {
+    id: Number(row.id),
+    action: String(row.action),
+    actor: row.actor === null ? null : String(row.actor),
+    target: String(row.target),
+    detail: String(row.detail),
     createdAt: String(row.created_at),
   };
 }
@@ -1423,6 +1443,108 @@ function handleHealth(
   });
 
   return jsonResponse(snapshot);
+}
+
+function handleListAudit(storage: Storage, url: URL): Response {
+  initSchema(storage);
+  const action = url.searchParams.get("action");
+  const actor = url.searchParams.get("actor");
+
+  const rawLimit = url.searchParams.get("limit");
+  let limit = 50;
+  if (rawLimit !== null) {
+    if (!/^\d+$/.test(rawLimit)) {
+      return errorResponse(
+        400,
+        "invalid_request",
+        "limit must be an integer between 1 and 500",
+      );
+    }
+    limit = Number(rawLimit);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+      return errorResponse(
+        400,
+        "invalid_request",
+        "limit must be an integer between 1 and 500",
+      );
+    }
+  }
+
+  const clauses: string[] = [];
+  const params: SqlValue[] = [];
+  if (action !== null) {
+    clauses.push("action = ?");
+    params.push(action);
+  }
+  if (actor !== null) {
+    clauses.push("actor = ?");
+    params.push(actor);
+  }
+
+  const rawBefore = url.searchParams.get("before");
+  if (rawBefore !== null) {
+    if (/^\d+$/.test(rawBefore)) {
+      const beforeId = Number(rawBefore);
+      if (!Number.isSafeInteger(beforeId) || beforeId < 0) {
+        return errorResponse(
+          400,
+          "invalid_request",
+          "before must be a non-negative integer or ISO timestamp",
+        );
+      }
+      const anchor = storage.sql
+        .exec("SELECT created_at FROM admin_audit WHERE id = ?", beforeId)
+        .toArray()[0];
+      if (anchor !== undefined) {
+        clauses.push("(created_at < ? OR (created_at = ? AND id < ?))");
+        params.push(
+          String(anchor.created_at),
+          String(anchor.created_at),
+          beforeId,
+        );
+      } else {
+        clauses.push("id < ?");
+        params.push(beforeId);
+      }
+    } else {
+      const parsedMs = Date.parse(rawBefore);
+      if (!Number.isFinite(parsedMs)) {
+        return errorResponse(
+          400,
+          "invalid_request",
+          "before must be a non-negative integer or ISO timestamp",
+        );
+      }
+      clauses.push("created_at < ?");
+      params.push(new Date(parsedMs).toISOString());
+    }
+  }
+
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const rows = storage.sql
+    .exec(
+      `SELECT id, action, actor, target, detail, created_at
+       FROM admin_audit
+       ${where}
+       ORDER BY created_at DESC, id DESC
+       LIMIT ?`,
+      ...params,
+      limit + 1,
+    )
+    .toArray();
+  const hasMore = rows.length > limit;
+  const page = rows.slice(0, limit);
+  const entries = page.map(decodeAuditEntry);
+  const last = entries[entries.length - 1];
+
+  return jsonResponse({
+    ok: true,
+    entries,
+    audit: entries,
+    next: hasMore && last !== undefined ? String(last.id) : null,
+    nextBefore: hasMore && last !== undefined ? last.id : null,
+    hasMore,
+  });
 }
 
 function handleListDeadLetters(storage: Storage, url: URL): Response {
@@ -2890,6 +3012,18 @@ export async function handleAdminRequest(
       return method === "HEAD"
         ? new Response(null, { status: res.status, headers: res.headers })
         : res;
+    }
+
+    if (subpath === "/audit") {
+      if (method !== "GET") {
+        return errorResponse(
+          405,
+          "method_not_allowed",
+          `method ${method} not allowed on /admin/audit`,
+          { allow: "GET" },
+        );
+      }
+      return handleListAudit(storage, url);
     }
 
     if (subpath === "/dead-letters") {
