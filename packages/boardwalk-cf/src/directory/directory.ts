@@ -85,7 +85,7 @@ export interface BoardDirectory {
 }
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
-const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f-\u009f]/;
+const CONTROL_CHAR_PATTERN = /\p{Cc}/u;
 const TITLE_MAX_LENGTH = 200;
 const METADATA_MAX_BYTES = 64 * 1024;
 const LIST_LIMIT_DEFAULT = 100;
