@@ -489,7 +489,7 @@ describe("cf() proxies the protocol over the DO boundary", () => {
       name: "dev",
       transport: coreTransport(),
     });
-    const expiresAt = new Date("2027-01-01T00:00:00.000Z");
+    const expiresAt = new Date(Date.now() + 3_600_000);
     const team = board({
       backend: proxy,
       url: "https://board.test",
