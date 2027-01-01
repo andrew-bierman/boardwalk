@@ -321,10 +321,14 @@ function parseRetryAfterMs(
   headers: Headers,
   nowMs = Date.now(),
 ): number | undefined {
-  return (
-    parseRetryAfterHeader(headers.get("retry-after"), nowMs) ??
-    parseRateLimitResetHeader(headers.get("x-ratelimit-reset"), nowMs)
-  );
+  const retryAfter = parseRetryAfterHeader(headers.get("retry-after"), nowMs);
+  if (retryAfter !== undefined) return retryAfter;
+  // GitHub sends x-ratelimit-reset on ordinary responses too, so it only
+  // names a wait when the remaining quota is exhausted.
+  if (headers.get("x-ratelimit-remaining")?.trim() !== "0") {
+    return undefined;
+  }
+  return parseRateLimitResetHeader(headers.get("x-ratelimit-reset"), nowMs);
 }
 
 function normalizeGraphQLErrors(

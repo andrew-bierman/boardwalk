@@ -175,7 +175,10 @@ describe("GitHubProjectsClient response handling", () => {
     const fromReset = await caught(() =>
       new GitHubProjectsClient({
         token: "ghp_ok",
-        fetch: failWith({ "x-ratelimit-reset": String(resetAt) }),
+        fetch: failWith({
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": String(resetAt),
+        }),
       }).addProjectItem("PVT_1", "I_1"),
     );
     const resetWait = (fromReset as GitHubGraphQLError).retryAfterMs;
@@ -189,6 +192,7 @@ describe("GitHubProjectsClient response handling", () => {
         token: "ghp_ok",
         fetch: failWith({
           "retry-after": "5",
+          "x-ratelimit-remaining": "0",
           "x-ratelimit-reset": String(resetAt),
         }),
       }).addProjectItem("PVT_1", "I_1"),
@@ -200,6 +204,7 @@ describe("GitHubProjectsClient response handling", () => {
         token: "ghp_ok",
         fetch: failWith({
           "retry-after": "soon",
+          "x-ratelimit-remaining": "0",
           "x-ratelimit-reset": String(resetAt),
         }),
       }).addProjectItem("PVT_1", "I_1"),
@@ -212,11 +217,18 @@ describe("GitHubProjectsClient response handling", () => {
     const primary = await caught(() =>
       new GitHubProjectsClient({
         token: "ghp_ok",
-        fetch: failWith({ "x-ratelimit-reset": String(resetAt) }, 200, {
-          errors: [
-            { type: "RATE_LIMITED", message: "API rate limit exceeded" },
-          ],
-        }),
+        fetch: failWith(
+          {
+            "x-ratelimit-remaining": "0",
+            "x-ratelimit-reset": String(resetAt),
+          },
+          200,
+          {
+            errors: [
+              { type: "RATE_LIMITED", message: "API rate limit exceeded" },
+            ],
+          },
+        ),
       }).addProjectItem("PVT_1", "I_1"),
     );
     expect(primary).toBeInstanceOf(GitHubGraphQLError);
@@ -228,10 +240,40 @@ describe("GitHubProjectsClient response handling", () => {
     const past = await caught(() =>
       new GitHubProjectsClient({
         token: "ghp_ok",
-        fetch: failWith({ "x-ratelimit-reset": "1" }),
+        fetch: failWith({
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": "1",
+        }),
       }).addProjectItem("PVT_1", "I_1"),
     );
     expect((past as GitHubGraphQLError).retryAfterMs).toBe(0);
+
+    // Quota left means the reset header is not a wait, even on a failed call.
+    for (const { status, body } of [
+      { status: 502, body: { message: "Bad gateway" } },
+      {
+        status: 200,
+        body: {
+          errors: [{ type: "NOT_FOUND", message: "Could not resolve" }],
+        },
+      },
+    ]) {
+      const notLimited = await caught(() =>
+        new GitHubProjectsClient({
+          token: "ghp_ok",
+          fetch: failWith(
+            {
+              "x-ratelimit-remaining": "4999",
+              "x-ratelimit-reset": String(resetAt),
+            },
+            status,
+            body,
+          ),
+        }).addProjectItem("PVT_1", "I_1"),
+      );
+      expect(notLimited).toBeInstanceOf(GitHubGraphQLError);
+      expect("retryAfterMs" in (notLimited as GitHubGraphQLError)).toBe(false);
+    }
 
     const unset = await caught(() =>
       new GitHubProjectsClient({
