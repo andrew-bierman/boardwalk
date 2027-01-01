@@ -121,6 +121,27 @@ describe("D1 BoardDirectory over drizzle-orm/d1", () => {
         dir.create({ slug: "valid", title: "   " }),
       ).rejects.toMatchObject({ status: 400, code: "invalid_board" });
 
+      for (const badTitle of [
+        "Bad\u0000Title",
+        "Bad\nTitle",
+        "Bad\tTitle",
+        "Bad\u007fTitle",
+        "Bad\u0085Title",
+        "Bad\rTitle",
+      ]) {
+        await expect(
+          dir.create({ slug: "valid", title: badTitle }),
+        ).rejects.toMatchObject({ status: 400, code: "invalid_board" });
+      }
+
+      await dir.create({ slug: "valid", title: "Good Title" });
+      for (const badTitle of ["Bad\u0000Title", "Bad\nTitle", "\u0007"]) {
+        await expect(
+          dir.update("valid", { title: badTitle }),
+        ).rejects.toMatchObject({ status: 400, code: "invalid_board" });
+      }
+      expect((await dir.getBySlug("valid"))?.title).toBe("Good Title");
+
       await expect(
         dir.create({
           slug: "valid",
