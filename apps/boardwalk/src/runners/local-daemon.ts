@@ -38,6 +38,7 @@ const DEFAULT_POLL_ERROR_MS = 3_000;
 const DEFAULT_PUSH_MAX_BODY_BYTES = 262_144;
 const DEFAULT_MAX_OUTPUT_BYTES = 65_536;
 const DEFAULT_KILL_GRACE_MS = 2_000;
+const DEFAULT_JOB_TIMEOUT_MS = 30 * 60_000;
 const DEFAULT_MAX_TRACKED_RUNS = 500;
 const DEFAULT_MAX_REPLAY_ENTRIES = 10_000;
 const MAX_REPLY_CHARS = 9_000;
@@ -83,6 +84,8 @@ export interface LocalAgentExecutionResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+  /** True when the daemon stopped the command for exceeding its job timeout. */
+  timedOut?: boolean;
 }
 
 export type LocalAgentExecutor = (
@@ -124,6 +127,12 @@ export interface LocalRunnerBaseConfig {
   maxOutputBytes?: number;
   /** Grace period in ms between `SIGTERM` and `SIGKILL` escalation (defaults to 2,000). */
   killGraceMs?: number;
+  /**
+   * Wall-clock limit in ms for each agent subprocess (defaults to 30 minutes).
+   * When exceeded, the process group receives `SIGTERM`, then `SIGKILL` after
+   * `killGraceMs`, and the job settles as failed.
+   */
+  jobTimeoutMs?: number;
   /** Whether to clean up the worktree directory after job settlement (defaults to `true`). */
   cleanupWorktree?: boolean;
   /** Injectable `fetch` for Boardwalk HTTP calls (used by in-process tests). */
@@ -563,6 +572,7 @@ async function runSubprocessArgv(
     signal?: AbortSignal;
     maxOutputBytes?: number;
     killGraceMs?: number;
+    timeoutMs?: number;
   },
 ): Promise<LocalAgentExecutionResult> {
   if (argv.length === 0) {
@@ -570,6 +580,12 @@ async function runSubprocessArgv(
   }
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
+  const timeoutMs =
+    options.timeoutMs !== undefined &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+      ? options.timeoutMs
+      : undefined;
 
   // Its own process group, so a signal reaches everything the command started
   // and not only the command itself.
@@ -589,9 +605,19 @@ async function runSubprocessArgv(
   };
 
   let killTimer: ReturnType<typeof setTimeout> | null = null;
-  const onAbort = () => {
+  let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+  const beginTermination = () => {
     signalGroup("SIGTERM");
     killTimer ??= setTimeout(() => signalGroup("SIGKILL"), killGraceMs);
+  };
+  const onAbort = () => {
+    beginTermination();
+  };
+  const onTimeout = () => {
+    timedOut = true;
+    timeoutTimer = null;
+    beginTermination();
   };
 
   if (options.signal) {
@@ -601,6 +627,9 @@ async function runSubprocessArgv(
       options.signal.addEventListener("abort", onAbort, { once: true });
     }
   }
+  if (timeoutMs !== undefined) {
+    timeoutTimer = setTimeout(onTimeout, timeoutMs);
+  }
 
   // The run is over when its command exits. A process it left behind may still
   // hold the output pipes, so the group is ended and the pipes get one grace
@@ -608,6 +637,10 @@ async function runSubprocessArgv(
   const giveUp = new AbortController();
   let drainTimer: ReturnType<typeof setTimeout> | null = null;
   const exited = proc.exited.then((exitCode) => {
+    if (timeoutTimer !== null) {
+      clearTimeout(timeoutTimer);
+      timeoutTimer = null;
+    }
     signalGroup("SIGTERM");
     drainTimer = setTimeout(() => giveUp.abort(), killGraceMs);
     return exitCode;
@@ -619,8 +652,13 @@ async function runSubprocessArgv(
       readBoundedStream(proc.stderr, maxOutputBytes, giveUp.signal),
       exited,
     ]);
-    return { exitCode, stdout, stderr };
+    return timedOut
+      ? { exitCode, stdout, stderr, timedOut: true }
+      : { exitCode, stdout, stderr };
   } finally {
+    if (timeoutTimer !== null) {
+      clearTimeout(timeoutTimer);
+    }
     if (killTimer !== null) {
       clearTimeout(killTimer);
     }
@@ -819,6 +857,12 @@ async function executeLocalJob(
       BOARD_WORKTREE: worktreePath,
     });
 
+    const jobTimeoutMs =
+      config.jobTimeoutMs === undefined
+        ? DEFAULT_JOB_TIMEOUT_MS
+        : Number.isFinite(config.jobTimeoutMs) && config.jobTimeoutMs > 0
+          ? Math.max(1, Math.floor(config.jobTimeoutMs))
+          : undefined;
     const execResult = config.executor
       ? await config.executor({ job, worktreePath, signal: jobAbort.signal })
       : await runSubprocessArgv(config.command, {
@@ -827,6 +871,7 @@ async function executeLocalJob(
           signal: jobAbort.signal,
           maxOutputBytes: config.maxOutputBytes,
           killGraceMs: config.killGraceMs,
+          timeoutMs: jobTimeoutMs,
         });
 
     if (renewTimer !== null) {
@@ -845,25 +890,38 @@ async function executeLocalJob(
       };
     }
 
-    const ok = execResult.exitCode === 0 && !jobAbort.signal.aborted;
+    const timedOut = execResult.timedOut === true;
+    const timeoutDetail = timedOut
+      ? jobTimeoutMs !== undefined
+        ? `job timed out after ${jobTimeoutMs}ms`
+        : "job timed out"
+      : undefined;
+    const ok =
+      !timedOut && execResult.exitCode === 0 && !jobAbort.signal.aborted;
     const rawOutput = [execResult.stdout.trim(), execResult.stderr.trim()]
       .filter((chunk) => chunk.length > 0)
       .join("\n");
     const replyBody = truncateText(
-      rawOutput.length > 0
-        ? `Runner (${job.role}) exited ${execResult.exitCode}:\n\n\`\`\`\n${rawOutput}\n\`\`\``
-        : `Runner (${job.role}) exited ${execResult.exitCode} with no output.`,
+      timeoutDetail !== undefined
+        ? `Runner (${job.role}) ${timeoutDetail}${rawOutput.length > 0 ? `:\n\n\`\`\`\n${rawOutput}\n\`\`\`` : "."}`
+        : rawOutput.length > 0
+          ? `Runner (${job.role}) exited ${execResult.exitCode}:\n\n\`\`\`\n${rawOutput}\n\`\`\``
+          : `Runner (${job.role}) exited ${execResult.exitCode} with no output.`,
       MAX_REPLY_CHARS,
     );
 
     await client.reply(job.taskId, replyBody).catch(() => {});
 
     const settleSummary = truncateText(
-      rawOutput.length > 0
-        ? rawOutput
-        : ok
-          ? `completed (${job.role})`
-          : `command exited with code ${execResult.exitCode}`,
+      timeoutDetail !== undefined
+        ? rawOutput.length > 0
+          ? `${timeoutDetail}\n${rawOutput}`
+          : timeoutDetail
+        : rawOutput.length > 0
+          ? rawOutput
+          : ok
+            ? `completed (${job.role})`
+            : `command exited with code ${execResult.exitCode}`,
       MAX_SETTLE_CHARS,
     );
 
@@ -887,9 +945,11 @@ async function executeLocalJob(
         };
       }
     } else {
-      const reason = jobAbort.signal.aborted
-        ? "job stopped by runner"
-        : settleSummary || `command exited with code ${execResult.exitCode}`;
+      const reason =
+        timeoutDetail ??
+        (jobAbort.signal.aborted
+          ? "job stopped by runner"
+          : settleSummary || `command exited with code ${execResult.exitCode}`);
       await client.failTask(job.taskId, claim.epoch, claim.token, reason);
     }
 

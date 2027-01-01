@@ -317,6 +317,142 @@ describe("a run's processes", () => {
   });
 });
 
+describe("a run's wall-clock timeout", () => {
+  test("a pull job that exceeds jobTimeoutMs has its process group killed and settles failed", async () => {
+    const s = await stage();
+    const taskId = await s.createTask();
+    const pidFile = join(s.dir, "pid");
+    const started = Date.now();
+    const run = runLocalPullOnce(
+      s.pullConfig(
+        ["sh", "-c", 'trap "" TERM; sleep 30 & echo $! > "$PID_FILE"; wait'],
+        {
+          env: { PID_FILE: pidFile },
+          jobTimeoutMs: 250,
+          killGraceMs: 100,
+        },
+      ),
+    );
+    const pid = await pidFrom(pidFile);
+    const result = await within(run, "the timed-out run to end", 5_000);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(result.claimed).toBe(true);
+    expect(result.ok).toBe(false);
+    expect(result.claimLost).toBe(false);
+    expect(result.summary).toContain("job timed out after 250ms");
+    expect(await s.task(taskId)).toMatchObject({
+      state: "failed",
+      reason: "job timed out after 250ms",
+    });
+    await eventually(() => !isAlive(pid), "the timed-out process tree to die");
+    expect(
+      existsSync(buildWorktreePath(s.worktreesDir, "acme/demo", result.jobId!)),
+    ).toBe(false);
+  });
+
+  test("a push job that exceeds jobTimeoutMs reports failed with the timeout detail", async () => {
+    const s = await stage();
+    const taskId = await s.createTask();
+    const pidFile = join(s.dir, "pid");
+    const daemon = s.pushServer(
+      ["sh", "-c", 'trap "" TERM; sleep 30 & echo $! > "$PID_FILE"; wait'],
+      {
+        env: { PID_FILE: pidFile },
+        jobTimeoutMs: 250,
+        killGraceMs: 100,
+        awaitCompletion: true,
+      },
+    );
+    const job = jobFor(taskId);
+    const done = await within(
+      signedCall(daemon.url, "POST", "/dispatch", { job }),
+      "the timed-out push run to settle",
+      5_000,
+    );
+    expect(done.body).toMatchObject({
+      ok: false,
+      runId: job.id,
+      status: "failed",
+    });
+    expect(String(done.body.detail)).toContain("job timed out after 250ms");
+    const pid = await pidFrom(pidFile);
+    await eventually(() => !isAlive(pid), "the timed-out process tree to die");
+    expect(await s.task(taskId)).toMatchObject({
+      state: "failed",
+      reason: "job timed out after 250ms",
+    });
+  });
+
+  test("the --job-timeout-ms CLI flag stops a job and settles it failed", async () => {
+    const s = await stage();
+    const taskId = await s.createTask();
+    const pidFile = join(s.dir, "pid");
+    const daemon = Bun.spawn(
+      [
+        "bun",
+        CLI_PATH,
+        "--channel",
+        "swarm/",
+        "--worktrees-dir",
+        s.worktreesDir,
+        "--job-timeout-ms",
+        "300",
+        "--",
+        "sh",
+        "-c",
+        'echo $$ > "$PID_FILE"; exec sleep 30',
+      ],
+      {
+        env: {
+          ...process.env,
+          BOARD_URL: s.boardUrl,
+          BOARD_TOKEN: TOKEN,
+          PID_FILE: pidFile,
+        },
+        stdout: "ignore",
+        stderr: "pipe",
+      },
+    );
+    cleanups.push(() => {
+      if (daemon.exitCode === null) daemon.kill("SIGKILL");
+    });
+    await pidFrom(pidFile);
+    await eventually(
+      async () => (await s.task(taskId)).state === "failed",
+      "the CLI job timeout settlement",
+      5_000,
+    );
+    expect(await s.task(taskId)).toMatchObject({
+      state: "failed",
+      reason: "job timed out after 300ms",
+    });
+    daemon.kill("SIGTERM");
+    await within(daemon.exited, "the runner daemon to exit", 5_000);
+  });
+
+  for (const value of ["", "0", "-5", "soon"]) {
+    test(`--job-timeout-ms="${value}" is refused`, async () => {
+      const daemon = Bun.spawn(
+        ["bun", CLI_PATH, "--job-timeout-ms", value, "--", "true"],
+        {
+          env: {
+            ...process.env,
+            BOARD_URL: "http://127.0.0.1:9",
+            BOARD_TOKEN: TOKEN,
+          },
+          stdout: "ignore",
+          stderr: "pipe",
+        },
+      );
+      cleanups.push(() => daemon.kill("SIGKILL"));
+      expect(await within(daemon.exited, "the runner to refuse")).toBe(1);
+      expect(await new Response(daemon.stderr).text()).toContain(
+        `Invalid --job-timeout-ms value: ${value}`,
+      );
+    });
+  }
+});
+
 describe("a run's output", () => {
   test("a NUL in the output, or a cut through an emoji, still completes a run that succeeded", async () => {
     const s = await stage();
