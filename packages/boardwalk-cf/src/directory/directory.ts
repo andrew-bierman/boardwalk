@@ -85,6 +85,7 @@ export interface BoardDirectory {
 }
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const CONTROL_CHAR_PATTERN = /\p{Cc}/u;
 const TITLE_MAX_LENGTH = 200;
 const METADATA_MAX_BYTES = 64 * 1024;
 const LIST_LIMIT_DEFAULT = 100;
@@ -111,6 +112,13 @@ function validateTitle(raw: unknown, fallback: string): string {
   if (raw === undefined) return fallback;
   if (typeof raw !== "string") {
     throw new HttpError(400, "invalid_board", "board title must be a string");
+  }
+  if (CONTROL_CHAR_PATTERN.test(raw)) {
+    throw new HttpError(
+      400,
+      "invalid_board",
+      "board title must not contain control characters",
+    );
   }
   const trimmed = raw.trim();
   if (trimmed.length === 0 || trimmed.length > TITLE_MAX_LENGTH) {
