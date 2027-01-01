@@ -147,16 +147,22 @@ export interface GitHubGraphQLErrorEntry {
 export class GitHubGraphQLError extends Error {
   readonly status: number;
   readonly errors: readonly GitHubGraphQLErrorEntry[];
+  /** How long to wait before retrying, when GitHub's headers ask for one. */
+  declare readonly retryAfterMs?: number;
 
   constructor(
     message: string,
     status: number,
     errors: readonly GitHubGraphQLErrorEntry[] = [],
+    retryAfterMs?: number,
   ) {
     super(message);
     this.name = "GitHubGraphQLError";
     this.status = status;
     this.errors = errors;
+    if (retryAfterMs !== undefined) {
+      this.retryAfterMs = retryAfterMs;
+    }
   }
 }
 
@@ -280,6 +286,47 @@ function validateEndpoint(endpoint: string): string {
   return parsed.toString();
 }
 
+function parseRetryAfterHeader(
+  value: string | null,
+  nowMs: number,
+): number | undefined {
+  if (value === null) return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.round(seconds * 1000);
+    }
+    return undefined;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isFinite(dateMs)) return undefined;
+  return Math.max(0, dateMs - nowMs);
+}
+
+function parseRateLimitResetHeader(
+  value: string | null,
+  nowMs: number,
+): number | undefined {
+  if (value === null) return undefined;
+  const trimmed = value.trim();
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return undefined;
+  const seconds = Number(trimmed);
+  if (!Number.isFinite(seconds) || seconds < 0) return undefined;
+  return Math.max(0, Math.round(seconds * 1000 - nowMs));
+}
+
+function parseRetryAfterMs(
+  headers: Headers,
+  nowMs = Date.now(),
+): number | undefined {
+  return (
+    parseRetryAfterHeader(headers.get("retry-after"), nowMs) ??
+    parseRateLimitResetHeader(headers.get("x-ratelimit-reset"), nowMs)
+  );
+}
+
 function normalizeGraphQLErrors(
   raw: readonly RawGraphQLError[] | undefined,
   token: string,
@@ -384,6 +431,7 @@ export class GitHubProjectsClient {
     }
 
     const errors = normalizeGraphQLErrors(parsed?.errors, this.#token);
+    const retryAfterMs = parseRetryAfterMs(response.headers);
 
     if (!response.ok) {
       const topMessage =
@@ -392,7 +440,12 @@ export class GitHubProjectsClient {
           : typeof parsed?.message === "string"
             ? redactSecret(parsed.message, this.#token)
             : `GitHub GraphQL request failed with HTTP ${response.status}`;
-      throw new GitHubGraphQLError(topMessage, response.status, errors);
+      throw new GitHubGraphQLError(
+        topMessage,
+        response.status,
+        errors,
+        retryAfterMs,
+      );
     }
 
     if (errors.length > 0) {
@@ -400,6 +453,7 @@ export class GitHubProjectsClient {
         errors.map((entry) => entry.message).join("; "),
         response.status,
         errors,
+        retryAfterMs,
       );
     }
 
@@ -409,6 +463,8 @@ export class GitHubProjectsClient {
       throw new GitHubGraphQLError(
         "GitHub GraphQL response did not include a data object",
         response.status,
+        [],
+        retryAfterMs,
       );
     }
 
