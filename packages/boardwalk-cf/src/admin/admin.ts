@@ -1483,41 +1483,23 @@ function handleListAudit(storage: Storage, url: URL): Response {
 
   const rawBefore = url.searchParams.get("before");
   if (rawBefore !== null) {
-    if (/^\d+$/.test(rawBefore)) {
-      const beforeId = Number(rawBefore);
-      if (!Number.isSafeInteger(beforeId) || beforeId < 0) {
-        return errorResponse(
-          400,
-          "invalid_request",
-          "before must be a non-negative integer or ISO timestamp",
-        );
-      }
-      const anchor = storage.sql
-        .exec("SELECT created_at FROM admin_audit WHERE id = ?", beforeId)
-        .toArray()[0];
-      if (anchor !== undefined) {
-        clauses.push("(created_at < ? OR (created_at = ? AND id < ?))");
-        params.push(
-          String(anchor.created_at),
-          String(anchor.created_at),
-          beforeId,
-        );
-      } else {
-        clauses.push("id < ?");
-        params.push(beforeId);
-      }
-    } else {
-      const parsedMs = Date.parse(rawBefore);
-      if (!Number.isFinite(parsedMs)) {
-        return errorResponse(
-          400,
-          "invalid_request",
-          "before must be a non-negative integer or ISO timestamp",
-        );
-      }
-      clauses.push("created_at < ?");
-      params.push(new Date(parsedMs).toISOString());
+    if (!/^\d+$/.test(rawBefore)) {
+      return errorResponse(
+        400,
+        "invalid_request",
+        "before must be a non-negative integer id",
+      );
     }
+    const beforeId = Number(rawBefore);
+    if (!Number.isSafeInteger(beforeId) || beforeId < 0) {
+      return errorResponse(
+        400,
+        "invalid_request",
+        "before must be a non-negative integer id",
+      );
+    }
+    clauses.push("id < ?");
+    params.push(beforeId);
   }
 
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
@@ -1526,7 +1508,7 @@ function handleListAudit(storage: Storage, url: URL): Response {
       `SELECT id, action, actor, target, detail, created_at
        FROM admin_audit
        ${where}
-       ORDER BY created_at DESC, id DESC
+       ORDER BY id DESC
        LIMIT ?`,
       ...params,
       limit + 1,
@@ -1540,10 +1522,7 @@ function handleListAudit(storage: Storage, url: URL): Response {
   return jsonResponse({
     ok: true,
     entries,
-    audit: entries,
     next: hasMore && last !== undefined ? String(last.id) : null,
-    nextBefore: hasMore && last !== undefined ? last.id : null,
-    hasMore,
   });
 }
 

@@ -578,8 +578,6 @@ describe("admin ops surface (/admin/* and /boards/:slug/admin/*)", () => {
           createdAt: string;
         }>;
         next: string | null;
-        nextBefore: number | null;
-        hasMore: boolean;
       };
 
       const allRes = await handleAdminRequest(
@@ -594,9 +592,8 @@ describe("admin ops surface (/admin/* and /boards/:slug/admin/*)", () => {
         id: 1,
         ...seeded[0]!,
       });
-      expect(all.hasMore).toBe(false);
       expect(all.next).toBeNull();
-      expect(all.nextBefore).toBeNull();
+      expect(Object.keys(all).sort()).toEqual(["entries", "next", "ok"]);
 
       const byAction = (await (
         await handleAdminRequest(
@@ -634,8 +631,6 @@ describe("admin ops surface (/admin/* and /boards/:slug/admin/*)", () => {
       ).json()) as AuditBody;
       expect(page1.entries.map((entry) => entry.id)).toEqual([5, 4]);
       expect(page1.next).toBe("4");
-      expect(page1.nextBefore).toBe(4);
-      expect(page1.hasMore).toBe(true);
 
       const page2 = (await (
         await handleAdminRequest(
@@ -645,7 +640,6 @@ describe("admin ops surface (/admin/* and /boards/:slug/admin/*)", () => {
       ).json()) as AuditBody;
       expect(page2.entries.map((entry) => entry.id)).toEqual([3, 2]);
       expect(page2.next).toBe("2");
-      expect(page2.hasMore).toBe(true);
 
       const page3 = (await (
         await handleAdminRequest(
@@ -655,24 +649,16 @@ describe("admin ops surface (/admin/* and /boards/:slug/admin/*)", () => {
       ).json()) as AuditBody;
       expect(page3.entries.map((entry) => entry.id)).toEqual([1]);
       expect(page3.next).toBeNull();
-      expect(page3.nextBefore).toBeNull();
-      expect(page3.hasMore).toBe(false);
-
-      const byTimestamp = (await (
-        await handleAdminRequest(
-          storage,
-          new Request(
-            "https://do.internal/__admin/audit?before=2026-06-01T00:00:03.000Z",
-          ),
-        )
-      ).json()) as AuditBody;
-      expect(byTimestamp.entries.map((entry) => entry.id)).toEqual([3, 2, 1]);
 
       for (const query of [
         "limit=0",
         "limit=501",
         "limit=abc",
         "before=not-a-cursor",
+        "before=-1",
+        "before=1.5",
+        "before=foo%201",
+        "before=2026-06-01T00:00:03.000Z",
       ]) {
         const bad = await handleAdminRequest(
           storage,
