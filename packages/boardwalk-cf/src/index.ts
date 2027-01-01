@@ -43,6 +43,7 @@ export {
   runRetentionGc,
 } from "./admin/admin.ts";
 export type {
+  AdminAuditEntry,
   AdminHandlerOptions,
   AdminHealthResponse,
   AdminImportResult,
