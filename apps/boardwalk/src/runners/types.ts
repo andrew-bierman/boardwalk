@@ -204,8 +204,6 @@ export function computeRetryDelayMs(
   return Math.round(Math.min(resolved.maxDelayMs, Math.max(0, jittered)));
 }
 
-export const retryDelayMs = computeRetryDelayMs;
-
 export function isRetryableHttpStatus(status: number): boolean {
   return status === 429 || (status >= 500 && status <= 599);
 }
@@ -304,8 +302,6 @@ export function scrubSecrets(
   return output;
 }
 
-export const scrubRunnerSecrets = scrubSecrets;
-
 const SENSITIVE_ENV_KEY =
   /(?:secret|token|password|passwd|credential|auth|api[_-]?key|private[_-]?key)/i;
 
@@ -375,9 +371,6 @@ export function truncateUtf8Bytes(
   }
   return sliceUtf8Bytes(source, limit - suffixBytes) + safeSuffix;
 }
-
-export const truncateUtf8 = truncateUtf8Bytes;
-export const capUtf8Bytes = truncateUtf8Bytes;
 
 export function sanitizeText(text: string): string {
   return text.replaceAll("\0", "").trim().toWellFormed();

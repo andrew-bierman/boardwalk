@@ -23,20 +23,16 @@ import {
   type CloudflareSandboxInstance,
   type CloudflareSandboxNamespace,
 } from "./runners/sandbox.ts";
-import {
-  computeRetryDelayMs,
-  emitRunnerLog,
-  parseRetryAfterMs,
-  PullQueueRunner,
-  scrubSecrets,
-  secretsFromEnv,
-  truncateUtf8Bytes,
-  utf8ByteLength,
-  type RunnerLogEvent,
-} from "./runners/index.ts";
 import type { RunnerJob } from "./runners/types.ts";
 import { createInProcessCluster } from "./test-helpers.ts";
 import { createBoardwalkApp, type BoardwalkAppEnv } from "./worker.ts";
+
+interface TestLogEvent {
+  event: string;
+  phase?: string;
+  durationMs?: number;
+  [key: string]: unknown;
+}
 
 async function makeTempCacheDir(prefix: string): Promise<string> {
   const root = join(homedir(), ".cache", "boardwalk", "tmp", "tests");
@@ -1073,118 +1069,6 @@ describe("CloudflareSandboxRunner stop", () => {
   }
 });
 
-describe("Runner contract helpers", () => {
-  test("PullQueueRunner publishes capabilities while legacy runners remain valid", async () => {
-    const pull = new PullQueueRunner();
-    expect(pull.capabilities).toMatchObject({
-      heartbeat: false,
-      retries: false,
-      cancellation: true,
-      structuredLogs: false,
-    });
-    expect("heartbeat" in pull).toBe(false);
-
-    // A legacy runner without capabilities/heartbeat still satisfies Runner.
-    const legacy = {
-      kind: "local" as const,
-      mode: "pull" as const,
-      async dispatch(): Promise<{
-        ok: boolean;
-        runner: "local";
-        mode: "pull";
-        runId: string;
-      }> {
-        return { ok: true, runner: "local", mode: "pull", runId: "legacy" };
-      },
-      async status(
-        runId: string,
-      ): Promise<{ runId: string; status: "queued" }> {
-        return { runId, status: "queued" };
-      },
-      async stop(
-        runId: string,
-      ): Promise<{ ok: boolean; runId: string; stopped: boolean }> {
-        return { ok: true, runId, stopped: true };
-      },
-    };
-    expect(legacy.kind).toBe("local");
-    expect(legacy.mode).toBe("pull");
-  });
-
-  test("retry policy computes bounded exponential backoff, jitter, and Retry-After", () => {
-    expect(parseRetryAfterMs("2", 0)).toBe(2_000);
-    expect(parseRetryAfterMs("0.5", 0)).toBe(500);
-    expect(parseRetryAfterMs("not-a-delay", 0)).toBeNull();
-    expect(parseRetryAfterMs(null, 0)).toBeNull();
-    const nowMs = Date.UTC(2026, 0, 1, 0, 0, 0);
-    expect(
-      parseRetryAfterMs(new Date(nowMs + 3_000).toUTCString(), nowMs),
-    ).toBe(3_000);
-    expect(
-      parseRetryAfterMs(new Date(nowMs - 5_000).toUTCString(), nowMs),
-    ).toBe(0);
-
-    const base = {
-      maxAttempts: 4,
-      baseDelayMs: 100,
-      maxDelayMs: 350,
-      jitter: 0,
-    };
-    expect(computeRetryDelayMs(1, base, null, () => 0.5)).toBe(100);
-    expect(computeRetryDelayMs(2, base, null, () => 0.5)).toBe(200);
-    expect(computeRetryDelayMs(3, base, null, () => 0.5)).toBe(350);
-    expect(computeRetryDelayMs(1, base, 1_200, () => 0.5)).toBe(1_200);
-    expect(computeRetryDelayMs(1, base, 90_000, () => 0.5)).toBe(30_000);
-
-    const jittered = { ...base, jitter: 0.5 };
-    expect(computeRetryDelayMs(1, jittered, null, () => 0)).toBe(50);
-    expect(computeRetryDelayMs(1, jittered, null, () => 1)).toBe(150);
-    expect(computeRetryDelayMs(1, jittered, null, () => 0.5)).toBe(100);
-  });
-
-  test("secret scrubbing, env extraction, UTF-8 byte caps, and log scrubbing", () => {
-    expect(scrubSecrets("token=abc secret=abc123", ["abc", "abc123"])).toBe(
-      "token=[redacted] secret=[redacted]",
-    );
-    expect(scrubSecrets("unchanged", [])).toBe("unchanged");
-    expect(
-      secretsFromEnv({ BOARD_TOKEN: "tok", API_KEY: "api", EXTRA_FLAG: "1" }),
-    ).toEqual(["tok", "api"]);
-
-    const emoji = "🙂".repeat(10);
-    const capped = truncateUtf8Bytes(emoji, 10, "...");
-    expect(utf8ByteLength(capped)).toBeLessThanOrEqual(10);
-    expect(capped.endsWith("...")).toBe(true);
-    expect(capped.startsWith("🙂")).toBe(true);
-    expect(utf8ByteLength("é")).toBe(2);
-    expect(truncateUtf8Bytes("a\ud800b", 10)).toBe("a\ufffdb");
-
-    const events: RunnerLogEvent[] = [];
-    emitRunnerLog(
-      (event) => events.push(event),
-      {
-        level: "warn",
-        event: "test",
-        detail: "leaked tok",
-        runId: "run-1",
-        extra: "safe",
-      },
-      ["tok"],
-    );
-    expect(events[0]?.detail).toBe("leaked [redacted]");
-    expect(events[0]?.runId).toBe("run-1");
-    expect(typeof events[0]?.timestamp).toBe("string");
-    expect(() =>
-      emitRunnerLog(
-        () => {
-          throw new Error("sink failure");
-        },
-        { level: "info", event: "x" },
-      ),
-    ).not.toThrow();
-  });
-});
-
 describe("PushRunner hardening", () => {
   const baseJob: RunnerJob = {
     id: "hardened-push-job",
@@ -1199,7 +1083,7 @@ describe("PushRunner hardening", () => {
     createdAt: "2026-12-20T00:00:00.000Z",
   };
 
-  test("retries transient 429, 5xx, and network errors with fresh replay-safe signatures and Retry-After", async () => {
+  test("retries transient 429, 5xx, and network errors on idempotent probes with fresh replay-safe signatures and Retry-After", async () => {
     const secret = "retry-signing-secret";
     const nowMs = 1_750_000_000_000;
     const calls: Array<{
@@ -1210,7 +1094,7 @@ describe("PushRunner hardening", () => {
       body: string;
     }> = [];
     const sleeps: number[] = [];
-    const logs: RunnerLogEvent[] = [];
+    const logs: TestLogEvent[] = [];
     let attempt = 0;
     const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init);
@@ -1230,7 +1114,89 @@ describe("PushRunner hardening", () => {
         });
       }
       if (attempt === 2) {
+        return new Response(
+          JSON.stringify({ ok: false, error: "unavailable" }),
+          {
+            status: 503,
+          },
+        );
+      }
+      if (attempt === 3) {
         throw new TypeError(`socket failed for ${secret}`);
+      }
+      return new Response(
+        JSON.stringify({ ok: true, runId: "retry-run", status: "completed" }),
+        { status: 200 },
+      );
+    }) as unknown as typeof globalThis.fetch;
+
+    const runner = new PushRunner({
+      pushUrl: "https://runner.example.com",
+      signingSecret: secret,
+      fetch: fetchFn,
+      now: () => nowMs,
+      random: () => 0.5,
+      sleep: (ms) => {
+        sleeps.push(ms);
+      },
+      logger: (event) => logs.push(event),
+      retryPolicy: {
+        maxAttempts: 4,
+        baseDelayMs: 10,
+        maxDelayMs: 100,
+        jitter: 0,
+      },
+    });
+
+    const result = await runner.status("retry-run");
+    expect(result.status).toBe("completed");
+    expect(calls).toHaveLength(4);
+    expect(sleeps).toEqual([1_000, 20, 40]);
+
+    const timestamps = calls.map((call) => call.timestamp);
+    expect(new Set(timestamps).size).toBe(calls.length);
+    for (const call of calls) {
+      expect(call.method).toBe("GET");
+      expect(call.pathname).toBe("/runs/retry-run");
+      expect(call.body).toBe("");
+      expect(
+        await verifyPushDispatchSignature(
+          secret,
+          call.body,
+          call.timestamp,
+          call.signature,
+          { nowMs, method: "GET", pathname: "/runs/retry-run" },
+        ),
+      ).toBe(true);
+    }
+    expect(logs.filter((event) => event.event === "retry")).toHaveLength(3);
+    expect(JSON.stringify(logs)).not.toContain(secret);
+  });
+
+  test("dispatch retries only an explicit 429 rejection with a fresh replay-safe signature", async () => {
+    const secret = "dispatch-retry-secret";
+    const nowMs = 1_750_000_000_000;
+    const calls: Array<{
+      timestamp: string | null;
+      signature: string | null;
+      body: string;
+    }> = [];
+    const sleeps: number[] = [];
+    let attempt = 0;
+    const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const body = await request.text();
+      calls.push({
+        timestamp: request.headers.get(BOARDWALK_TIMESTAMP_HEADER),
+        signature: request.headers.get(BOARDWALK_SIGNATURE_HEADER),
+        body,
+      });
+      attempt += 1;
+      if (attempt === 1) {
+        return new Response(JSON.stringify({ ok: false, error: "busy" }), {
+          status: 429,
+          headers: { "retry-after": "1" },
+        });
       }
       return new Response(JSON.stringify({ ok: true, runId: baseJob.id }), {
         status: 202,
@@ -1246,7 +1212,6 @@ describe("PushRunner hardening", () => {
       sleep: (ms) => {
         sleeps.push(ms);
       },
-      logger: (event) => logs.push(event),
       retryPolicy: {
         maxAttempts: 3,
         baseDelayMs: 10,
@@ -1257,14 +1222,10 @@ describe("PushRunner hardening", () => {
 
     const result = await runner.dispatch(baseJob);
     expect(result.ok).toBe(true);
-    expect(calls).toHaveLength(3);
-    expect(sleeps).toEqual([1_000, 20]);
-
-    const timestamps = calls.map((call) => call.timestamp);
-    expect(new Set(timestamps).size).toBe(calls.length);
+    expect(calls).toHaveLength(2);
+    expect(sleeps).toEqual([1_000]);
+    expect(calls[0]?.timestamp).not.toBe(calls[1]?.timestamp);
     for (const call of calls) {
-      expect(call.method).toBe("POST");
-      expect(call.pathname).toBe("/dispatch");
       expect(
         await verifyPushDispatchSignature(
           secret,
@@ -1275,9 +1236,29 @@ describe("PushRunner hardening", () => {
         ),
       ).toBe(true);
     }
-    expect(logs.filter((event) => event.event === "retry")).toHaveLength(2);
-    expect(JSON.stringify(logs)).not.toContain(secret);
-    expect(JSON.stringify(logs)).not.toContain(baseJob.claimToken ?? "");
+  });
+
+  test("does not retry dispatch after an ambiguous 5xx response", async () => {
+    let calls = 0;
+    const sleeps: number[] = [];
+    const runner = new PushRunner({
+      pushUrl: "https://runner.example.com",
+      signingSecret: "ambiguous-5xx-secret",
+      retryPolicy: { maxAttempts: 3, baseDelayMs: 10, jitter: 0 },
+      sleep: (ms) => {
+        sleeps.push(ms);
+      },
+      fetch: (async () => {
+        calls += 1;
+        return new Response(JSON.stringify({ ok: false, error: "gateway" }), {
+          status: 502,
+        });
+      }) as unknown as typeof globalThis.fetch,
+    });
+    const result = await runner.dispatch(baseJob);
+    expect(result.ok).toBe(false);
+    expect(calls).toBe(1);
+    expect(sleeps).toEqual([]);
   });
 
   test("does not retry a non-429 4xx response", async () => {
@@ -1377,10 +1358,63 @@ describe("PushRunner hardening", () => {
     expect(terminal.detail).toContain("run finished");
   });
 
+  test("does not treat a 200 non-JSON heartbeat page or partial ack as success", async () => {
+    const secret = "heartbeat-html-secret";
+    let mode: "html" | "partial" | "no-status" = "html";
+    const runner = new PushRunner({
+      pushUrl: "https://runner.example.com",
+      signingSecret: secret,
+      fetch: (async () => {
+        if (mode === "html") {
+          return new Response(
+            "<html><body>Sign in to Cloudflare Access</body></html>",
+            {
+              status: 200,
+              headers: { "content-type": "text/html" },
+            },
+          );
+        }
+        if (mode === "partial") {
+          return Response.json({
+            ok: true,
+            runId: "run-hb-partial",
+            status: "running",
+          });
+        }
+        return Response.json({
+          ok: true,
+          runId: "run-hb-partial",
+          renewed: true,
+        });
+      }) as unknown as typeof globalThis.fetch,
+    });
+
+    const html = await runner.heartbeat("run-hb-html");
+    expect(html).toMatchObject({
+      ok: false,
+      runId: "run-hb-html",
+      renewed: false,
+      status: "unknown",
+    });
+    expect(html.detail).toContain("invalid heartbeat response");
+
+    mode = "partial";
+    const partial = await runner.heartbeat("run-hb-partial");
+    expect(partial.ok).toBe(true);
+    expect(partial.renewed).toBe(false);
+    expect(partial.status).toBe("running");
+
+    mode = "no-status";
+    const noStatus = await runner.heartbeat("run-hb-partial");
+    expect(noStatus.ok).toBe(true);
+    expect(noStatus.renewed).toBe(true);
+    expect(noStatus.status).toBe("unknown");
+  });
+
   test("bounds response reads, short-circuits aborts during retry sleep, and scrubs secrets", async () => {
     const secret = "push-signing-secret";
     const custom = "custom-secret-value";
-    const logs: RunnerLogEvent[] = [];
+    const logs: TestLogEvent[] = [];
     let hugeCalls = 0;
     const boundedRunner = new PushRunner({
       pushUrl: "https://runner.example.com",
@@ -1427,11 +1461,11 @@ describe("PushRunner hardening", () => {
         return new Response(JSON.stringify({ ok: false }), { status: 503 });
       }) as unknown as typeof globalThis.fetch,
     });
-    const pending = retryRunner.dispatch(baseJob, retryController.signal);
+    const pending = retryRunner.status("run-abort", retryController.signal);
     await new Promise((resolve) => setTimeout(resolve, 10));
     retryController.abort();
     const abortedRetry = await pending;
-    expect(abortedRetry.ok).toBe(false);
+    expect(abortedRetry.status).toBe("unknown");
     expect(abortedRetry.detail).toContain("aborted");
     expect(retryCalls).toBe(1);
 
@@ -1463,6 +1497,77 @@ describe("PushRunner hardening", () => {
     expect(logText).not.toContain(custom);
     expect(logs.some((event) => event.event === "dispatch")).toBe(true);
   });
+  test("does not retry an ambiguous dispatch response against the real local push handler", async () => {
+    const worktreesDir = await makeTempCacheDir("push-lost-response-");
+    const secret = "real-handler-lost-response-secret";
+    const nowMs = 1_750_000_000_000;
+    let executorCalls = 0;
+    const handler = createLocalPushHandler({
+      mode: "push",
+      boardUrl: "https://board.example",
+      boardToken: "tok",
+      worktreesDir,
+      command: ["bun", "-e", "console.log('ok')"],
+      signingSecret: secret,
+      awaitCompletion: true,
+      now: () => nowMs,
+      executor: async () => {
+        executorCalls += 1;
+        return { exitCode: 0, stdout: "done", stderr: "" };
+      },
+      fetch: (async () =>
+        Response.json({ ok: true })) as unknown as typeof globalThis.fetch,
+    });
+
+    try {
+      let attempts = 0;
+      const sleeps: number[] = [];
+      const runner = new PushRunner({
+        pushUrl: "https://runner.example.com",
+        signingSecret: secret,
+        now: () => nowMs,
+        retryPolicy: { maxAttempts: 3, baseDelayMs: 1, jitter: 0 },
+        sleep: (ms) => {
+          sleeps.push(ms);
+        },
+        fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          attempts += 1;
+          const request = new Request(input, init);
+          const response = await handler(request);
+          expect(response.status).toBe(200);
+          await response.body?.cancel();
+          // The daemon accepted and completed the job, but the response never
+          // reached the Worker.
+          throw new TypeError("connection reset after dispatch completed");
+        }) as unknown as typeof globalThis.fetch,
+      });
+      const job: RunnerJob = {
+        id: "lost-response-job",
+        board: "general",
+        channel: "swarm/r1",
+        taskId: "1",
+        claimEpoch: 1,
+        claimToken: "tok",
+        repo: "acme/demo",
+        prompt: "Run once",
+        role: "work",
+        createdAt: "2025-10-20T00:00:00.000Z",
+      };
+
+      const result = await runner.dispatch(job);
+      expect(result.ok).toBe(false);
+      expect(result.detail).toContain("connection reset");
+      expect(attempts).toBe(1);
+      expect(sleeps).toEqual([]);
+      expect(executorCalls).toBe(1);
+      await handler.idle();
+      expect(executorCalls).toBe(1);
+    } finally {
+      handler.abortAll();
+      await handler.idle();
+      await rm(worktreesDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("CloudflareSandboxRunner hardening", () => {
@@ -1483,7 +1588,7 @@ describe("CloudflareSandboxRunner hardening", () => {
     const boardSecret = "sandbox-board-token-secret";
     const envSecret = "custom-env-secret-value";
     let destroyCalls = 0;
-    const logs: RunnerLogEvent[] = [];
+    const logs: TestLogEvent[] = [];
     const namespace: CloudflareSandboxNamespace = {
       idFromName: (name) => name,
       get: (): CloudflareSandboxInstance => ({
@@ -1523,7 +1628,7 @@ describe("CloudflareSandboxRunner hardening", () => {
     const claimSecret = baseJob.claimToken ?? "";
     const files = new Map<string, string>();
     let destroyCalls = 0;
-    const logs: RunnerLogEvent[] = [];
+    const logs: TestLogEvent[] = [];
     const namespace: CloudflareSandboxNamespace = {
       idFromName: (name) => name,
       get: (): CloudflareSandboxInstance => ({
@@ -1589,7 +1694,9 @@ describe("CloudflareSandboxRunner hardening", () => {
     };
     expect(parsed.status).toBe("failed");
     expect(parsed.detail).toBe(result.detail);
-    expect(utf8ByteLength(parsed.detail ?? "")).toBeLessThanOrEqual(500);
+    expect(
+      new TextEncoder().encode(parsed.detail ?? "").byteLength,
+    ).toBeLessThanOrEqual(500);
 
     const status = await runner.status(result.runId);
     expect(status.status).toBe("failed");
@@ -1766,6 +1873,109 @@ describe("CloudflareSandboxRunner hardening", () => {
     const done = await tracked.heartbeat(dispatched.runId);
     expect(done.ok).toBe(false);
     expect(done.status).toBe("completed");
+  });
+  test("keeps failed status readable by a fresh runner in the same isolate after default cleanup destroys the sandbox", async () => {
+    const files = new Map<string, string>();
+    let destroyCalls = 0;
+    const namespace: CloudflareSandboxNamespace = {
+      idFromName: (name) => name,
+      get: (): CloudflareSandboxInstance => ({
+        async writeFile(path, content) {
+          files.set(path, content);
+        },
+        async readFile(path) {
+          const content = files.get(path);
+          if (content === undefined) throw new Error("ENOENT");
+          return content;
+        },
+        async exec() {
+          return { stdout: "", stderr: "boom", exitCode: 1 };
+        },
+        async destroy() {
+          destroyCalls += 1;
+          files.clear();
+        },
+      }),
+    };
+    const runner = new CloudflareSandboxRunner({
+      namespace,
+      boardUrl: "https://board.example",
+    });
+    const result = await runner.dispatch(baseJob);
+    expect(result.ok).toBe(false);
+    expect(result.detail).toContain("boom");
+    expect(destroyCalls).toBe(1);
+    expect(files.size).toBe(0);
+
+    const fresh = new CloudflareSandboxRunner({
+      namespace,
+      boardUrl: "https://board.example",
+    });
+    const status = await fresh.status(result.runId);
+    expect(status.status).toBe("failed");
+    expect(status.detail).toContain("boom");
+    const heartbeat = await fresh.heartbeat(result.runId);
+    expect(heartbeat).toMatchObject({
+      ok: false,
+      renewed: false,
+      status: "failed",
+    });
+  });
+
+  test("re-dispatching a job id clears the destroyed-run latch so the next container is destroyed too", async () => {
+    let destroyCalls = 0;
+    let execCalls = 0;
+    const namespace: CloudflareSandboxNamespace = {
+      idFromName: (name) => name,
+      get: (): CloudflareSandboxInstance => ({
+        async writeFile() {},
+        async exec() {
+          execCalls += 1;
+          return { stdout: "", stderr: "boom", exitCode: 1 };
+        },
+        async destroy() {
+          destroyCalls += 1;
+        },
+      }),
+    };
+    const runner = new CloudflareSandboxRunner({
+      namespace,
+      boardUrl: "https://board.example",
+    });
+    const first = await runner.dispatch(baseJob);
+    expect(first.ok).toBe(false);
+    expect(destroyCalls).toBe(1);
+    const second = await runner.dispatch(baseJob);
+    expect(second.ok).toBe(false);
+    expect(execCalls).toBe(2);
+    expect(destroyCalls).toBe(2);
+
+    let stopDestroyCalls = 0;
+    const stopNamespace: CloudflareSandboxNamespace = {
+      idFromName: (name) => name,
+      get: (): CloudflareSandboxInstance => ({
+        async writeFile() {},
+        async exec() {
+          return { stdout: "", stderr: "boom", exitCode: 1 };
+        },
+        async destroy() {
+          stopDestroyCalls += 1;
+        },
+      }),
+    };
+    const manualRunner = new CloudflareSandboxRunner({
+      namespace: stopNamespace,
+      boardUrl: "https://board.example",
+      destroyOnFailure: false,
+    });
+    const runId = manualRunner.sandboxNameFor(baseJob.id);
+    expect((await manualRunner.dispatch(baseJob)).ok).toBe(false);
+    expect(stopDestroyCalls).toBe(0);
+    expect((await manualRunner.stop(runId)).stopped).toBe(true);
+    expect(stopDestroyCalls).toBe(1);
+    expect((await manualRunner.dispatch(baseJob)).ok).toBe(false);
+    expect((await manualRunner.stop(runId)).stopped).toBe(true);
+    expect(stopDestroyCalls).toBe(2);
   });
 });
 

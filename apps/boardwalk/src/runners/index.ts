@@ -33,7 +33,6 @@ export type {
   CloudflareSandboxRunnerOptions,
 } from "./sandbox.ts";
 export {
-  capUtf8Bytes,
   computeRetryDelayMs,
   DEFAULT_RUNNER_RETRY_POLICY,
   DEFAULT_SCRUB_REPLACEMENT,
@@ -44,12 +43,9 @@ export {
   parseRetryAfterMs,
   PullQueueRunner,
   resolveRunnerRetryPolicy,
-  retryDelayMs,
   sanitizeText,
-  scrubRunnerSecrets,
   scrubSecrets,
   secretsFromEnv,
-  truncateUtf8,
   truncateUtf8Bytes,
   utf8ByteLength,
 } from "./types.ts";

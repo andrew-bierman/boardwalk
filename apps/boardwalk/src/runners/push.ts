@@ -222,8 +222,6 @@ export interface PushRunnerOptions {
   maxResponseBytes?: number;
   /** Transient-error retry policy (429, 5xx, and network/timeout errors). */
   retryPolicy?: RunnerRetryPolicy;
-  /** Alias for `retryPolicy`. */
-  retry?: RunnerRetryPolicy;
   /** Injectable `fetch` for tests or custom transports. */
   fetch?: typeof globalThis.fetch;
   /** Injectable clock in ms. */
@@ -560,9 +558,7 @@ export class PushRunner implements Runner {
       options.maxResponseBytes > 0
         ? Math.floor(options.maxResponseBytes)
         : DEFAULT_PUSH_MAX_RESPONSE_BYTES;
-    this.retryPolicy = resolveRunnerRetryPolicy(
-      options.retryPolicy ?? options.retry,
-    );
+    this.retryPolicy = resolveRunnerRetryPolicy(options.retryPolicy);
     this.fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.now = options.now ?? Date.now;
     this.random = options.random ?? Math.random;
@@ -654,6 +650,25 @@ export class PushRunner implements Runner {
     });
   }
 
+  private shouldRetryHttpStatus(
+    operation: PushOperation,
+    status: number,
+  ): boolean {
+    if (!isRetryableHttpStatus(status)) return false;
+    // POST /dispatch is not idempotent: the daemon only rejects active ids, so
+    // retrying an ambiguous 5xx could run a finished job twice. A 429 is an
+    // explicit rejection before execution starts and is safe to retry.
+    if (operation === "dispatch") return status === 429;
+    return true;
+  }
+
+  private canRetryAmbiguousFailure(operation: PushOperation): boolean {
+    // A lost response or transport failure after POST /dispatch may mean the
+    // daemon already accepted the job (or finished it, in which case a retry
+    // would run it again). Only idempotent requests may be retried here.
+    return operation !== "dispatch";
+  }
+
   private async requestWithRetry(
     spec: PushRequestSpec,
     startedMs: number,
@@ -743,7 +758,10 @@ export class PushRunner implements Runner {
           timedOut,
           attempt,
         };
-        if (attempt < policy.maxAttempts) {
+        if (
+          this.canRetryAmbiguousFailure(spec.operation) &&
+          attempt < policy.maxAttempts
+        ) {
           const delayMs = computeRetryDelayMs(
             attempt,
             policy,
@@ -795,7 +813,7 @@ export class PushRunner implements Runner {
       }
 
       if (
-        isRetryableHttpStatus(response.status) &&
+        this.shouldRetryHttpStatus(spec.operation, response.status) &&
         attempt < policy.maxAttempts
       ) {
         const retryAfterMs = parseRetryAfterMs(
@@ -884,7 +902,10 @@ export class PushRunner implements Runner {
           timedOut: timedOutDuringRead,
           attempt,
         };
-        if (attempt < policy.maxAttempts) {
+        if (
+          this.canRetryAmbiguousFailure(spec.operation) &&
+          attempt < policy.maxAttempts
+        ) {
           const delayMs = computeRetryDelayMs(
             attempt,
             policy,
@@ -1284,9 +1305,10 @@ export class PushRunner implements Runner {
           : typeof payload?.error === "string"
             ? payload.error
             : undefined;
-      const ok = response.ok && payload?.ok !== false;
-      const renewed =
-        typeof payload?.renewed === "boolean" ? payload.renewed : ok;
+      // Only the daemon's own JSON acknowledgement is a heartbeat; a proxy or
+      // Access sign-in HTML page can return 200 with no payload.
+      const ok = response.ok && payload?.ok === true;
+      const renewed = ok && payload?.renewed === true;
       result = {
         ok,
         runId:
@@ -1294,13 +1316,17 @@ export class PushRunner implements Runner {
             ? payload.runId
             : runId,
         renewed,
-        status: parsedStatus ?? (ok ? "running" : "unknown"),
+        status: parsedStatus ?? "unknown",
         detail:
           rawDetail !== undefined
             ? scrubSecrets(rawDetail, secrets)
-            : ok
-              ? "heartbeat accepted"
-              : `HTTP ${response.status}`,
+            : !response.ok
+              ? `HTTP ${response.status}`
+              : payload === null
+                ? "invalid heartbeat response"
+                : ok
+                  ? "heartbeat accepted"
+                  : "heartbeat rejected",
       };
     }
 

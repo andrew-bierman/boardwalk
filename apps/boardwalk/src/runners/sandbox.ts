@@ -86,8 +86,6 @@ export interface CloudflareSandboxRunnerOptions {
   execTimeoutMs?: number;
   /** Per-stream (`stdout` / `stderr`) output byte cap (defaults to 65,536). */
   maxOutputBytes?: number;
-  /** Alias for `maxOutputBytes`. */
-  maxOutputBytesPerStream?: number;
   /**
    * Destroy the sandbox after setup or execution failure (defaults to `true`).
    * Set to `false` to keep failed sandboxes around for inspection.
@@ -181,6 +179,51 @@ function parsePersistedStatus(raw: string): {
   } catch {
     return null;
   }
+}
+
+interface CachedTerminalStatus {
+  status: "failed" | "stopped";
+  detail?: string;
+}
+
+// A destroyed sandbox loses status.json with its container. Keep enough
+// terminal failure state in memory per namespace binding so a fresh runner
+// instance in the same Worker isolate can still report what happened.
+const terminalStatusByNamespace = new WeakMap<
+  CloudflareSandboxNamespace,
+  Map<string, CachedTerminalStatus>
+>();
+
+function rememberTerminalStatus(
+  namespace: CloudflareSandboxNamespace,
+  runId: string,
+  status: RunnerRunStatus,
+  detail?: string,
+): void {
+  if (status !== "failed" && status !== "stopped") return;
+  let entries = terminalStatusByNamespace.get(namespace);
+  if (!entries) {
+    entries = new Map<string, CachedTerminalStatus>();
+    terminalStatusByNamespace.set(namespace, entries);
+  }
+  entries.set(runId, {
+    status,
+    ...(detail ? { detail } : {}),
+  });
+}
+
+function readCachedTerminalStatus(
+  namespace: CloudflareSandboxNamespace,
+  runId: string,
+): CachedTerminalStatus | undefined {
+  return terminalStatusByNamespace.get(namespace)?.get(runId);
+}
+
+function clearCachedTerminalStatus(
+  namespace: CloudflareSandboxNamespace,
+  runId: string,
+): void {
+  terminalStatusByNamespace.get(namespace)?.delete(runId);
 }
 
 type SandboxExecOutcome =
@@ -291,8 +334,7 @@ export class CloudflareSandboxRunner implements Runner {
       options.execTimeoutMs > 0
         ? options.execTimeoutMs
         : DEFAULT_EXEC_TIMEOUT_MS;
-    const rawMaxOutput =
-      options.maxOutputBytes ?? options.maxOutputBytesPerStream;
+    const rawMaxOutput = options.maxOutputBytes;
     this.maxOutputBytes =
       rawMaxOutput !== undefined &&
       Number.isFinite(rawMaxOutput) &&
@@ -401,6 +443,7 @@ export class CloudflareSandboxRunner implements Runner {
       status,
       ...(safeDetail ? { detail: safeDetail } : {}),
     });
+    rememberTerminalStatus(this.namespace, runId, status, safeDetail);
     await sandbox
       .writeFile(
         this.statusPath(),
@@ -499,6 +542,13 @@ export class CloudflareSandboxRunner implements Runner {
       return result;
     }
 
+    // Re-dispatching the same job id gets a fresh sandbox lifecycle: clear
+    // stale status and the destroyed-run latch from any earlier attempt.
+    this.runStates.delete(runId);
+    this.runSecrets.delete(runId);
+    this.destroyedRuns.delete(runId);
+    clearCachedTerminalStatus(this.namespace, runId);
+
     this.log(
       "info",
       "dispatch",
@@ -572,6 +622,7 @@ export class CloudflareSandboxRunner implements Runner {
         DETAIL_TRUNCATED_SUFFIX,
       );
       this.runStates.set(runId, { status: "failed", detail });
+      rememberTerminalStatus(this.namespace, runId, "failed", detail);
       await this.cleanupFailedRun(
         sandbox,
         runId,
@@ -870,6 +921,21 @@ export class CloudflareSandboxRunner implements Runner {
         // Status file missing or sandbox not provisioned yet.
       }
     }
+    const cached = readCachedTerminalStatus(this.namespace, runId);
+    if (cached) {
+      const detail = cached.detail
+        ? scrubSecrets(cached.detail, secrets)
+        : undefined;
+      this.runStates.set(runId, {
+        status: cached.status,
+        ...(detail ? { detail } : {}),
+      });
+      return {
+        runId,
+        status: cached.status,
+        ...(detail ? { detail } : {}),
+      };
+    }
     return { runId, status: "unknown" };
   }
 
@@ -985,6 +1051,39 @@ export class CloudflareSandboxRunner implements Runner {
       }
     }
 
+    const cached = readCachedTerminalStatus(this.namespace, runId);
+    if (cached) {
+      const detail = cached.detail
+        ? truncateUtf8Bytes(
+            scrubSecrets(cached.detail, secrets),
+            DEFAULT_SANDBOX_DETAIL_BYTES,
+            DETAIL_TRUNCATED_SUFFIX,
+          )
+        : undefined;
+      const result: RunnerHeartbeatResult = {
+        ok: false,
+        runId,
+        renewed: false,
+        status: cached.status,
+        ...(detail ? { detail } : {}),
+      };
+      this.log(
+        "warn",
+        "heartbeat",
+        {
+          phase: "complete",
+          runId,
+          status: result.status,
+          renewed: false,
+          outcome: "failed",
+          detail: result.detail,
+          durationMs: this.elapsedSince(startedMs),
+        },
+        secrets,
+      );
+      return result;
+    }
+
     const result: RunnerHeartbeatResult = {
       ok: false,
       runId,
@@ -1033,6 +1132,7 @@ export class CloudflareSandboxRunner implements Runner {
     const destroyed = await this.destroySandbox(sandbox, runId, secrets);
     if (destroyed.ok) {
       this.runStates.set(runId, { status: "stopped", detail: "destroyed" });
+      rememberTerminalStatus(this.namespace, runId, "stopped", "destroyed");
       this.log(
         "info",
         "stop",
