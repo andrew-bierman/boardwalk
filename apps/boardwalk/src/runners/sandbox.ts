@@ -41,7 +41,6 @@ export interface CloudflareSandboxExecOptions {
   cwd?: string;
   env?: Record<string, string>;
   timeout?: number;
-  signal?: AbortSignal;
 }
 
 export interface CloudflareSandboxExecResult {
@@ -240,32 +239,23 @@ async function runExecWithLimits(
   signal?: AbortSignal,
 ): Promise<SandboxExecOutcome> {
   if (signal?.aborted) return { kind: "aborted" };
-  const controller = new AbortController();
-  const onCallerAbort = (): void => {
-    if (!controller.signal.aborted) controller.abort(signal?.reason);
-  };
-  if (signal?.aborted) {
-    onCallerAbort();
-  } else if (signal) {
-    signal.addEventListener("abort", onCallerAbort, { once: true });
-  }
   let execPromise: Promise<SandboxExecOutcome>;
   try {
-    execPromise = Promise.resolve(
-      sandbox.exec(command, { ...options, signal: controller.signal }),
-    ).then(
+    // `exec` is Durable Object RPC: options must be structured-cloneable, so
+    // never pass an AbortSignal. The caller-side race below settles dispatch
+    // early and cleanup destroys the sandbox.
+    execPromise = Promise.resolve(sandbox.exec(command, options)).then(
       (result): SandboxExecOutcome => ({ kind: "result", result }),
       (error: unknown): SandboxExecOutcome => ({ kind: "error", error }),
     );
   } catch (error) {
-    signal?.removeEventListener("abort", onCallerAbort);
     return { kind: "error", error };
   }
   return new Promise<SandboxExecOutcome>((resolve) => {
     let settled = false;
     const cleanup = (): void => {
       clearTimeout(timer);
-      signal?.removeEventListener("abort", onCallerAbort);
+      signal?.removeEventListener("abort", onAbort);
     };
     const finish = (outcome: SandboxExecOutcome): void => {
       if (settled) return;
@@ -273,16 +263,8 @@ async function runExecWithLimits(
       cleanup();
       resolve(outcome);
     };
-    const onAbort = (): void => {
-      onCallerAbort();
-      finish({ kind: "aborted" });
-    };
-    const timer = setTimeout(() => {
-      if (!controller.signal.aborted) {
-        controller.abort(new Error("sandbox execution timed out"));
-      }
-      finish({ kind: "timeout" });
-    }, timeoutMs);
+    const onAbort = (): void => finish({ kind: "aborted" });
+    const timer = setTimeout(() => finish({ kind: "timeout" }), timeoutMs);
     if (signal?.aborted) {
       onAbort();
       return;
@@ -739,7 +721,6 @@ export class CloudflareSandboxRunner implements Runner {
           cwd: this.cwd,
           env: scopedEnv,
           timeout: this.execTimeoutMs,
-          ...(signal ? { signal } : {}),
         },
         this.execTimeoutMs,
         signal,

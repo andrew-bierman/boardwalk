@@ -1706,8 +1706,8 @@ describe("CloudflareSandboxRunner hardening", () => {
     expect(destroyCalls).toBe(1);
   });
 
-  test("enforces mid-exec abort and outer timeout, aborting exec signal and cleaning up", async () => {
-    let abortSignal: AbortSignal | undefined;
+  test("enforces mid-exec abort and outer timeout with structured-cloneable exec options and cleanup", async () => {
+    let abortOptions: CloudflareSandboxExecOptions | undefined;
     let abortDestroyCalls = 0;
     let startedResolve: () => void = () => {};
     const started = new Promise<void>((resolve) => {
@@ -1718,7 +1718,7 @@ describe("CloudflareSandboxRunner hardening", () => {
       get: (): CloudflareSandboxInstance => ({
         async writeFile() {},
         async exec(_command, options) {
-          abortSignal = options?.signal;
+          abortOptions = options;
           startedResolve();
           return new Promise(() => {});
         },
@@ -1734,24 +1734,23 @@ describe("CloudflareSandboxRunner hardening", () => {
     const controller = new AbortController();
     const pending = abortRunner.dispatch(baseJob, controller.signal);
     await started;
-    expect(abortSignal?.aborted).toBe(false);
+    expect(abortOptions).toBeDefined();
+    expect(Object.keys(abortOptions ?? {})).not.toContain("signal");
+    expect(() => structuredClone(abortOptions)).not.toThrow();
     controller.abort();
     const aborted = await pending;
     expect(aborted.ok).toBe(false);
     expect(aborted.detail).toContain("aborted");
-    expect(abortSignal?.aborted).toBe(true);
     expect(abortDestroyCalls).toBe(1);
 
-    let timeoutSignal: AbortSignal | undefined;
-    let timeoutOption: number | undefined;
+    let timeoutOptions: CloudflareSandboxExecOptions | undefined;
     let timeoutDestroyCalls = 0;
     const timeoutNamespace: CloudflareSandboxNamespace = {
       idFromName: (name) => name,
       get: (): CloudflareSandboxInstance => ({
         async writeFile() {},
         async exec(_command, options) {
-          timeoutSignal = options?.signal;
-          timeoutOption = options?.timeout;
+          timeoutOptions = options;
           return new Promise(() => {});
         },
         async destroy() {
@@ -1772,8 +1771,9 @@ describe("CloudflareSandboxRunner hardening", () => {
     expect(timedOut.ok).toBe(false);
     expect(timedOut.detail).toContain("timed out");
     expect(Date.now() - startedAt).toBeLessThan(2_000);
-    expect(timeoutOption).toBe(30);
-    expect(timeoutSignal?.aborted).toBe(true);
+    expect(timeoutOptions?.timeout).toBe(30);
+    expect(Object.keys(timeoutOptions ?? {})).not.toContain("signal");
+    expect(() => structuredClone(timeoutOptions)).not.toThrow();
     expect(timeoutDestroyCalls).toBe(1);
   });
 
