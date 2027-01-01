@@ -24,6 +24,18 @@ function parsePort(source: string, value: string | undefined): number {
   return Number(value);
 }
 
+function parseJobTimeoutMs(source: string, value: string | undefined): number {
+  if (
+    !value ||
+    !/^\d+$/.test(value) ||
+    !Number.isSafeInteger(Number(value)) ||
+    Number(value) <= 0
+  ) {
+    throw new Error(`Invalid ${source} value: ${String(value)}`);
+  }
+  return Number(value);
+}
+
 function parseCliArgs(argv: readonly string[]): {
   mode: RunnerMode;
   boardUrl: string;
@@ -33,6 +45,7 @@ function parseCliArgs(argv: readonly string[]): {
   repoDir?: string;
   profile?: string;
   port: number;
+  jobTimeoutMs?: number;
   signingSecret?: string;
   command: string[];
 } {
@@ -54,6 +67,7 @@ function parseCliArgs(argv: readonly string[]): {
     process.env.RUNNER_PUSH_PORT ?? "8788",
   );
   const signingSecret = process.env.RUNNER_PUSH_SECRET || undefined;
+  let jobTimeoutMs: number | undefined;
   const command: string[] = [];
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -100,6 +114,10 @@ function parseCliArgs(argv: readonly string[]): {
         port = parsePort("--port", next);
         i += 1;
         break;
+      case "--job-timeout-ms":
+        jobTimeoutMs = parseJobTimeoutMs("--job-timeout-ms", next);
+        i += 1;
+        break;
       case "--help":
       case "-h":
         console.log(`🏖️ Boardwalk Local Runner 🌊
@@ -114,7 +132,8 @@ Options:
   --worktrees-dir <dir>     Isolated worktrees root on SSD (never /tmp)
   --repo-dir <dir>          Optional local git checkout for detached worktrees
   --profile <name>          Optional x-board-profile name
-  --port <port>             Loopback port for push mode (default: 8788)`);
+  --port <port>             Loopback port for push mode (default: 8788)
+  --job-timeout-ms <ms>     Wall-clock timeout per agent job (default: 1800000)`);
         process.exit(0);
       default:
         throw new Error(`Unknown argument: ${arg}`);
@@ -142,6 +161,7 @@ Options:
     repoDir,
     profile,
     port,
+    jobTimeoutMs,
     signingSecret,
     command,
   };
@@ -167,6 +187,7 @@ if (import.meta.main) {
       profile: parsed.profile,
       worktreesDir: parsed.worktreesDir,
       repoDir: parsed.repoDir,
+      jobTimeoutMs: parsed.jobTimeoutMs,
       command: parsed.command,
       signingSecret: parsed.signingSecret,
       hostname: "127.0.0.1",
@@ -203,6 +224,7 @@ if (import.meta.main) {
       worktreesDir: parsed.worktreesDir,
       repoDir: parsed.repoDir,
       channel: parsed.channel,
+      jobTimeoutMs: parsed.jobTimeoutMs,
       command: parsed.command,
     };
     console.log(
