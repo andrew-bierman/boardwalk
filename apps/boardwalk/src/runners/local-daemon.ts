@@ -39,6 +39,8 @@ const DEFAULT_PUSH_MAX_BODY_BYTES = 262_144;
 const DEFAULT_MAX_OUTPUT_BYTES = 65_536;
 const DEFAULT_KILL_GRACE_MS = 2_000;
 const DEFAULT_JOB_TIMEOUT_MS = 30 * 60_000;
+/** Largest delay `setTimeout` accepts without overflowing to 1 ms. */
+const MAX_JOB_TIMEOUT_MS = 2_147_483_647;
 const DEFAULT_MAX_TRACKED_RUNS = 500;
 const DEFAULT_MAX_REPLAY_ENTRIES = 10_000;
 const MAX_REPLY_CHARS = 9_000;
@@ -129,7 +131,9 @@ export interface LocalRunnerBaseConfig {
   killGraceMs?: number;
   /**
    * Wall-clock limit in ms for each agent subprocess (defaults to 30 minutes).
-   * When exceeded, the process group receives `SIGTERM`, then `SIGKILL` after
+   * Non-finite or non-positive values fall back to the default, and values are
+   * capped at 2,147,483,647 ms (about 24.8 days) for `setTimeout`. When
+   * exceeded, the process group receives `SIGTERM`, then `SIGKILL` after
    * `killGraceMs`, and the job settles as failed.
    */
   jobTimeoutMs?: number;
@@ -584,7 +588,7 @@ async function runSubprocessArgv(
     options.timeoutMs !== undefined &&
     Number.isFinite(options.timeoutMs) &&
     options.timeoutMs > 0
-      ? options.timeoutMs
+      ? Math.min(MAX_JOB_TIMEOUT_MS, Math.max(1, Math.floor(options.timeoutMs)))
       : undefined;
 
   // Its own process group, so a signal reaches everything the command started
@@ -858,11 +862,14 @@ async function executeLocalJob(
     });
 
     const jobTimeoutMs =
-      config.jobTimeoutMs === undefined
+      config.jobTimeoutMs === undefined ||
+      !Number.isFinite(config.jobTimeoutMs) ||
+      config.jobTimeoutMs <= 0
         ? DEFAULT_JOB_TIMEOUT_MS
-        : Number.isFinite(config.jobTimeoutMs) && config.jobTimeoutMs > 0
-          ? Math.max(1, Math.floor(config.jobTimeoutMs))
-          : undefined;
+        : Math.min(
+            MAX_JOB_TIMEOUT_MS,
+            Math.max(1, Math.floor(config.jobTimeoutMs)),
+          );
     const execResult = config.executor
       ? await config.executor({ job, worktreePath, signal: jobAbort.signal })
       : await runSubprocessArgv(config.command, {
@@ -892,9 +899,7 @@ async function executeLocalJob(
 
     const timedOut = execResult.timedOut === true;
     const timeoutDetail = timedOut
-      ? jobTimeoutMs !== undefined
-        ? `job timed out after ${jobTimeoutMs}ms`
-        : "job timed out"
+      ? `job timed out after ${jobTimeoutMs}ms`
       : undefined;
     const ok =
       !timedOut && execResult.exitCode === 0 && !jobAbort.signal.aborted;

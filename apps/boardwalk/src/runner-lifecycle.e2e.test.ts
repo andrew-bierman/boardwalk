@@ -383,6 +383,19 @@ describe("a run's wall-clock timeout", () => {
     });
   });
 
+  test("a jobTimeoutMs above setTimeout's 32-bit limit is capped instead of killing the job at once", async () => {
+    const s = await stage();
+    for (const jobTimeoutMs of [3_000_000_000, 9_999_999_999]) {
+      const taskId = await s.createTask();
+      const result = await runLocalPullOnce(
+        s.pullConfig(["sh", "-c", "sleep 0.05; echo done"], { jobTimeoutMs }),
+      );
+      expect(result.ok).toBe(true);
+      expect(result.summary).toBe("done");
+      expect(await s.task(taskId)).toMatchObject({ state: "completed" });
+    }
+  });
+
   test("the --job-timeout-ms CLI flag stops a job and settles it failed", async () => {
     const s = await stage();
     const taskId = await s.createTask();
