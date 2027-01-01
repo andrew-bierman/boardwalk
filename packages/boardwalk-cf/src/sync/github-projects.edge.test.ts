@@ -137,6 +137,156 @@ describe("GitHubProjectsClient response handling", () => {
     expect((hollow as GitHubGraphQLError).status).toBe(502);
   });
 
+  test("reports how long to wait from Retry-After and x-ratelimit-reset on failed calls", async () => {
+    const failWith =
+      (
+        headers: Record<string, string>,
+        status = 403,
+        body: unknown = { message: "API rate limit exceeded" },
+      ): FetchLike =>
+      async () =>
+        new Response(JSON.stringify(body), { status, headers });
+
+    const fromSeconds = await caught(() =>
+      new GitHubProjectsClient({
+        token: "ghp_ok",
+        fetch: failWith({ "retry-after": "120" }, 429),
+      }).addProjectItem("PVT_1", "I_1"),
+    );
+    expect(fromSeconds).toBeInstanceOf(GitHubGraphQLError);
+    expect((fromSeconds as GitHubGraphQLError).status).toBe(429);
+    expect((fromSeconds as GitHubGraphQLError).retryAfterMs).toBe(120_000);
+
+    // Retry-After may also be an HTTP-date.
+    const retryAt = new Date(Date.now() + 90_000);
+    const fromDate = await caught(() =>
+      new GitHubProjectsClient({
+        token: "ghp_ok",
+        fetch: failWith({ "retry-after": retryAt.toUTCString() }, 403),
+      }).addProjectItem("PVT_1", "I_1"),
+    );
+    const dateWait = (fromDate as GitHubGraphQLError).retryAfterMs;
+    expect(dateWait).toBeDefined();
+    expect(dateWait!).toBeGreaterThan(88_000);
+    expect(dateWait!).toBeLessThanOrEqual(90_000);
+
+    // x-ratelimit-reset is a Unix timestamp in seconds.
+    const resetAt = Math.ceil((Date.now() + 60_000) / 1000);
+    const fromReset = await caught(() =>
+      new GitHubProjectsClient({
+        token: "ghp_ok",
+        fetch: failWith({
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": String(resetAt),
+        }),
+      }).addProjectItem("PVT_1", "I_1"),
+    );
+    const resetWait = (fromReset as GitHubGraphQLError).retryAfterMs;
+    expect(resetWait).toBeDefined();
+    expect(resetWait!).toBeGreaterThan(58_000);
+    expect(resetWait!).toBeLessThanOrEqual(61_000);
+
+    // Retry-After wins over x-ratelimit-reset, and a malformed one falls back.
+    const both = await caught(() =>
+      new GitHubProjectsClient({
+        token: "ghp_ok",
+        fetch: failWith({
+          "retry-after": "5",
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": String(resetAt),
+        }),
+      }).addProjectItem("PVT_1", "I_1"),
+    );
+    expect((both as GitHubGraphQLError).retryAfterMs).toBe(5_000);
+
+    const malformed = await caught(() =>
+      new GitHubProjectsClient({
+        token: "ghp_ok",
+        fetch: failWith({
+          "retry-after": "soon",
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": String(resetAt),
+        }),
+      }).addProjectItem("PVT_1", "I_1"),
+    );
+    expect((malformed as GitHubGraphQLError).retryAfterMs).toBeGreaterThan(
+      58_000,
+    );
+
+    // A primary rate limit answers 200 with GraphQL errors and the reset header.
+    const primary = await caught(() =>
+      new GitHubProjectsClient({
+        token: "ghp_ok",
+        fetch: failWith(
+          {
+            "x-ratelimit-remaining": "0",
+            "x-ratelimit-reset": String(resetAt),
+          },
+          200,
+          {
+            errors: [
+              { type: "RATE_LIMITED", message: "API rate limit exceeded" },
+            ],
+          },
+        ),
+      }).addProjectItem("PVT_1", "I_1"),
+    );
+    expect(primary).toBeInstanceOf(GitHubGraphQLError);
+    expect((primary as GitHubGraphQLError).retryAfterMs).toBeGreaterThan(
+      58_000,
+    );
+
+    // Past resets need no wait; missing or invalid headers leave it unset.
+    const past = await caught(() =>
+      new GitHubProjectsClient({
+        token: "ghp_ok",
+        fetch: failWith({
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": "1",
+        }),
+      }).addProjectItem("PVT_1", "I_1"),
+    );
+    expect((past as GitHubGraphQLError).retryAfterMs).toBe(0);
+
+    // Quota left means the reset header is not a wait, even on a failed call.
+    for (const { status, body } of [
+      { status: 502, body: { message: "Bad gateway" } },
+      {
+        status: 200,
+        body: {
+          errors: [{ type: "NOT_FOUND", message: "Could not resolve" }],
+        },
+      },
+    ]) {
+      const notLimited = await caught(() =>
+        new GitHubProjectsClient({
+          token: "ghp_ok",
+          fetch: failWith(
+            {
+              "x-ratelimit-remaining": "4999",
+              "x-ratelimit-reset": String(resetAt),
+            },
+            status,
+            body,
+          ),
+        }).addProjectItem("PVT_1", "I_1"),
+      );
+      expect(notLimited).toBeInstanceOf(GitHubGraphQLError);
+      expect("retryAfterMs" in (notLimited as GitHubGraphQLError)).toBe(false);
+    }
+
+    const unset = await caught(() =>
+      new GitHubProjectsClient({
+        token: "ghp_ok",
+        fetch: failWith({
+          "retry-after": "later",
+          "x-ratelimit-reset": "nope",
+        }),
+      }).addProjectItem("PVT_1", "I_1"),
+    );
+    expect("retryAfterMs" in (unset as GitHubGraphQLError)).toBe(false);
+  });
+
   test("sends the token only in the authorization header and gives up when the timeout fires", async () => {
     const token = "ghp_header_only_123";
     let seenUrl = "";
