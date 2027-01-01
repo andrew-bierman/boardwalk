@@ -6,15 +6,20 @@ The flagship implementation lives in `apps/boardwalk/src/runners/` with dispatch
 
 ## Runner contract
 
-A runner implements three methods and advertises `kind` and `mode`:
+A runner implements three core methods and advertises `kind`, `mode`, and optional `capabilities`/`heartbeat`:
 
 ```ts
 interface Runner {
   readonly kind: "local" | "sandbox";
   readonly mode: "pull" | "push";
+  readonly capabilities?: RunnerCapabilities; // heartbeat, retries, cancellation, structuredLogs
   dispatch(job: RunnerJob, signal?: AbortSignal): Promise<RunnerDispatchResult>;
   status(runId: string, signal?: AbortSignal): Promise<RunnerStatusResult>;
   stop(runId: string, signal?: AbortSignal): Promise<RunnerStopResult>;
+  heartbeat?(
+    runId: string,
+    signal?: AbortSignal,
+  ): Promise<RunnerHeartbeatResult>;
 }
 ```
 
@@ -23,8 +28,8 @@ interface Runner {
 | Implementation            | Kind / mode                | Dispatch                                                | Status                                       | Stop                            |
 | ------------------------- | -------------------------- | ------------------------------------------------------- | -------------------------------------------- | ------------------------------- |
 | `PullQueueRunner`         | `local` / `pull` (default) | Leaves the task `ready` for an outbound daemon to claim | `queued` (task state is the source of truth) | Cancels via the Board task      |
-| `PushRunner`              | `local` / `push`           | Signed HTTPS `POST /dispatch` to the daemon             | Signed `GET /runs/:runId`                    | Signed `POST /runs/:runId/stop` |
-| `CloudflareSandboxRunner` | `sandbox` / `push`         | Executes inside a `SANDBOX` Durable Object              | In-memory plus `status.json` probe           | Destroys the sandbox            |
+| `PushRunner`              | `local` / `push`           | Signed HTTPS `POST /dispatch` with retries/backoff      | Signed `GET /runs/:runId`; signed heartbeat  | Signed `POST /runs/:runId/stop` |
+| `CloudflareSandboxRunner` | `sandbox` / `push`         | Executes inside a `SANDBOX` Durable Object              | In-memory plus `status.json`/heartbeat probe | Destroys the sandbox            |
 
 Selection is environment-driven:
 
@@ -85,6 +90,8 @@ If the lease is lost or the task is canceled (`400`, `404`, `409`, `410` from re
 4. A result is `completed` when `exitCode === 0` and `success !== false`; otherwise it is `failed`. `status.json` persists the status and up to 500 chars of combined output. When `waitUntil` is supplied (the Worker passes `ctx.waitUntil`), dispatch returns promptly with `detail: "sandbox execution started"` while execution runs in the background; otherwise it awaits execution.
 5. `status` checks in-memory state first, then optionally reads `status.json`. Reading recovers terminal states (`completed`, `failed`, `stopped`) across Worker isolates but does not cache `queued`/`running` file reads. Missing or unreadable status returns `unknown`. Status writes are best-effort.
 6. `stop` calls `destroy()`. On success the in-memory state becomes `stopped`/`destroyed`; a late exec completion or error checks for this stop state and cannot overwrite it. Destroy failure returns `{ ok: false, stopped: false }` with the detail.
+7. On setup or execution failure, `destroyOnFailure` (default `true`) destroys the sandbox automatically so failed attempts do not leak containers. Each output stream is capped at `maxOutputBytes` (default `65,536`), and secrets from `boardToken`, claim tokens, and sensitive `env` values are scrubbed before updating status, details, or logs.
+8. `heartbeat` recovers durable `status.json` state across Worker isolates and renews live `running` runs; terminal or missing runs report `renewed: false`.
 
 Note: `waitUntil` only keeps the background promise alive for its short post-response window; do not treat it as durable execution transport for long work. The persisted status file is what makes status recoverable after the isolate changes.
 
@@ -107,15 +114,15 @@ On the Worker side, dispatch fencing labels prevent two reconcilers from dispatc
 
 ## Timeouts, backoff, and retry
 
-| Operation                         | Default and behavior                                                                                                        |
-| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| Local daemon Board HTTP calls     | Long-poll hold time + 30,000 ms request budget, enforced through response body read via `AbortSignal`; `redirect: "manual"` |
-| `PushRunner` dispatch/status/stop | 15,000 ms timeout combined with caller signal                                                                               |
-| Pull empty/error loop             | 1,500 ms idle delay; 3,000 ms error delay after invoking `onError`                                                          |
-| Agent output and kill             | 65,536 bytes captured per stream while continuing to drain; truncate marker appended; 2,000 ms `SIGTERM`→`SIGKILL` grace    |
-| Sandbox exec                      | 300,000 ms passed to `exec`; configurable via `execTimeoutMs`                                                               |
-| Completion settlement             | Up to 4 attempts total with exponential backoff 250 ms, 500 ms, 1,000 ms; retries network errors and HTTP 5xx only          |
-| Worker reconciliation             | Cron every 5 minutes; dispatch stamp TTL 5 minutes; run time limit enforced per run                                         |
+| Operation                         | Default and behavior                                                                                                                                                                                  |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Local daemon Board HTTP calls     | Long-poll hold time + 30,000 ms request budget, enforced through response body read via `AbortSignal`; `redirect: "manual"`                                                                           |
+| `PushRunner` dispatch/status/stop | 15,000 ms timeout combined with caller signal; bounded 1 MiB response read; retries 429/5xx/network errors up to 3 attempts with exponential backoff + jitter and `Retry-After` (capped at 30,000 ms) |
+| Pull empty/error loop             | 1,500 ms idle delay; 3,000 ms error delay after invoking `onError`                                                                                                                                    |
+| Agent output and kill             | 65,536 bytes captured per stream while continuing to drain; truncate marker appended; 2,000 ms `SIGTERM`→`SIGKILL` grace                                                                              |
+| Sandbox exec                      | 300,000 ms passed to `exec`; configurable via `execTimeoutMs`                                                                                                                                         |
+| Completion settlement             | Up to 4 attempts total with exponential backoff 250 ms, 500 ms, 1,000 ms; retries network errors and HTTP 5xx only                                                                                    |
+| Worker reconciliation             | Cron every 5 minutes; dispatch stamp TTL 5 minutes; run time limit enforced per run                                                                                                                   |
 
 Completion is special: a 4xx response is not retried, except a `409` after an earlier attempt was ambiguous (the earlier write may have landed), which is treated as recorded. Reply and fail calls are best-effort. If completion cannot be recorded after all attempts, the job is reported as failed locally with "the job finished, but the board could not be told" rather than failing the task over a transport error, and the task lease is allowed to expire so it becomes `ready` again. Non-zero exits and execution errors call `fail` once. Push mode's `stop()` aborts active runs and waits for their settlement and cleanup before returning.
 
@@ -123,7 +130,7 @@ Completion is special: a 4xx response is not retried, except a `409` after an ea
 
 - The Worker enables Workers Logs (`observability.enabled` in `apps/boardwalk/wrangler.jsonc`). Backend failures are logged server-side by method (`[boardwalk-cf] backend method failed`) while clients receive a fixed `internal` error. Watcher give-up logs `[boardwalk-cf] watch.failed` with `{ id, attempts, error }`, schedule retries log with schedule reference and message, and scheduled dispatch logs when `BOARD_URL` is missing.
 - The local CLI writes line-oriented, grep-friendly events: a startup banner with mode and URL/channel or listening port; `[boardwalk-runner] task=<id> ok=<bool> exit=<code>` once per claimed pull job; and `[boardwalk-runner] poll error: <message>` to stderr. Idle polls and push-mode per-run transitions are intentionally quiet; push status is available from `GET /runs/:runId`.
-- Logs and status details must never include bearer tokens, `RUNNER_PUSH_SECRET`, Cloudflare Access secrets, signature headers, raw request bodies, or job prompts. New runner implementations should emit one event per lifecycle transition (dispatch, running, terminal status, stop) with identifiers, outcome, and duration/reason, and keep credentials and prompt content out of log fields.
+- Logs and status details must never include bearer tokens, `RUNNER_PUSH_SECRET`, Cloudflare Access secrets, signature headers, raw request bodies, or job prompts. New runner implementations should emit one event per lifecycle transition (dispatch, running, terminal status, stop) with identifiers, outcome, and duration/reason, and keep credentials and prompt content out of log fields. `PushRunner` and `CloudflareSandboxRunner` accept an optional structured `logger` and scrub known secrets from every logged detail; sandbox output, persisted status, and error details are scrubbed and byte-capped before leaving the runner.
 
 ## CLI configuration
 

@@ -23,6 +23,17 @@ import {
   type CloudflareSandboxInstance,
   type CloudflareSandboxNamespace,
 } from "./runners/sandbox.ts";
+import {
+  computeRetryDelayMs,
+  emitRunnerLog,
+  parseRetryAfterMs,
+  PullQueueRunner,
+  scrubSecrets,
+  secretsFromEnv,
+  truncateUtf8Bytes,
+  utf8ByteLength,
+  type RunnerLogEvent,
+} from "./runners/index.ts";
 import type { RunnerJob } from "./runners/types.ts";
 import { createInProcessCluster } from "./test-helpers.ts";
 import { createBoardwalkApp, type BoardwalkAppEnv } from "./worker.ts";
@@ -1060,6 +1071,702 @@ describe("CloudflareSandboxRunner stop", () => {
       expect((await runner.status(dispatched.runId)).status).toBe("stopped");
     });
   }
+});
+
+describe("Runner contract helpers", () => {
+  test("PullQueueRunner publishes capabilities while legacy runners remain valid", async () => {
+    const pull = new PullQueueRunner();
+    expect(pull.capabilities).toMatchObject({
+      heartbeat: false,
+      retries: false,
+      cancellation: true,
+      structuredLogs: false,
+    });
+    expect("heartbeat" in pull).toBe(false);
+
+    // A legacy runner without capabilities/heartbeat still satisfies Runner.
+    const legacy = {
+      kind: "local" as const,
+      mode: "pull" as const,
+      async dispatch(): Promise<{
+        ok: boolean;
+        runner: "local";
+        mode: "pull";
+        runId: string;
+      }> {
+        return { ok: true, runner: "local", mode: "pull", runId: "legacy" };
+      },
+      async status(
+        runId: string,
+      ): Promise<{ runId: string; status: "queued" }> {
+        return { runId, status: "queued" };
+      },
+      async stop(
+        runId: string,
+      ): Promise<{ ok: boolean; runId: string; stopped: boolean }> {
+        return { ok: true, runId, stopped: true };
+      },
+    };
+    expect(legacy.kind).toBe("local");
+    expect(legacy.mode).toBe("pull");
+  });
+
+  test("retry policy computes bounded exponential backoff, jitter, and Retry-After", () => {
+    expect(parseRetryAfterMs("2", 0)).toBe(2_000);
+    expect(parseRetryAfterMs("0.5", 0)).toBe(500);
+    expect(parseRetryAfterMs("not-a-delay", 0)).toBeNull();
+    expect(parseRetryAfterMs(null, 0)).toBeNull();
+    const nowMs = Date.UTC(2026, 0, 1, 0, 0, 0);
+    expect(
+      parseRetryAfterMs(new Date(nowMs + 3_000).toUTCString(), nowMs),
+    ).toBe(3_000);
+    expect(
+      parseRetryAfterMs(new Date(nowMs - 5_000).toUTCString(), nowMs),
+    ).toBe(0);
+
+    const base = {
+      maxAttempts: 4,
+      baseDelayMs: 100,
+      maxDelayMs: 350,
+      jitter: 0,
+    };
+    expect(computeRetryDelayMs(1, base, null, () => 0.5)).toBe(100);
+    expect(computeRetryDelayMs(2, base, null, () => 0.5)).toBe(200);
+    expect(computeRetryDelayMs(3, base, null, () => 0.5)).toBe(350);
+    expect(computeRetryDelayMs(1, base, 1_200, () => 0.5)).toBe(1_200);
+    expect(computeRetryDelayMs(1, base, 90_000, () => 0.5)).toBe(30_000);
+
+    const jittered = { ...base, jitter: 0.5 };
+    expect(computeRetryDelayMs(1, jittered, null, () => 0)).toBe(50);
+    expect(computeRetryDelayMs(1, jittered, null, () => 1)).toBe(150);
+    expect(computeRetryDelayMs(1, jittered, null, () => 0.5)).toBe(100);
+  });
+
+  test("secret scrubbing, env extraction, UTF-8 byte caps, and log scrubbing", () => {
+    expect(scrubSecrets("token=abc secret=abc123", ["abc", "abc123"])).toBe(
+      "token=[redacted] secret=[redacted]",
+    );
+    expect(scrubSecrets("unchanged", [])).toBe("unchanged");
+    expect(
+      secretsFromEnv({ BOARD_TOKEN: "tok", API_KEY: "api", EXTRA_FLAG: "1" }),
+    ).toEqual(["tok", "api"]);
+
+    const emoji = "🙂".repeat(10);
+    const capped = truncateUtf8Bytes(emoji, 10, "...");
+    expect(utf8ByteLength(capped)).toBeLessThanOrEqual(10);
+    expect(capped.endsWith("...")).toBe(true);
+    expect(capped.startsWith("🙂")).toBe(true);
+    expect(utf8ByteLength("é")).toBe(2);
+    expect(truncateUtf8Bytes("a\ud800b", 10)).toBe("a\ufffdb");
+
+    const events: RunnerLogEvent[] = [];
+    emitRunnerLog(
+      (event) => events.push(event),
+      {
+        level: "warn",
+        event: "test",
+        detail: "leaked tok",
+        runId: "run-1",
+        extra: "safe",
+      },
+      ["tok"],
+    );
+    expect(events[0]?.detail).toBe("leaked [redacted]");
+    expect(events[0]?.runId).toBe("run-1");
+    expect(typeof events[0]?.timestamp).toBe("string");
+    expect(() =>
+      emitRunnerLog(
+        () => {
+          throw new Error("sink failure");
+        },
+        { level: "info", event: "x" },
+      ),
+    ).not.toThrow();
+  });
+});
+
+describe("PushRunner hardening", () => {
+  const baseJob: RunnerJob = {
+    id: "hardened-push-job",
+    board: "general",
+    channel: "swarm/r1",
+    taskId: "77",
+    claimEpoch: 2,
+    claimToken: "claim-secret-token",
+    repo: "acme/cloud",
+    prompt: "Hardened push",
+    role: "work",
+    createdAt: "2026-12-20T00:00:00.000Z",
+  };
+
+  test("retries transient 429, 5xx, and network errors with fresh replay-safe signatures and Retry-After", async () => {
+    const secret = "retry-signing-secret";
+    const nowMs = 1_750_000_000_000;
+    const calls: Array<{
+      method: string;
+      pathname: string;
+      timestamp: string | null;
+      signature: string | null;
+      body: string;
+    }> = [];
+    const sleeps: number[] = [];
+    const logs: RunnerLogEvent[] = [];
+    let attempt = 0;
+    const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const body = await request.text();
+      calls.push({
+        method: request.method,
+        pathname: new URL(request.url).pathname,
+        timestamp: request.headers.get(BOARDWALK_TIMESTAMP_HEADER),
+        signature: request.headers.get(BOARDWALK_SIGNATURE_HEADER),
+        body,
+      });
+      attempt += 1;
+      if (attempt === 1) {
+        return new Response(JSON.stringify({ ok: false, error: "busy" }), {
+          status: 429,
+          headers: { "retry-after": "1" },
+        });
+      }
+      if (attempt === 2) {
+        throw new TypeError(`socket failed for ${secret}`);
+      }
+      return new Response(JSON.stringify({ ok: true, runId: baseJob.id }), {
+        status: 202,
+      });
+    }) as unknown as typeof globalThis.fetch;
+
+    const runner = new PushRunner({
+      pushUrl: "https://runner.example.com",
+      signingSecret: secret,
+      fetch: fetchFn,
+      now: () => nowMs,
+      random: () => 0.5,
+      sleep: (ms) => {
+        sleeps.push(ms);
+      },
+      logger: (event) => logs.push(event),
+      retryPolicy: {
+        maxAttempts: 3,
+        baseDelayMs: 10,
+        maxDelayMs: 100,
+        jitter: 0,
+      },
+    });
+
+    const result = await runner.dispatch(baseJob);
+    expect(result.ok).toBe(true);
+    expect(calls).toHaveLength(3);
+    expect(sleeps).toEqual([1_000, 20]);
+
+    const timestamps = calls.map((call) => call.timestamp);
+    expect(new Set(timestamps).size).toBe(calls.length);
+    for (const call of calls) {
+      expect(call.method).toBe("POST");
+      expect(call.pathname).toBe("/dispatch");
+      expect(
+        await verifyPushDispatchSignature(
+          secret,
+          call.body,
+          call.timestamp,
+          call.signature,
+          { nowMs, method: "POST", pathname: "/dispatch" },
+        ),
+      ).toBe(true);
+    }
+    expect(logs.filter((event) => event.event === "retry")).toHaveLength(2);
+    expect(JSON.stringify(logs)).not.toContain(secret);
+    expect(JSON.stringify(logs)).not.toContain(baseJob.claimToken ?? "");
+  });
+
+  test("does not retry a non-429 4xx response", async () => {
+    let calls = 0;
+    const sleeps: number[] = [];
+    const runner = new PushRunner({
+      pushUrl: "https://runner.example.com",
+      signingSecret: "non-retry-secret",
+      fetch: (async () => {
+        calls += 1;
+        return new Response(JSON.stringify({ ok: false, error: "bad" }), {
+          status: 400,
+        });
+      }) as unknown as typeof globalThis.fetch,
+      sleep: (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    const result = await runner.dispatch(baseJob);
+    expect(result.ok).toBe(false);
+    expect(result.detail).toBe("bad");
+    expect(calls).toBe(1);
+    expect(sleeps).toEqual([]);
+  });
+
+  test("heartbeat signs POST /runs/:runId/heartbeat and reports terminal state", async () => {
+    const secret = "heartbeat-signing-secret";
+    const nowMs = 1_750_000_000_000;
+    const captured: Array<{
+      method: string;
+      pathname: string;
+      contentType: string | null;
+      timestamp: string | null;
+      signature: string | null;
+      body: string;
+    }> = [];
+    let calls = 0;
+    const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const body = await request.text();
+      captured.push({
+        method: request.method,
+        pathname: new URL(request.url).pathname,
+        contentType: request.headers.get("content-type"),
+        timestamp: request.headers.get(BOARDWALK_TIMESTAMP_HEADER),
+        signature: request.headers.get(BOARDWALK_SIGNATURE_HEADER),
+        body,
+      });
+      calls += 1;
+      if (calls === 1) {
+        return Response.json({
+          ok: true,
+          runId: "run-hb-1",
+          renewed: true,
+          status: "running",
+        });
+      }
+      return Response.json({
+        ok: false,
+        runId: "run-hb-1",
+        renewed: false,
+        status: "completed",
+        error: "run finished",
+      });
+    }) as unknown as typeof globalThis.fetch;
+    const runner = new PushRunner({
+      pushUrl: "https://runner.example.com",
+      signingSecret: secret,
+      fetch: fetchFn,
+      now: () => nowMs,
+    });
+
+    const live = await runner.heartbeat("run-hb-1");
+    expect(live).toMatchObject({
+      ok: true,
+      runId: "run-hb-1",
+      renewed: true,
+      status: "running",
+    });
+    expect(captured[0]?.method).toBe("POST");
+    expect(captured[0]?.pathname).toBe("/runs/run-hb-1/heartbeat");
+    expect(captured[0]?.contentType).toContain("application/json");
+    expect(
+      await verifyPushDispatchSignature(
+        secret,
+        captured[0]?.body ?? "",
+        captured[0]?.timestamp,
+        captured[0]?.signature,
+        { nowMs, method: "POST", pathname: "/runs/run-hb-1/heartbeat" },
+      ),
+    ).toBe(true);
+
+    const terminal = await runner.heartbeat("run-hb-1");
+    expect(terminal.ok).toBe(false);
+    expect(terminal.renewed).toBe(false);
+    expect(terminal.status).toBe("completed");
+    expect(terminal.detail).toContain("run finished");
+  });
+
+  test("bounds response reads, short-circuits aborts during retry sleep, and scrubs secrets", async () => {
+    const secret = "push-signing-secret";
+    const custom = "custom-secret-value";
+    const logs: RunnerLogEvent[] = [];
+    let hugeCalls = 0;
+    const boundedRunner = new PushRunner({
+      pushUrl: "https://runner.example.com",
+      signingSecret: secret,
+      maxResponseBytes: 48,
+      fetch: (async () => {
+        hugeCalls += 1;
+        return new Response("x".repeat(300), { status: 200 });
+      }) as unknown as typeof globalThis.fetch,
+    });
+    const tooLarge = await boundedRunner.dispatch(baseJob);
+    expect(tooLarge.ok).toBe(false);
+    expect(tooLarge.detail).toContain("48");
+    expect(hugeCalls).toBe(1);
+
+    const abortedController = new AbortController();
+    abortedController.abort();
+    let preAbortedCalls = 0;
+    const preAbortedRunner = new PushRunner({
+      pushUrl: "https://runner.example.com",
+      signingSecret: secret,
+      fetch: (async () => {
+        preAbortedCalls += 1;
+        return Response.json({ ok: true, runId: baseJob.id });
+      }) as unknown as typeof globalThis.fetch,
+    });
+    const preAborted = await preAbortedRunner.dispatch(
+      baseJob,
+      abortedController.signal,
+    );
+    expect(preAborted.ok).toBe(false);
+    expect(preAborted.detail).toContain("aborted");
+    expect(preAbortedCalls).toBe(0);
+
+    let retryCalls = 0;
+    const retryController = new AbortController();
+    const retryRunner = new PushRunner({
+      pushUrl: "https://runner.example.com",
+      signingSecret: secret,
+      retryPolicy: { maxAttempts: 3, baseDelayMs: 10, jitter: 0 },
+      sleep: () => new Promise<void>(() => {}),
+      fetch: (async () => {
+        retryCalls += 1;
+        return new Response(JSON.stringify({ ok: false }), { status: 503 });
+      }) as unknown as typeof globalThis.fetch,
+    });
+    const pending = retryRunner.dispatch(baseJob, retryController.signal);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    retryController.abort();
+    const abortedRetry = await pending;
+    expect(abortedRetry.ok).toBe(false);
+    expect(abortedRetry.detail).toContain("aborted");
+    expect(retryCalls).toBe(1);
+
+    let leakCalls = 0;
+    const leakyRunner = new PushRunner({
+      pushUrl: "https://runner.example.com",
+      signingSecret: secret,
+      secrets: [custom],
+      logger: (event) => logs.push(event),
+      retryPolicy: { maxAttempts: 1 },
+      fetch: (async () => {
+        leakCalls += 1;
+        return Response.json({
+          ok: false,
+          runId: "leaky-run",
+          error: `failed with ${secret} ${baseJob.claimToken} ${custom}`,
+        });
+      }) as unknown as typeof globalThis.fetch,
+    });
+    const leaky = await leakyRunner.dispatch(baseJob);
+    expect(leaky.ok).toBe(false);
+    expect(leakCalls).toBe(1);
+    expect(leaky.detail).not.toContain(secret);
+    expect(leaky.detail).not.toContain(baseJob.claimToken ?? "");
+    expect(leaky.detail).not.toContain(custom);
+    const logText = JSON.stringify(logs);
+    expect(logText).not.toContain(secret);
+    expect(logText).not.toContain(baseJob.claimToken ?? "");
+    expect(logText).not.toContain(custom);
+    expect(logs.some((event) => event.event === "dispatch")).toBe(true);
+  });
+});
+
+describe("CloudflareSandboxRunner hardening", () => {
+  const baseJob: RunnerJob = {
+    id: "sbx-hardened",
+    board: "general",
+    channel: "swarm/r1",
+    taskId: "88",
+    claimEpoch: 4,
+    claimToken: "claim-secret-token",
+    repo: "acme/cloud",
+    prompt: "do not log this prompt",
+    role: "work",
+    createdAt: "2026-12-20T00:00:00.000Z",
+  };
+
+  test("setup failure scrubs env secrets and destroys the sandbox by default", async () => {
+    const boardSecret = "sandbox-board-token-secret";
+    const envSecret = "custom-env-secret-value";
+    let destroyCalls = 0;
+    const logs: RunnerLogEvent[] = [];
+    const namespace: CloudflareSandboxNamespace = {
+      idFromName: (name) => name,
+      get: (): CloudflareSandboxInstance => ({
+        async writeFile() {
+          throw new Error(`disk denied for ${boardSecret} and ${envSecret}`);
+        },
+        async exec() {
+          throw new Error("exec should not run");
+        },
+        async destroy() {
+          destroyCalls += 1;
+        },
+      }),
+    };
+    const runner = new CloudflareSandboxRunner({
+      namespace,
+      boardUrl: "https://board.example",
+      boardToken: boardSecret,
+      env: { CUSTOM_HEADER_VALUE: envSecret },
+      logger: (event) => logs.push(event),
+    });
+    const result = await runner.dispatch(baseJob);
+    expect(result.ok).toBe(false);
+    expect(destroyCalls).toBe(1);
+    expect(result.detail).not.toContain(boardSecret);
+    expect(result.detail).not.toContain(envSecret);
+    const serialized = JSON.stringify(logs);
+    expect(serialized).not.toContain(boardSecret);
+    expect(serialized).not.toContain(envSecret);
+    expect(serialized).not.toContain(baseJob.prompt);
+    expect((await runner.status(result.runId)).status).toBe("failed");
+  });
+
+  test("exec failure caps each stream, scrubs output/status/logs, and honors destroyOnFailure:false", async () => {
+    const boardSecret = "board-secret-token";
+    const apiSecret = "api-key-secret";
+    const claimSecret = baseJob.claimToken ?? "";
+    const files = new Map<string, string>();
+    let destroyCalls = 0;
+    const logs: RunnerLogEvent[] = [];
+    const namespace: CloudflareSandboxNamespace = {
+      idFromName: (name) => name,
+      get: (): CloudflareSandboxInstance => ({
+        async writeFile(path, content) {
+          files.set(path, content);
+        },
+        async readFile(path) {
+          const content = files.get(path);
+          if (content === undefined) throw new Error("ENOENT");
+          return content;
+        },
+        async exec() {
+          return {
+            stdout: `ok ${apiSecret} ${claimSecret} ${"A".repeat(200)}`,
+            stderr: `err ${boardSecret} ${"é".repeat(80)}`,
+            exitCode: 2,
+          };
+        },
+        async destroy() {
+          destroyCalls += 1;
+        },
+      }),
+    };
+    const runner = new CloudflareSandboxRunner({
+      namespace,
+      boardUrl: "https://board.example",
+      boardToken: boardSecret,
+      env: { API_KEY: apiSecret },
+      maxOutputBytes: 64,
+      destroyOnFailure: false,
+      logger: (event) => logs.push(event),
+    });
+    const result = await runner.dispatch(baseJob);
+    expect(result.ok).toBe(false);
+    expect(destroyCalls).toBe(0);
+    expect(result.detail).toContain("[output truncated]");
+    expect(result.detail).not.toContain("A".repeat(100));
+    for (const secret of [boardSecret, apiSecret, claimSecret]) {
+      expect(result.detail).not.toContain(secret);
+    }
+    const serialized = JSON.stringify(logs);
+    for (const secret of [boardSecret, apiSecret, claimSecret]) {
+      expect(serialized).not.toContain(secret);
+    }
+    expect(serialized).not.toContain(baseJob.prompt);
+    expect(
+      logs.some(
+        (event) =>
+          event.event === "exec" &&
+          event.phase === "complete" &&
+          typeof event.durationMs === "number",
+      ),
+    ).toBe(true);
+
+    const statusFile = files.get("/workspace/.boardwalk/status.json");
+    expect(statusFile).toBeDefined();
+    for (const secret of [boardSecret, apiSecret, claimSecret]) {
+      expect(statusFile).not.toContain(secret);
+    }
+    const parsed = JSON.parse(statusFile ?? "{}") as {
+      status?: string;
+      detail?: string;
+    };
+    expect(parsed.status).toBe("failed");
+    expect(parsed.detail).toBe(result.detail);
+    expect(utf8ByteLength(parsed.detail ?? "")).toBeLessThanOrEqual(500);
+
+    const status = await runner.status(result.runId);
+    expect(status.status).toBe("failed");
+    expect(status.detail).toBe(result.detail);
+    const stopped = await runner.stop(result.runId);
+    expect(stopped.ok).toBe(true);
+    expect(destroyCalls).toBe(1);
+  });
+
+  test("enforces mid-exec abort and outer timeout, aborting exec signal and cleaning up", async () => {
+    let abortSignal: AbortSignal | undefined;
+    let abortDestroyCalls = 0;
+    let startedResolve: () => void = () => {};
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve;
+    });
+    const abortNamespace: CloudflareSandboxNamespace = {
+      idFromName: (name) => name,
+      get: (): CloudflareSandboxInstance => ({
+        async writeFile() {},
+        async exec(_command, options) {
+          abortSignal = options?.signal;
+          startedResolve();
+          return new Promise(() => {});
+        },
+        async destroy() {
+          abortDestroyCalls += 1;
+        },
+      }),
+    };
+    const abortRunner = new CloudflareSandboxRunner({
+      namespace: abortNamespace,
+      boardUrl: "https://board.example",
+    });
+    const controller = new AbortController();
+    const pending = abortRunner.dispatch(baseJob, controller.signal);
+    await started;
+    expect(abortSignal?.aborted).toBe(false);
+    controller.abort();
+    const aborted = await pending;
+    expect(aborted.ok).toBe(false);
+    expect(aborted.detail).toContain("aborted");
+    expect(abortSignal?.aborted).toBe(true);
+    expect(abortDestroyCalls).toBe(1);
+
+    let timeoutSignal: AbortSignal | undefined;
+    let timeoutOption: number | undefined;
+    let timeoutDestroyCalls = 0;
+    const timeoutNamespace: CloudflareSandboxNamespace = {
+      idFromName: (name) => name,
+      get: (): CloudflareSandboxInstance => ({
+        async writeFile() {},
+        async exec(_command, options) {
+          timeoutSignal = options?.signal;
+          timeoutOption = options?.timeout;
+          return new Promise(() => {});
+        },
+        async destroy() {
+          timeoutDestroyCalls += 1;
+        },
+      }),
+    };
+    const timeoutRunner = new CloudflareSandboxRunner({
+      namespace: timeoutNamespace,
+      boardUrl: "https://board.example",
+      execTimeoutMs: 30,
+    });
+    const startedAt = Date.now();
+    const timedOut = await timeoutRunner.dispatch({
+      ...baseJob,
+      id: "sbx-timeout",
+    });
+    expect(timedOut.ok).toBe(false);
+    expect(timedOut.detail).toContain("timed out");
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+    expect(timeoutOption).toBe(30);
+    expect(timeoutSignal?.aborted).toBe(true);
+    expect(timeoutDestroyCalls).toBe(1);
+  });
+
+  test("heartbeat works in-process and across isolates via status.json", async () => {
+    const files = new Map<string, string>();
+    const namespace: CloudflareSandboxNamespace = {
+      idFromName: (name) => name,
+      get: (): CloudflareSandboxInstance => ({
+        async writeFile(path, content) {
+          files.set(path, content);
+        },
+        async readFile(path) {
+          const content = files.get(path);
+          if (content === undefined) throw new Error("ENOENT");
+          return content;
+        },
+        async exec() {
+          return { stdout: "ok", stderr: "", exitCode: 0 };
+        },
+        async destroy() {},
+      }),
+    };
+    const statusPath = "/workspace/.boardwalk/status.json";
+    files.set(
+      statusPath,
+      JSON.stringify({ status: "running", detail: "working" }),
+    );
+    const fresh = new CloudflareSandboxRunner({
+      namespace,
+      boardUrl: "https://board.example",
+    });
+    const live = await fresh.heartbeat("bw-job-live");
+    expect(live).toMatchObject({
+      ok: true,
+      runId: "bw-job-live",
+      renewed: true,
+      status: "running",
+      detail: "working",
+    });
+
+    files.set(
+      statusPath,
+      JSON.stringify({ status: "completed", detail: "done" }),
+    );
+    const finished = await fresh.heartbeat("bw-job-live");
+    expect(finished).toMatchObject({
+      ok: false,
+      runId: "bw-job-live",
+      renewed: false,
+      status: "completed",
+      detail: "done",
+    });
+
+    files.delete(statusPath);
+    const missing = await fresh.heartbeat("bw-job-missing");
+    expect(missing).toMatchObject({
+      ok: false,
+      runId: "bw-job-missing",
+      renewed: false,
+      status: "unknown",
+    });
+
+    let releaseExec: () => void = () => {};
+    const execGate = new Promise<void>((resolve) => {
+      releaseExec = resolve;
+    });
+    const background: Promise<unknown>[] = [];
+    const trackedNamespace: CloudflareSandboxNamespace = {
+      idFromName: (name) => name,
+      get: (): CloudflareSandboxInstance => ({
+        async writeFile() {},
+        async exec() {
+          await execGate;
+          return { stdout: "done", stderr: "", exitCode: 0 };
+        },
+        async destroy() {},
+      }),
+    };
+    const tracked = new CloudflareSandboxRunner({
+      namespace: trackedNamespace,
+      boardUrl: "https://board.example",
+      waitUntil: (promise) => {
+        background.push(promise);
+      },
+    });
+    const dispatched = await tracked.dispatch({
+      ...baseJob,
+      id: "sbx-tracked",
+    });
+    expect(dispatched.ok).toBe(true);
+    const inProcess = await tracked.heartbeat(dispatched.runId);
+    expect(inProcess.ok).toBe(true);
+    expect(inProcess.renewed).toBe(true);
+    expect(inProcess.status).toBe("running");
+    releaseExec();
+    await Promise.all(background);
+    const done = await tracked.heartbeat(dispatched.runId);
+    expect(done.ok).toBe(false);
+    expect(done.status).toBe("completed");
+  });
 });
 
 describe("local runner Boardwalk HTTP timeouts", () => {
