@@ -278,6 +278,59 @@ describe("multi-board router (DO SQLite + thin D1 directory)", () => {
     }
   });
 
+  test("POST /boards with an Idempotency-Key makes one board however often it is retried", async () => {
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      await applyDirectoryMigrations(d1);
+      const cluster = createInProcessCluster();
+      const worker = createBoardWorker({ transportFor: cluster.transportFor });
+      const env: BoardWorkerEnv = {
+        BOARD: cluster.binding,
+        BOARDS_DB: d1,
+        BOARD_TOKEN: "multi-secret",
+        BOARD_URL: "https://boards.example",
+      };
+      const create = async (title: string, key = "retry-1") => {
+        const response = await worker.fetch(
+          new Request("https://boards.example/boards", {
+            method: "POST",
+            headers: {
+              authorization: "Bearer multi-secret",
+              "content-type": "application/json",
+              "idempotency-key": key,
+            },
+            body: JSON.stringify({ slug: "alpha", title }),
+          }),
+          env,
+        );
+        return { status: response.status, body: await response.json() };
+      };
+
+      // Concurrent retries settle on one board, and so does a later one.
+      const replies = await Promise.all(
+        Array.from({ length: 5 }, () => create("Alpha")),
+      );
+      replies.push(await create("Alpha"));
+      expect(replies[0]).toMatchObject({
+        status: 201,
+        body: { board: { slug: "alpha" } },
+      });
+      for (const reply of replies) expect(reply).toEqual(replies[0]!);
+      expect((await createBoardDirectory(d1).list()).boards).toHaveLength(1);
+
+      expect(await create("Other")).toMatchObject({
+        status: 409,
+        body: { error: { code: "idempotency_conflict" } },
+      });
+      expect(await create("Alpha", "")).toMatchObject({
+        status: 400,
+        body: { error: { code: "invalid_idempotency_key" } },
+      });
+    } finally {
+      d1.close();
+    }
+  });
+
   test("creates, lists, updates, isolates, and deletes multiple boards via D1 directory", async () => {
     const d1 = new ShimD1Database(":memory:");
     try {

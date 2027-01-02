@@ -47,7 +47,7 @@ bunx wrangler secret put CF_ACCESS_AUD
 bun run cf:deploy
 ```
 
-`cf:deploy` (from the repo root) runs `cf:build`, then `wrangler d1 migrations apply BOARDS_DB --remote` and `wrangler deploy` from `apps/boardwalk`. The migration uses `CREATE TABLE IF NOT EXISTS`, so applying it to a database whose tables already exist is safe.
+`cf:deploy` (from the repo root) runs `cf:build`, then `wrangler d1 migrations apply BOARDS_DB --remote` and `wrangler deploy` from `apps/boardwalk`. Wrangler records the migrations it has applied and runs only the new ones. [`docs/multi-board.md`](../../docs/multi-board.md#migrations) explains what to do with a database `applyDirectoryMigrations()` created.
 
 ---
 

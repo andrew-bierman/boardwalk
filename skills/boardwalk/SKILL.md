@@ -30,7 +30,7 @@ vb whoami
 When `BOARDS_DB` (D1) is bound, every board slug gets its own isolated Durable Object SQLite database and R2 blob prefix:
 
 - `GET /boards` — list boards (`?prefix=`, `?after=`, `?limit=`).
-- `POST /boards` — create a board (`{"slug": "eng", "title": "Engineering", "metadata": {}}`).
+- `POST /boards` — create a board (`{"slug": "eng", "title": "Engineering", "metadata": {}}`). Send an `Idempotency-Key` header to make retries safe.
 - `PATCH /boards/:slug` — update `title` or `metadata`.
 - `DELETE /boards/:slug` — remove the directory entry and best-effort purge its R2 prefix and Durable Object storage.
 

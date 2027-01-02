@@ -1,10 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { HttpError } from "@vercel/board";
+import { getTableColumns } from "drizzle-orm";
 import { ShimD1Database } from "../storage/d1-shim.ts";
 import { applyDirectoryMigrations, createBoardDirectory } from "./directory.ts";
-import { DIRECTORY_MIGRATION_SQL } from "./schema.ts";
+import {
+  boards,
+  DIRECTORY_LIFECYCLE_MIGRATION_SQL,
+  DIRECTORY_MIGRATION_SQL,
+} from "./schema.ts";
 
 describe("D1 BoardDirectory over drizzle-orm/d1", () => {
   test("creates, lists, updates, and deletes boards with unique slugs and fresh ids", async () => {
@@ -201,29 +206,137 @@ describe("D1 BoardDirectory over drizzle-orm/d1", () => {
     }
   });
 
-  test("DIRECTORY_MIGRATION_SQL stays in parity with app and worker template SQL migrations", () => {
+  test("a create repeated with its idempotency key returns the original board, and another payload is a conflict", async () => {
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      await applyDirectoryMigrations(d1);
+      let n = 0;
+      const dir = createBoardDirectory(d1, { id: () => `board-${++n}` });
+      const input = {
+        slug: "alpha",
+        title: "Alpha",
+        metadata: { tier: "core", seats: 5 },
+        idempotencyKey: "key-1",
+      };
+      const first = await dir.create(input);
+      expect(await dir.create(input)).toEqual(first);
+      // Key order is not part of the payload.
+      expect(
+        await dir.create({ ...input, metadata: { seats: 5, tier: "core" } }),
+      ).toEqual(first);
+
+      for (const changed of [
+        { slug: "beta" },
+        { title: "Other" },
+        { metadata: { tier: "core" } },
+      ]) {
+        await expect(
+          dir.create({ ...input, ...changed }),
+        ).rejects.toMatchObject({ status: 409, code: "idempotency_conflict" });
+      }
+      // A taken slug under a new key, or none, is still just taken.
+      for (const idempotencyKey of ["key-2", undefined]) {
+        await expect(
+          dir.create({ ...input, idempotencyKey }),
+        ).rejects.toMatchObject({ status: 409, code: "board_exists" });
+      }
+
+      // A retry answers the board as it is now, and deleting it frees the key.
+      const renamed = await dir.update("alpha", { title: "Renamed" });
+      expect(await dir.create(input)).toEqual(renamed);
+      await dir.delete("alpha");
+      expect((await dir.create(input)).id).not.toBe(first.id);
+
+      // Boards made without a key never collide with each other.
+      await dir.create({ slug: "gamma" });
+      await dir.create({ slug: "delta" });
+
+      for (const idempotencyKey of ["", "has space", "é", "k".repeat(256)]) {
+        await expect(
+          dir.create({ slug: "epsilon", idempotencyKey }),
+        ).rejects.toMatchObject({
+          status: 400,
+          code: "invalid_idempotency_key",
+        });
+      }
+    } finally {
+      d1.close();
+    }
+  });
+
+  test("applyDirectoryMigrations upgrades a database at 0000 or partly through 0001, keeping its boards", async () => {
+    for (const applied of [0, 1, DIRECTORY_LIFECYCLE_MIGRATION_SQL.length]) {
+      const d1 = new ShimD1Database(":memory:");
+      try {
+        for (const stmt of [
+          ...DIRECTORY_MIGRATION_SQL,
+          ...DIRECTORY_LIFECYCLE_MIGRATION_SQL.slice(0, applied),
+        ]) {
+          await d1.prepare(stmt).run();
+        }
+        await d1
+          .prepare(
+            "INSERT INTO boards (id, slug, title, created_at, updated_at) VALUES ('old-id', 'old', 'Old', 't0', 't0')",
+          )
+          .run();
+        const dir = createBoardDirectory(d1);
+        // Boards stay readable before the upgrade reaches the database.
+        const before = await dir.getBySlug("old");
+        expect(before?.id).toBe("old-id");
+        expect((await dir.list()).boards).toEqual([before!]);
+
+        await applyDirectoryMigrations(d1);
+        await applyDirectoryMigrations(d1);
+
+        expect(await dir.getBySlug("old")).toEqual(before);
+        const input = { slug: "new", idempotencyKey: "key" };
+        expect(await dir.create(input)).toEqual(await dir.create(input));
+
+        const { results } = await d1
+          .prepare("PRAGMA table_info(boards)")
+          .all<{ name: string }>();
+        expect(results.map((column) => column.name)).toEqual(
+          Object.values(getTableColumns(boards)).map((column) => column.name),
+        );
+      } finally {
+        d1.close();
+      }
+    }
+  });
+
+  test("applyDirectoryMigrations reports errors other than a column that is already there", async () => {
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      await applyDirectoryMigrations(d1);
+      // Two boards holding one key make the unique index impossible to build.
+      await d1.exec(`DROP INDEX boards_idempotency_key_idx;
+        INSERT INTO boards (id, slug, title, created_at, updated_at, idempotency_key)
+        VALUES ('a', 'a', 'A', 't0', 't0', 'k'), ('b', 'b', 'B', 't0', 't0', 'k')`);
+      await expect(applyDirectoryMigrations(d1)).rejects.toThrow(
+        "UNIQUE constraint failed",
+      );
+    } finally {
+      d1.close();
+    }
+  });
+
+  test("the bootstrap SQL stays in parity with app and worker template SQL migrations", () => {
     const normalizeSql = (sql: string): string =>
       sql.replace(/;\s*/g, ";").replace(/\s+/g, " ").trim();
     const repoRoot = resolve(import.meta.dir, "../../../..");
-    const appMigration = readFileSync(
-      resolve(
-        repoRoot,
-        "apps/boardwalk/migrations/0000_create_boards_directory.sql",
-      ),
-      "utf8",
-    );
-    const templateMigration = readFileSync(
-      resolve(
-        repoRoot,
-        "templates/worker/migrations/0000_create_boards_directory.sql",
-      ),
-      "utf8",
-    );
-    const schemaSql = DIRECTORY_MIGRATION_SQL.map((stmt) => `${stmt};`).join(
-      " ",
-    );
-
-    expect(normalizeSql(appMigration)).toBe(normalizeSql(schemaSql));
-    expect(normalizeSql(templateMigration)).toBe(normalizeSql(schemaSql));
+    const migrations: Record<string, readonly string[]> = {
+      "0000_create_boards_directory.sql": DIRECTORY_MIGRATION_SQL,
+      "0001_boards_lifecycle_and_idempotency.sql":
+        DIRECTORY_LIFECYCLE_MIGRATION_SQL,
+    };
+    for (const owner of ["apps/boardwalk", "templates/worker"]) {
+      const dir = resolve(repoRoot, owner, "migrations");
+      expect(readdirSync(dir).sort()).toEqual(Object.keys(migrations));
+      for (const [file, statements] of Object.entries(migrations)) {
+        expect(normalizeSql(readFileSync(resolve(dir, file), "utf8"))).toBe(
+          normalizeSql(statements.map((stmt) => `${stmt};`).join(" ")),
+        );
+      }
+    }
   });
 });

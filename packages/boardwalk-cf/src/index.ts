@@ -29,6 +29,7 @@ export type {
 } from "./directory/directory.ts";
 export {
   boards,
+  DIRECTORY_LIFECYCLE_MIGRATION_SQL,
   DIRECTORY_MIGRATION_SQL,
   directorySchema,
 } from "./directory/schema.ts";

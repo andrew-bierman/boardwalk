@@ -1,8 +1,11 @@
 import { HttpError } from "@vercel/board";
+import { canonical } from "@vercel/board/schemas";
 import { and, asc, eq, gt, gte, lt } from "drizzle-orm";
 import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
+import { sha256Hex } from "../storage/blob.ts";
 import {
   boards,
+  DIRECTORY_LIFECYCLE_MIGRATION_SQL,
   DIRECTORY_MIGRATION_SQL,
   directorySchema,
   type DirectorySchema,
@@ -43,6 +46,11 @@ export interface CreateBoardInput {
   slug: string;
   title?: string;
   metadata?: Record<string, unknown>;
+  /**
+   * Makes the create safe to retry: repeating it with the same key and payload
+   * returns the board the first one made, and a different payload is refused.
+   */
+  idempotencyKey?: string;
 }
 
 export interface UpdateBoardInput {
@@ -85,6 +93,7 @@ export interface BoardDirectory {
 }
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const IDEMPOTENCY_KEY_PATTERN = /^[\x21-\x7e]{1,255}$/;
 const CONTROL_CHAR_PATTERN = /\p{Cc}/u;
 const TITLE_MAX_LENGTH = 200;
 const METADATA_MAX_BYTES = 64 * 1024;
@@ -160,6 +169,18 @@ function validateMetadata(raw: unknown): Record<string, unknown> {
   return JSON.parse(serialized) as Record<string, unknown>;
 }
 
+function validateIdempotencyKey(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string" || !IDEMPOTENCY_KEY_PATTERN.test(raw)) {
+    throw new HttpError(
+      400,
+      "invalid_idempotency_key",
+      "idempotency key must be 1-255 printable ASCII characters without spaces",
+    );
+  }
+  return raw;
+}
+
 function clampListLimit(raw: number | undefined): number {
   if (raw === undefined) return LIST_LIMIT_DEFAULT;
   if (!Number.isSafeInteger(raw) || raw < 1) {
@@ -172,7 +193,8 @@ function clampListLimit(raw: number | undefined): number {
   return Math.min(raw, LIST_LIMIT_MAX);
 }
 
-function isUniqueConstraintError(error: unknown): boolean {
+/** An error's message joined with its cause's, where drizzle puts the D1 error. */
+function errorText(error: unknown): string {
   const parts: string[] = [];
   if (error instanceof Error) {
     parts.push(error.message);
@@ -182,13 +204,30 @@ function isUniqueConstraintError(error: unknown): boolean {
   } else {
     parts.push(String(error));
   }
-  const combined = parts.join(" ");
+  return parts.join(" ");
+}
+
+function isUniqueConstraintError(error: unknown): boolean {
+  const combined = errorText(error);
   return (
     combined.includes("UNIQUE constraint failed") ||
     combined.includes("SQLITE_CONSTRAINT_UNIQUE") ||
     combined.includes("SQLITE_CONSTRAINT_PRIMARYKEY")
   );
 }
+
+/**
+ * The columns an entry is read from. Naming them keeps every read working on a
+ * database the lifecycle migration has not reached yet.
+ */
+const ENTRY_COLUMNS = {
+  id: boards.id,
+  slug: boards.slug,
+  title: boards.title,
+  metadata: boards.metadata,
+  createdAt: boards.createdAt,
+  updatedAt: boards.updatedAt,
+};
 
 function normalizeEntry(row: {
   id: string;
@@ -227,15 +266,23 @@ export function createDirectoryDb(d1: D1DatabaseLike): DirectoryDrizzleDb {
 }
 
 /**
- * Applies the idempotent D1 board directory DDL statements. Safe to run in
- * tests or startup bootstrap; production Workers should prefer
- * `wrangler d1 migrations apply`.
+ * Applies the D1 board directory DDL statements. Safe to run again, and on a
+ * database with only some of them applied, in tests or startup bootstrap;
+ * production Workers should prefer `wrangler d1 migrations apply`.
  */
 export async function applyDirectoryMigrations(
   d1: D1DatabaseLike,
 ): Promise<void> {
   for (const stmt of DIRECTORY_MIGRATION_SQL) {
     await d1.prepare(stmt).run();
+  }
+  for (const stmt of DIRECTORY_LIFECYCLE_MIGRATION_SQL) {
+    try {
+      await d1.prepare(stmt).run();
+    } catch (error) {
+      // The column is already there. Asking first would race another bootstrap.
+      if (!errorText(error).includes("duplicate column name")) throw error;
+    }
   }
 }
 
@@ -294,7 +341,7 @@ export function createBoardDirectory(
         predicates.push(gt(boards.slug, listOptions.after));
       }
       const query = db
-        .select()
+        .select(ENTRY_COLUMNS)
         .from(boards)
         .where(predicates.length > 0 ? and(...predicates) : undefined)
         .orderBy(asc(boards.slug))
@@ -311,7 +358,7 @@ export function createBoardDirectory(
     async getBySlug(slug: string): Promise<BoardDirectoryEntry | null> {
       if (!SLUG_PATTERN.test(slug)) return null;
       const row = await db
-        .select()
+        .select(ENTRY_COLUMNS)
         .from(boards)
         .where(eq(boards.slug, slug))
         .get();
@@ -322,6 +369,13 @@ export function createBoardDirectory(
       const slug = validateBoardSlug(input.slug);
       const title = validateTitle(input.title, slug);
       const metadata = validateMetadata(input.metadata);
+      const idempotencyKey = validateIdempotencyKey(input.idempotencyKey);
+      const idempotencyHash =
+        idempotencyKey === undefined
+          ? undefined
+          : await sha256Hex(
+              encoder.encode(canonical({ slug, title, metadata })),
+            );
       const stamp = now();
       const entry: BoardDirectoryEntry = {
         id: nextId(),
@@ -332,9 +386,32 @@ export function createBoardDirectory(
         updatedAt: stamp,
       };
       try {
-        await db.insert(boards).values(entry).run();
+        await db
+          .insert(boards)
+          .values({ ...entry, idempotencyKey, idempotencyHash })
+          .run();
       } catch (error) {
         if (isUniqueConstraintError(error)) {
+          // Looked up only after losing the insert, so concurrent retries of one
+          // create settle here too.
+          const original =
+            idempotencyKey === undefined
+              ? undefined
+              : await db
+                  .select({ ...ENTRY_COLUMNS, hash: boards.idempotencyHash })
+                  .from(boards)
+                  .where(eq(boards.idempotencyKey, idempotencyKey))
+                  .get();
+          if (original !== undefined) {
+            if (original.hash === idempotencyHash) {
+              return normalizeEntry(original);
+            }
+            throw new HttpError(
+              409,
+              "idempotency_conflict",
+              "this idempotency key already created a board from a different payload",
+            );
+          }
           throw new HttpError(
             409,
             "board_exists",
@@ -355,7 +432,7 @@ export function createBoardDirectory(
         .update(boards)
         .set(patchFrom(input))
         .where(eq(boards.slug, validSlug))
-        .returning()
+        .returning(ENTRY_COLUMNS)
         .get();
       if (updated === undefined) {
         throw new HttpError(
@@ -375,7 +452,7 @@ export function createBoardDirectory(
         .update(boards)
         .set(patchFrom(input))
         .where(eq(boards.id, id))
-        .returning()
+        .returning(ENTRY_COLUMNS)
         .get();
       if (updated === undefined) {
         throw new HttpError(404, "board_not_found", `board not found: ${id}`);

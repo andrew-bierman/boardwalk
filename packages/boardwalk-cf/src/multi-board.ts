@@ -973,6 +973,8 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
               slug: body.slug as CreateBoardInput["slug"],
               title: body.title as CreateBoardInput["title"],
               metadata: body.metadata as CreateBoardInput["metadata"],
+              idempotencyKey:
+                request.headers.get("idempotency-key") ?? undefined,
             });
             return Response.json(
               { board: withBoardUrl(created, baseUrl) },
