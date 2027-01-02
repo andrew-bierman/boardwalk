@@ -3,6 +3,7 @@ import { canonical } from "@vercel/board/schemas";
 import { and, asc, eq, gt, gte, lt } from "drizzle-orm";
 import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
 import { sha256Hex } from "../storage/blob.ts";
+import { d1ErrorText, directoryError } from "./errors.ts";
 import {
   boards,
   DIRECTORY_LIFECYCLE_MIGRATION_SQL,
@@ -93,10 +94,25 @@ export interface BoardDirectory {
 }
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
+/** The Worker's own top-level paths, which a new board may not be named after. */
+const RESERVED_SLUGS: ReadonlySet<string> = new Set([
+  "admin",
+  "boards",
+  "inspect",
+  "uploads",
+]);
 const IDEMPOTENCY_KEY_PATTERN = /^[\x21-\x7e]{1,255}$/;
 const CONTROL_CHAR_PATTERN = /\p{Cc}/u;
 const TITLE_MAX_LENGTH = 200;
 const METADATA_MAX_BYTES = 64 * 1024;
+const METADATA_MAX_DEPTH = 16;
+const METADATA_KEY_MAX_LENGTH = 128;
+/** Keys that reach an object's prototype when metadata is merged or copied by assignment. */
+const UNSAFE_METADATA_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
 const LIST_LIMIT_DEFAULT = 100;
 const LIST_LIMIT_MAX = 500;
 const encoder = new TextEncoder();
@@ -115,6 +131,19 @@ export function validateBoardSlug(raw: unknown): string {
     );
   }
   return raw;
+}
+
+/** Only creation refuses a reserved slug, so a board that already has one keeps working. */
+function validateNewBoardSlug(raw: unknown): string {
+  const slug = validateBoardSlug(raw);
+  if (RESERVED_SLUGS.has(slug)) {
+    throw new HttpError(
+      400,
+      "reserved_slug",
+      `board slug "${slug}" is reserved`,
+    );
+  }
+  return slug;
 }
 
 function validateTitle(raw: unknown, fallback: string): string {
@@ -140,6 +169,43 @@ function validateTitle(raw: unknown, fallback: string): string {
   return trimmed;
 }
 
+function metadataTooDeep(): HttpError {
+  return new HttpError(
+    400,
+    "metadata_too_deep",
+    `board metadata must nest at most ${METADATA_MAX_DEPTH} levels`,
+  );
+}
+
+/** Checks the nesting and every key of parsed metadata; the metadata object is level 1. */
+function checkMetadataTree(value: unknown, depth: number): void {
+  if (typeof value !== "object" || value === null) return;
+  if (depth > METADATA_MAX_DEPTH) throw metadataTooDeep();
+  if (!Array.isArray(value)) {
+    for (const key of Object.keys(value)) {
+      if (UNSAFE_METADATA_KEYS.has(key)) {
+        throw new HttpError(
+          400,
+          "unsafe_metadata_key",
+          `board metadata must not use the key "${key}"`,
+        );
+      }
+      if (
+        key.length === 0 ||
+        key.length > METADATA_KEY_MAX_LENGTH ||
+        CONTROL_CHAR_PATTERN.test(key)
+      ) {
+        throw new HttpError(
+          400,
+          "invalid_metadata_key",
+          `board metadata keys must be 1-${METADATA_KEY_MAX_LENGTH} characters without control characters`,
+        );
+      }
+    }
+  }
+  for (const child of Object.values(value)) checkMetadataTree(child, depth + 1);
+}
+
 function validateMetadata(raw: unknown): Record<string, unknown> {
   if (raw === undefined) return {};
   if (!isPlainRecord(raw)) {
@@ -152,7 +218,9 @@ function validateMetadata(raw: unknown): Record<string, unknown> {
   let serialized: string;
   try {
     serialized = JSON.stringify(raw);
-  } catch {
+  } catch (error) {
+    // Nesting deep enough to overflow the stack.
+    if (error instanceof RangeError) throw metadataTooDeep();
     throw new HttpError(
       400,
       "invalid_board",
@@ -162,11 +230,13 @@ function validateMetadata(raw: unknown): Record<string, unknown> {
   if (encoder.encode(serialized).length > METADATA_MAX_BYTES) {
     throw new HttpError(
       400,
-      "invalid_board",
+      "metadata_too_large",
       `board metadata exceeds ${METADATA_MAX_BYTES} bytes`,
     );
   }
-  return JSON.parse(serialized) as Record<string, unknown>;
+  const metadata = JSON.parse(serialized) as Record<string, unknown>;
+  checkMetadataTree(metadata, 1);
+  return metadata;
 }
 
 function validateIdempotencyKey(raw: unknown): string | undefined {
@@ -193,27 +263,21 @@ function clampListLimit(raw: number | undefined): number {
   return Math.min(raw, LIST_LIMIT_MAX);
 }
 
-/** An error's message joined with its cause's, where drizzle puts the D1 error. */
-function errorText(error: unknown): string {
-  const parts: string[] = [];
-  if (error instanceof Error) {
-    parts.push(error.message);
-    const cause = (error as { cause?: unknown }).cause;
-    if (cause instanceof Error) parts.push(cause.message);
-    else if (typeof cause === "string") parts.push(cause);
-  } else {
-    parts.push(String(error));
-  }
-  return parts.join(" ");
+function isUniqueConstraintError(text: string): boolean {
+  return (
+    text.includes("UNIQUE constraint failed") ||
+    text.includes("SQLITE_CONSTRAINT_UNIQUE") ||
+    text.includes("SQLITE_CONSTRAINT_PRIMARYKEY")
+  );
 }
 
-function isUniqueConstraintError(error: unknown): boolean {
-  const combined = errorText(error);
-  return (
-    combined.includes("UNIQUE constraint failed") ||
-    combined.includes("SQLITE_CONSTRAINT_UNIQUE") ||
-    combined.includes("SQLITE_CONSTRAINT_PRIMARYKEY")
-  );
+/** Runs a directory query, turning a D1 failure into its typed protocol error. */
+async function typed<T>(query: Promise<T>): Promise<T> {
+  try {
+    return await query;
+  } catch (error) {
+    throw directoryError(error);
+  }
 }
 
 /**
@@ -281,7 +345,7 @@ export async function applyDirectoryMigrations(
       await d1.prepare(stmt).run();
     } catch (error) {
       // The column is already there. Asking first would race another bootstrap.
-      if (!errorText(error).includes("duplicate column name")) throw error;
+      if (!d1ErrorText(error).includes("duplicate column name")) throw error;
     }
   }
 }
@@ -346,7 +410,7 @@ export function createBoardDirectory(
         .where(predicates.length > 0 ? and(...predicates) : undefined)
         .orderBy(asc(boards.slug))
         .limit(limit + 1);
-      const rows = await query.all();
+      const rows = await typed(query.all());
       const page = rows.slice(0, limit).map(normalizeEntry);
       const last = page[page.length - 1];
       return {
@@ -357,16 +421,18 @@ export function createBoardDirectory(
 
     async getBySlug(slug: string): Promise<BoardDirectoryEntry | null> {
       if (!SLUG_PATTERN.test(slug)) return null;
-      const row = await db
-        .select(ENTRY_COLUMNS)
-        .from(boards)
-        .where(eq(boards.slug, slug))
-        .get();
+      const row = await typed(
+        db
+          .select(ENTRY_COLUMNS)
+          .from(boards)
+          .where(eq(boards.slug, slug))
+          .get(),
+      );
       return row ? normalizeEntry(row) : null;
     },
 
     async create(input: CreateBoardInput): Promise<BoardDirectoryEntry> {
-      const slug = validateBoardSlug(input.slug);
+      const slug = validateNewBoardSlug(input.slug);
       const title = validateTitle(input.title, slug);
       const metadata = validateMetadata(input.metadata);
       const idempotencyKey = validateIdempotencyKey(input.idempotencyKey);
@@ -391,17 +457,20 @@ export function createBoardDirectory(
           .values({ ...entry, idempotencyKey, idempotencyHash })
           .run();
       } catch (error) {
-        if (isUniqueConstraintError(error)) {
+        const text = d1ErrorText(error);
+        if (isUniqueConstraintError(text)) {
           // Looked up only after losing the insert, so concurrent retries of one
           // create settle here too.
           const original =
             idempotencyKey === undefined
               ? undefined
-              : await db
-                  .select({ ...ENTRY_COLUMNS, hash: boards.idempotencyHash })
-                  .from(boards)
-                  .where(eq(boards.idempotencyKey, idempotencyKey))
-                  .get();
+              : await typed(
+                  db
+                    .select({ ...ENTRY_COLUMNS, hash: boards.idempotencyHash })
+                    .from(boards)
+                    .where(eq(boards.idempotencyKey, idempotencyKey))
+                    .get(),
+                );
           if (original !== undefined) {
             if (original.hash === idempotencyHash) {
               return normalizeEntry(original);
@@ -412,13 +481,15 @@ export function createBoardDirectory(
               "this idempotency key already created a board from a different payload",
             );
           }
-          throw new HttpError(
-            409,
-            "board_exists",
-            `a board with slug "${slug}" already exists`,
-          );
+          if (text.includes("boards.slug")) {
+            throw new HttpError(
+              409,
+              "board_exists",
+              `a board with slug "${slug}" already exists`,
+            );
+          }
         }
-        throw error;
+        throw directoryError(error);
       }
       return entry;
     },
@@ -428,12 +499,14 @@ export function createBoardDirectory(
       input: UpdateBoardInput,
     ): Promise<BoardDirectoryEntry> {
       const validSlug = validateBoardSlug(slug);
-      const updated = await db
-        .update(boards)
-        .set(patchFrom(input))
-        .where(eq(boards.slug, validSlug))
-        .returning(ENTRY_COLUMNS)
-        .get();
+      const updated = await typed(
+        db
+          .update(boards)
+          .set(patchFrom(input))
+          .where(eq(boards.slug, validSlug))
+          .returning(ENTRY_COLUMNS)
+          .get(),
+      );
       if (updated === undefined) {
         throw new HttpError(
           404,
@@ -448,12 +521,14 @@ export function createBoardDirectory(
       id: string,
       input: UpdateBoardInput,
     ): Promise<BoardDirectoryEntry> {
-      const updated = await db
-        .update(boards)
-        .set(patchFrom(input))
-        .where(eq(boards.id, id))
-        .returning(ENTRY_COLUMNS)
-        .get();
+      const updated = await typed(
+        db
+          .update(boards)
+          .set(patchFrom(input))
+          .where(eq(boards.id, id))
+          .returning(ENTRY_COLUMNS)
+          .get(),
+      );
       if (updated === undefined) {
         throw new HttpError(404, "board_not_found", `board not found: ${id}`);
       }
@@ -464,11 +539,13 @@ export function createBoardDirectory(
       slug: string,
     ): Promise<{ ok: true; id: string; slug: string }> {
       const validSlug = validateBoardSlug(slug);
-      const deleted = await db
-        .delete(boards)
-        .where(eq(boards.slug, validSlug))
-        .returning({ id: boards.id, slug: boards.slug })
-        .get();
+      const deleted = await typed(
+        db
+          .delete(boards)
+          .where(eq(boards.slug, validSlug))
+          .returning({ id: boards.id, slug: boards.slug })
+          .get(),
+      );
       if (deleted === undefined) {
         throw new HttpError(
           404,
@@ -482,11 +559,13 @@ export function createBoardDirectory(
     async deleteById(
       id: string,
     ): Promise<{ ok: true; id: string; slug: string }> {
-      const deleted = await db
-        .delete(boards)
-        .where(eq(boards.id, id))
-        .returning({ id: boards.id, slug: boards.slug })
-        .get();
+      const deleted = await typed(
+        db
+          .delete(boards)
+          .where(eq(boards.id, id))
+          .returning({ id: boards.id, slug: boards.slug })
+          .get(),
+      );
       if (deleted === undefined) {
         throw new HttpError(404, "board_not_found", `board not found: ${id}`);
       }

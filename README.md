@@ -234,6 +234,6 @@ Cloudflare Durable Object SQLite caps individual values at 8 MB (`boardwalk-cf` 
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md) — Monorepo workflow and contribution guidelines
 - [`ROADMAP.md`](./ROADMAP.md) — Release baseline and roadmap
 - [`docs/runners.md`](./docs/runners.md) — Pluggable runner architecture, security, and lifecycle design
-- [`docs/multi-board.md`](./docs/multi-board.md) — D1 board directory, Durable Object routing, idempotent creates, and delete order
+- [`docs/multi-board.md`](./docs/multi-board.md) — D1 board directory, Durable Object routing, idempotent creates, validation rules, error codes, and delete order
 - [`docs/RELEASING.md`](./docs/RELEASING.md) — Pre-release verification and npm provenance publishing runbook
 - [`LICENSE`](./LICENSE) — MPL-2.0

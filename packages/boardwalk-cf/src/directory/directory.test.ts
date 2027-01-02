@@ -167,6 +167,59 @@ describe("D1 BoardDirectory over drizzle-orm/d1", () => {
     }
   });
 
+  test("refuses metadata that is too deep or too large, or has unsafe or malformed keys, on create and update", async () => {
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      await applyDirectoryMigrations(d1);
+      const dir = createBoardDirectory(d1);
+      /** JSON text with this many levels, objects and arrays in turn. */
+      const nested = (levels: number): string => {
+        let json = "1";
+        for (let level = levels; level > 0; level -= 1) {
+          json = level % 2 === 1 ? `{"a":${json}}` : `[${json}]`;
+        }
+        return json;
+      };
+      const parse = (json: string) =>
+        JSON.parse(json) as Record<string, unknown>;
+
+      // Everything at its limit is accepted.
+      const widest = parse(nested(16));
+      widest["k".repeat(128)] = "constructor";
+      await dir.create({ slug: "alpha", metadata: widest });
+      expect((await dir.getBySlug("alpha"))?.metadata).toEqual(widest);
+
+      for (const [json, code] of [
+        [nested(17), "metadata_too_deep"],
+        // Deep enough to overflow the stack, in a body the Worker accepts.
+        [
+          `{"a":${"[".repeat(120_000)}${"]".repeat(120_000)}}`,
+          "metadata_too_deep",
+        ],
+        ['{"__proto__":{"admin":true}}', "unsafe_metadata_key"],
+        ['{"a":[{"constructor":1}]}', "unsafe_metadata_key"],
+        ['{"a":{"prototype":1}}', "unsafe_metadata_key"],
+        ['{"":1}', "invalid_metadata_key"],
+        ['{"a":{"b\\n":1}}', "invalid_metadata_key"],
+        [`{"${"k".repeat(129)}":1}`, "invalid_metadata_key"],
+        [`{"a":"${"x".repeat(64 * 1024)}"}`, "metadata_too_large"],
+      ] as const) {
+        const metadata = parse(json);
+        const refused = { status: 400, code };
+        await expect(
+          dir.create({ slug: "beta", metadata }),
+        ).rejects.toMatchObject(refused);
+        await expect(dir.update("alpha", { metadata })).rejects.toMatchObject(
+          refused,
+        );
+      }
+      expect((await dir.list()).boards).toHaveLength(1);
+      expect((await dir.getBySlug("alpha"))?.metadata).toEqual(widest);
+    } finally {
+      d1.close();
+    }
+  });
+
   test("updateById and deleteById touch only the row holding that id, never a board re-created under its slug", async () => {
     const d1 = new ShimD1Database(":memory:");
     try {

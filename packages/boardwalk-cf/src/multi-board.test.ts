@@ -331,6 +331,68 @@ describe("multi-board router (DO SQLite + thin D1 directory)", () => {
     }
   });
 
+  test("refuses reserved slugs and unsafe metadata over HTTP, and keeps serving a board that already has a reserved slug", async () => {
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      await applyDirectoryMigrations(d1);
+      await d1.exec(
+        "INSERT INTO boards (id, slug, title, created_at, updated_at) VALUES ('old-id', 'admin', 'Old', 't0', 't0')",
+      );
+      const cluster = createInProcessCluster();
+      const worker = createBoardWorker({ transportFor: cluster.transportFor });
+      const env: BoardWorkerEnv = {
+        BOARD: cluster.binding,
+        BOARDS_DB: d1,
+        BOARD_TOKEN: "multi-secret",
+        BOARD_URL: "https://boards.example",
+      };
+      const call = async (method: string, path: string, body?: string) => {
+        const response = await worker.fetch(
+          new Request(`https://boards.example${path}`, {
+            method,
+            headers: {
+              authorization: "Bearer multi-secret",
+              "content-type": "application/json",
+            },
+            ...(body !== undefined ? { body } : {}),
+          }),
+          env,
+        );
+        return { status: response.status, body: await response.json() };
+      };
+
+      for (const slug of ["admin", "boards", "inspect", "uploads"]) {
+        expect(
+          await call("POST", "/boards", JSON.stringify({ slug })),
+        ).toMatchObject({
+          status: 400,
+          body: { error: { code: "reserved_slug" } },
+        });
+      }
+      const unsafe = '"metadata":{"__proto__":{"admin":true}}';
+      for (const refused of [
+        await call("POST", "/boards", `{"slug":"alpha",${unsafe}}`),
+        await call("PATCH", "/boards/admin", `{${unsafe}}`),
+      ]) {
+        expect(refused).toMatchObject({
+          status: 400,
+          body: { error: { code: "unsafe_metadata_key" } },
+        });
+      }
+
+      expect((await call("GET", "/boards/admin/me")).status).toBe(200);
+      expect(
+        await call("PATCH", "/boards/admin", '{"title":"Renamed"}'),
+      ).toMatchObject({
+        status: 200,
+        body: { board: { id: "old-id", slug: "admin", title: "Renamed" } },
+      });
+      expect((await call("DELETE", "/boards/admin")).status).toBe(200);
+    } finally {
+      d1.close();
+    }
+  });
+
   test("creates, lists, updates, isolates, and deletes multiple boards via D1 directory", async () => {
     const d1 = new ShimD1Database(":memory:");
     try {
