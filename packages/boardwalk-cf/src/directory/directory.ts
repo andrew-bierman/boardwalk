@@ -1,7 +1,19 @@
 import { HttpError } from "@vercel/board";
 import { canonical } from "@vercel/board/schemas";
-import { and, asc, eq, gt, gte, lt } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gte,
+  isNotNull,
+  isNull,
+  lt,
+  sql,
+  type SQL,
+} from "drizzle-orm";
 import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
+import { decodeBase64url, encodeBase64url } from "../model/cursors.ts";
 import { sha256Hex } from "../storage/blob.ts";
 import { d1ErrorText, directoryError } from "./errors.ts";
 import {
@@ -59,14 +71,27 @@ export interface UpdateBoardInput {
   metadata?: Record<string, unknown>;
 }
 
+/** The field a listing is ordered by. Boards equal in it are ordered by slug. */
+export type BoardSort = "slug" | "createdAt" | "updatedAt";
+export type BoardSortOrder = "asc" | "desc";
+export type BoardStatusFilter = "active" | "archived" | "all";
+
 export interface ListBoardsOptions {
   prefix?: string;
+  /** Defaults to `"slug"`. */
+  sort?: BoardSort;
+  /** Defaults to `"asc"`. */
+  order?: BoardSortOrder;
+  /** Defaults to `"all"`. */
+  status?: BoardStatusFilter;
+  /** The `next` of the page before, from a listing with the same options; only `limit` may differ. */
   after?: string;
   limit?: number;
 }
 
 export interface ListBoardsResult {
   boards: BoardDirectoryEntry[];
+  /** An opaque cursor to pass as `after`, or null on the last page. */
   next: string | null;
 }
 
@@ -263,6 +288,82 @@ function clampListLimit(raw: number | undefined): number {
   return Math.min(raw, LIST_LIMIT_MAX);
 }
 
+const SORT_COLUMNS = {
+  slug: boards.slug,
+  createdAt: boards.createdAt,
+  updatedAt: boards.updatedAt,
+} as const satisfies Record<BoardSort, unknown>;
+const SORT_ORDERS = { asc, desc } as const satisfies Record<
+  BoardSortOrder,
+  unknown
+>;
+const STATUS_PREDICATES: Record<BoardStatusFilter, SQL | undefined> = {
+  active: isNull(boards.archivedAt),
+  archived: isNotNull(boards.archivedAt),
+  all: undefined,
+};
+
+/** Checks that a list option, which over HTTP is any string, names one of the choices. */
+function validateChoice<T extends string>(
+  name: string,
+  raw: T,
+  choices: Record<T, unknown>,
+): T {
+  if (!Object.hasOwn(choices, raw)) {
+    throw new HttpError(
+      400,
+      "invalid_request",
+      `${name} must be one of ${Object.keys(choices).join(", ")}`,
+    );
+  }
+  return raw;
+}
+
+/** The sort key and slug of the last board on a page: where the next page starts. */
+type ListBoundary = [key: string, slug: string];
+
+/**
+ * A list cursor carries the listing it came from, because its boundary means
+ * nothing in another one: resuming there would skip or repeat boards.
+ */
+function encodeListCursor(
+  listing: readonly string[],
+  boundary: ListBoundary,
+): string {
+  return encodeBase64url(JSON.stringify([...listing, ...boundary]));
+}
+
+function decodeListCursor(
+  raw: string,
+  listing: readonly string[],
+): ListBoundary {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(decodeBase64url(raw));
+  } catch {
+    decoded = undefined;
+  }
+  if (
+    !Array.isArray(decoded) ||
+    decoded.length !== listing.length + 2 ||
+    !decoded.every((part) => typeof part === "string")
+  ) {
+    throw new HttpError(
+      400,
+      "invalid_cursor",
+      "after must be the next value of an earlier page",
+    );
+  }
+  if (listing.some((part, index) => decoded[index] !== part)) {
+    throw new HttpError(
+      400,
+      "invalid_cursor",
+      "after came from a listing with a different sort, order, status, or prefix",
+    );
+  }
+  return decoded.slice(listing.length) as ListBoundary;
+}
+
 function isUniqueConstraintError(text: string): boolean {
   return (
     text.includes("UNIQUE constraint failed") ||
@@ -392,9 +493,26 @@ export function createBoardDirectory(
   return {
     async list(listOptions: ListBoardsOptions = {}): Promise<ListBoardsResult> {
       const limit = clampListLimit(listOptions.limit);
-      const predicates = [];
-      if (listOptions.prefix !== undefined && listOptions.prefix.length > 0) {
-        const prefix = listOptions.prefix;
+      const sort = validateChoice(
+        "sort",
+        listOptions.sort ?? "slug",
+        SORT_COLUMNS,
+      );
+      const order = validateChoice(
+        "order",
+        listOptions.order ?? "asc",
+        SORT_ORDERS,
+      );
+      const status = validateChoice(
+        "status",
+        listOptions.status ?? "all",
+        STATUS_PREDICATES,
+      );
+      const prefix = listOptions.prefix ?? "";
+      const listing = [sort, order, status, prefix];
+      const sortColumn = SORT_COLUMNS[sort];
+      const predicates = [STATUS_PREDICATES[status]];
+      if (prefix.length > 0) {
         predicates.push(gte(boards.slug, prefix));
         const upper = prefixUpperBound(prefix);
         if (upper !== null) {
@@ -402,20 +520,30 @@ export function createBoardDirectory(
         }
       }
       if (listOptions.after !== undefined && listOptions.after.length > 0) {
-        predicates.push(gt(boards.slug, listOptions.after));
+        const [key, slug] = decodeListCursor(listOptions.after, listing);
+        const beyond = sql.raw(order === "asc" ? ">" : "<");
+        predicates.push(
+          sql`(${sortColumn}, ${boards.slug}) ${beyond} (${key}, ${slug})`,
+        );
       }
       const query = db
         .select(ENTRY_COLUMNS)
         .from(boards)
-        .where(predicates.length > 0 ? and(...predicates) : undefined)
-        .orderBy(asc(boards.slug))
+        .where(and(...predicates))
+        .orderBy(
+          SORT_ORDERS[order](sortColumn),
+          SORT_ORDERS[order](boards.slug),
+        )
         .limit(limit + 1);
       const rows = await typed(query.all());
       const page = rows.slice(0, limit).map(normalizeEntry);
       const last = page[page.length - 1];
       return {
         boards: page,
-        next: rows.length > limit && last !== undefined ? last.slug : null,
+        next:
+          rows.length > limit && last !== undefined
+            ? encodeListCursor(listing, [last[sort], last.slug])
+            : null,
       };
     },
 
