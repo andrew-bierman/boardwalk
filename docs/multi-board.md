@@ -11,7 +11,7 @@ The `boards` table has one row per board:
 | Column                                | Holds                                                                       |
 | ------------------------------------- | --------------------------------------------------------------------------- |
 | `id`                                  | The board's immutable identity, a UUID made at creation                     |
-| `slug`                                | The unique name in the URL                                                  |
+| `slug`                                | The unique name in the URL, changed by renaming                             |
 | `title`, `metadata`                   | Display title and a JSON object, both changed by `PATCH /boards/:slug`      |
 | `created_at`, `updated_at`            | ISO timestamps                                                              |
 | `archived_at`                         | Reserved for archiving: null means active. Nothing sets it yet              |
@@ -24,6 +24,32 @@ The last three columns are storage only: the API does not return them.
 A request to `/boards/:slug/*` looks the slug up in D1 and goes to the Durable Object named by the row's `id`, never by its slug. The same `id` decides where the board's files go: the R2 key prefix is the Durable Object ID derived from it.
 
 Because both come from `id`, a board deleted and created again under the same slug is a new board, with a new Durable Object and a new R2 prefix. It sees nothing of the old one.
+
+## Reading and changing an entry
+
+| Request                         | Does                                                        |
+| ------------------------------- | ----------------------------------------------------------- |
+| `GET /boards/:slug/admin/entry` | Answers the entry, as `{ "board": { … } }`                  |
+| `PATCH /boards/:slug`           | Changes any of `slug`, `title`, and `metadata` in one write |
+
+Both need `manage` on that board, or the operator's `BOARD_TOKEN`. `GET /boards/:slug` is not the entry: it is the board's own public discovery document, which `vb` and other Board clients read.
+
+The `Content-Type` of a `PATCH` decides what happens to `metadata`:
+
+- **`application/merge-patch+json`** merges it, as [RFC 7396](https://www.rfc-editor.org/rfc/rfc7396) says. A null removes a key, objects merge key by key, and anything else, arrays included, replaces the old value. `"metadata": null` empties it. The title cannot be removed, so `"title": null` is refused.
+- **Anything else** replaces it whole, and nulls are stored as they are.
+
+The [validation rules](#validation) apply to the merged result, not only to the patch. Concurrent merge patches do not undo each other: each is written only over the metadata it was merged from, and merged again if that has changed. After 10 tries it answers `503 directory_busy`, having changed nothing.
+
+In code, `BoardDirectory.getBySlug()` reads an entry. `update()` and `updateById()` take `slug`, `title`, and either `metadata` to replace or `metadataPatch` to merge.
+
+### Renaming
+
+Sending a new `slug` renames the board. The `id` stays, so the board keeps its Durable Object and R2 prefix, and with them its messages, grants, and files.
+
+- A slug that another board has answers `409 board_exists`, and nothing in the request is applied.
+- The old slug answers `404` at once. There is no redirect, so update each `BOARD_URL`, webhook, and link that uses it. A direct upload URL handed out before the rename stops working too.
+- The old slug is free for another board to take.
 
 ## Idempotent creates
 
@@ -56,7 +82,7 @@ Send an `Idempotency-Key` header with `POST /boards` (or `idempotencyKey` to `Bo
 - Boards with the same timestamp are ordered by slug, in the same direction, so a page can end between them without losing or repeating one.
 - `next` is null on the last page. Otherwise it is an opaque cursor: send it back as `after` with the same `sort`, `order`, `status`, and `prefix`. `limit` may change.
 - A cursor that is malformed, or that came from a listing with other options, answers `400 invalid_cursor`. That includes a bare slug, which `after` used to take. An unknown `sort`, `order`, or `status`, or a bad `limit`, answers `400 invalid_request`.
-- Paging is not a snapshot. Updating a board while someone pages by `updatedAt` moves it, so that reader can miss it or see it twice. `slug` and `createdAt` do not change. `updatedAt` also has no index, so each page reads the whole table.
+- Paging is not a snapshot. Updating a board while someone pages by `updatedAt` moves it, so that reader can miss it or see it twice. Renaming one does the same to a reader paging by `slug`. `createdAt` does not change. `updatedAt` also has no index, so each page reads the whole table.
 - `active` and `archived` need migration `0001`; `all` works without it.
 
 The scheduled garbage collection pages through `all`, so archived boards are still cleaned up. The inspect board switcher shows the first 50 boards by slug, archived ones included.
@@ -70,13 +96,13 @@ The scheduled garbage collection pages through `all`, so archived boards are sti
 | `invalid_board`        | A slug that is not 1-63 lowercase letters, digits, or hyphens starting with a letter or digit                                    |
 | `invalid_board`        | A title that is not a string of 1-200 characters after trimming, or has control characters                                       |
 | `invalid_board`        | Metadata that is not a JSON object                                                                                               |
-| `reserved_slug`        | Creating a board named `admin`, `boards`, `inspect`, or `uploads`, the Worker's own paths                                        |
+| `reserved_slug`        | Creating a board named, or renaming one to, `admin`, `boards`, `inspect`, or `uploads`, the Worker's own paths                   |
 | `metadata_too_large`   | Metadata over 64 KiB as JSON                                                                                                     |
 | `metadata_too_deep`    | Objects and arrays nested more than 16 levels, counting the metadata object as the first                                         |
 | `invalid_metadata_key` | A key, at any level, that is empty, over 128 characters, or has control characters                                               |
 | `unsafe_metadata_key`  | The key `__proto__`, `constructor`, or `prototype` at any level, which could change an object's prototype in code that merges it |
 
-The rules apply to new values only. A board that already has a reserved slug, or metadata that breaks a rule, can still be read, routed to, retitled, and deleted.
+The rules apply to new values only, and a merge patch makes all of the metadata new. A board that already has a reserved slug, or metadata that breaks a rule, can still be read, routed to, retitled, and deleted.
 
 ## Database errors
 

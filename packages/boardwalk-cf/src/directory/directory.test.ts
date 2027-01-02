@@ -402,6 +402,138 @@ describe("D1 BoardDirectory over drizzle-orm/d1", () => {
     }
   });
 
+  test("a merge patch follows RFC 7396, and what it makes is validated", async () => {
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      await applyDirectoryMigrations(d1);
+      const dir = createBoardDirectory(d1);
+      const parse = (json: string) =>
+        JSON.parse(json) as Record<string, unknown>;
+      await dir.create({ slug: "alpha" });
+
+      // The cases of RFC 7396, appendix A, whose target and result are objects.
+      for (const [target, patch, result] of [
+        ['{"a":"b"}', '{"a":"c"}', '{"a":"c"}'],
+        ['{"a":"b"}', '{"b":"c"}', '{"a":"b","b":"c"}'],
+        ['{"a":"b"}', '{"a":null}', "{}"],
+        ['{"a":"b","b":"c"}', '{"a":null}', '{"b":"c"}'],
+        ['{"a":["b"]}', '{"a":"c"}', '{"a":"c"}'],
+        ['{"a":"c"}', '{"a":["b"]}', '{"a":["b"]}'],
+        ['{"a":{"b":"c"}}', '{"a":{"b":"d","c":null}}', '{"a":{"b":"d"}}'],
+        ['{"a":[{"b":"c"}]}', '{"a":[1]}', '{"a":[1]}'],
+        ['{"e":null}', '{"a":1}', '{"e":null,"a":1}'],
+        ["{}", '{"a":{"bb":{"ccc":null}}}', '{"a":{"bb":{}}}'],
+      ] as const) {
+        await dir.update("alpha", { metadata: parse(target) });
+        const merged = await dir.update("alpha", {
+          metadataPatch: parse(patch),
+        });
+        expect(merged.metadata).toEqual(parse(result));
+        expect(await dir.getBySlug("alpha")).toEqual(merged);
+      }
+
+      // Each half fits; together they do not.
+      const half = "x".repeat(40 * 1024);
+      const before = await dir.update("alpha", { metadata: { a: half } });
+      for (const [metadataPatch, code] of [
+        [{ b: half }, "metadata_too_large"],
+        [parse('{"__proto__":{"admin":true}}'), "unsafe_metadata_key"],
+        [parse('{"c":{"constructor":1}}'), "unsafe_metadata_key"],
+        [{ "": 1 }, "invalid_metadata_key"],
+        [
+          parse(`${'{"a":'.repeat(20_000)}1${"}".repeat(20_000)}`),
+          "metadata_too_deep",
+        ],
+        [[1] as unknown as Record<string, unknown>, "invalid_board"],
+      ] as const) {
+        await expect(
+          dir.update("alpha", { metadataPatch }),
+        ).rejects.toMatchObject({ status: 400, code });
+      }
+      await expect(
+        dir.update("alpha", { metadata: {}, metadataPatch: {} }),
+      ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+      await expect(
+        dir.update("nope", { metadataPatch: {} }),
+      ).rejects.toMatchObject({ status: 404, code: "board_not_found" });
+      expect(await dir.getBySlug("alpha")).toEqual(before);
+
+      // Metadata stored before the rules can be repaired by removing the bad key.
+      await d1.exec(
+        `UPDATE boards SET metadata = '{"__proto__": 1, "keep": 2}'`,
+      );
+      expect(
+        (
+          await dir.update("alpha", {
+            metadataPatch: parse('{"__proto__":null}'),
+          })
+        ).metadata,
+      ).toEqual({ keep: 2 });
+    } finally {
+      d1.close();
+    }
+  });
+
+  test("concurrent merge patches all land", async () => {
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      await applyDirectoryMigrations(d1);
+      const dir = createBoardDirectory(d1);
+      const { id } = await dir.create({ slug: "alpha" });
+      const keys = ["a", "b", "c", "d", "e"];
+      await Promise.all(
+        keys.map((key) => dir.updateById(id, { metadataPatch: { [key]: 1 } })),
+      );
+      const metadata = (await dir.getBySlug("alpha"))?.metadata ?? {};
+      expect(Object.keys(metadata).sort()).toEqual(keys);
+    } finally {
+      d1.close();
+    }
+  });
+
+  test("a rename keeps the id, frees the old slug, and refuses a taken, reserved, or malformed one", async () => {
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      await applyDirectoryMigrations(d1);
+      const dir = createBoardDirectory(d1);
+      const alpha = await dir.create({ slug: "alpha", metadata: { a: 1 } });
+      await dir.create({ slug: "beta" });
+
+      for (const [slug, status, code] of [
+        ["beta", 409, "board_exists"],
+        ["admin", 400, "reserved_slug"],
+        ["Not A Slug", 400, "invalid_board"],
+      ] as const) {
+        // With a merge patch too, which writes along another path.
+        for (const metadataPatch of [undefined, { a: 2 }]) {
+          await expect(
+            dir.update("alpha", { slug, title: "Lost", metadataPatch }),
+          ).rejects.toMatchObject({ status, code });
+        }
+      }
+      expect(await dir.getBySlug("alpha")).toEqual(alpha);
+
+      // Its own slug is not taken.
+      await dir.update("alpha", { slug: "alpha" });
+      const renamed = await dir.update("alpha", {
+        slug: "gamma",
+        metadataPatch: { b: 2 },
+      });
+      expect(renamed).toMatchObject({
+        id: alpha.id,
+        slug: "gamma",
+        title: "alpha",
+        metadata: { a: 1, b: 2 },
+        createdAt: alpha.createdAt,
+      });
+      expect(await dir.getBySlug("gamma")).toEqual(renamed);
+      expect(await dir.getBySlug("alpha")).toBe(null);
+      expect((await dir.create({ slug: "alpha" })).id).not.toBe(alpha.id);
+    } finally {
+      d1.close();
+    }
+  });
+
   test("a create repeated with its idempotency key returns the original board, and another payload is a conflict", async () => {
     const d1 = new ShimD1Database(":memory:");
     try {

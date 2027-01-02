@@ -31,7 +31,8 @@ When `BOARDS_DB` (D1) is bound, every board slug gets its own isolated Durable O
 
 - `GET /boards` — list boards (`?prefix=`, `?sort=slug|createdAt|updatedAt`, `?order=asc|desc`, `?status=active|archived|all`, `?limit=`). For the next page, repeat the query with `?after=` set to the `next` it returned.
 - `POST /boards` — create a board (`{"slug": "eng", "title": "Engineering", "metadata": {}}`). Send an `Idempotency-Key` header to make retries safe.
-- `PATCH /boards/:slug` — update `title` or `metadata`.
+- `GET /boards/:slug/admin/entry` — read one board's directory entry.
+- `PATCH /boards/:slug` — update `title` or `metadata`, or rename with `slug` (data and files stay; the old slug becomes `404`). JSON replaces `metadata`; `Content-Type: application/merge-patch+json` merges it, and null removes a key.
 - `DELETE /boards/:slug` — remove the directory entry and best-effort purge its R2 prefix and Durable Object storage.
 
 All `/boards` management routes require authentication. `GET /boards/:slug` discovery is public; every other `/boards/:slug/*` route authenticates before touching D1.

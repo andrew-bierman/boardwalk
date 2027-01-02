@@ -15,6 +15,7 @@ const READS = [
   "GET /boards/alpha",
   "GET /boards/alpha/messages",
   "PUT /boards/alpha/uploads/ticket",
+  "GET /boards/alpha/admin/entry",
   "GET /boards/alpha/admin/health",
   "GET /boards/alpha/inspect",
 ];

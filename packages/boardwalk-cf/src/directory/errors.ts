@@ -28,6 +28,15 @@ export function d1ErrorText(error: unknown): string {
   return parts.join(" ");
 }
 
+export function directoryBusy(): HttpError {
+  return new HttpError(
+    503,
+    "directory_busy",
+    "the board directory's database is busy, try again shortly",
+    { retryAfter: RETRY_AFTER_SECONDS },
+  );
+}
+
 /**
  * Each failure the directory names, by the text that tells it apart. Constraints go
  * first because a trigger words its own message. The D1 messages are the ones listed at
@@ -84,13 +93,7 @@ const FAILURES: ReadonlyArray<readonly [RegExp, () => HttpError]> = [
   ],
   [
     /SQLITE_BUSY|SQLITE_LOCKED|database (?:table )?is locked|D1 DB is overloaded|object to be reset|D1 DB reset because|and was reset|Network connection lost|Replica disconnected from primary|Cannot resolve D1 DB due to transient issue/i,
-    () =>
-      new HttpError(
-        503,
-        "directory_busy",
-        "the board directory's database is busy, try again shortly",
-        { retryAfter: RETRY_AFTER_SECONDS },
-      ),
+    directoryBusy,
   ],
 ];
 
