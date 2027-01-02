@@ -22,6 +22,7 @@ import {
   type CloudflareSandboxExecOptions,
   type CloudflareSandboxInstance,
   type CloudflareSandboxNamespace,
+  MAX_CACHED_TERMINAL_STATUSES,
 } from "./runners/sandbox.ts";
 import type { RunnerJob } from "./runners/types.ts";
 import { createInProcessCluster } from "./test-helpers.ts";
@@ -933,7 +934,7 @@ describe("CloudflareSandboxRunner (@cloudflare/sandbox binding integration)", ()
           async readFile(path: string) {
             const content = writtenFiles.get(`${name}:${path}`);
             if (content === undefined) throw new Error("ENOENT");
-            return content;
+            return { content };
           },
           async exec(command: string, options?: CloudflareSandboxExecOptions) {
             execCalls.push({ command, options });
@@ -1029,7 +1030,7 @@ describe("CloudflareSandboxRunner stop", () => {
           async readFile(path) {
             const content = files.get(path);
             if (content === undefined) throw new Error("ENOENT");
-            return content;
+            return { content };
           },
           async exec() {
             await execGate;
@@ -1638,7 +1639,7 @@ describe("CloudflareSandboxRunner hardening", () => {
         async readFile(path) {
           const content = files.get(path);
           if (content === undefined) throw new Error("ENOENT");
-          return content;
+          return { content };
         },
         async exec() {
           return {
@@ -1788,7 +1789,7 @@ describe("CloudflareSandboxRunner hardening", () => {
         async readFile(path) {
           const content = files.get(path);
           if (content === undefined) throw new Error("ENOENT");
-          return content;
+          return { content };
         },
         async exec() {
           return { stdout: "ok", stderr: "", exitCode: 0 };
@@ -1886,7 +1887,7 @@ describe("CloudflareSandboxRunner hardening", () => {
         async readFile(path) {
           const content = files.get(path);
           if (content === undefined) throw new Error("ENOENT");
-          return content;
+          return { content };
         },
         async exec() {
           return { stdout: "", stderr: "boom", exitCode: 1 };
@@ -1920,6 +1921,39 @@ describe("CloudflareSandboxRunner hardening", () => {
       renewed: false,
       status: "failed",
     });
+  });
+
+  test("the terminal-status cache drops the oldest run once it is full", async () => {
+    const namespace: CloudflareSandboxNamespace = {
+      idFromName: (name) => name,
+      get: (): CloudflareSandboxInstance => ({
+        async writeFile() {},
+        async exec() {
+          return { stdout: "", stderr: "", exitCode: 0 };
+        },
+        async destroy() {},
+      }),
+    };
+    const newRunner = () =>
+      new CloudflareSandboxRunner({
+        namespace,
+        boardUrl: "https://board.example",
+      });
+    const statusOf = async (runId: string) =>
+      (await newRunner().status(runId)).status;
+
+    for (let i = 0; i < MAX_CACHED_TERMINAL_STATUSES; i += 1) {
+      await newRunner().stop(`run-${i}`);
+    }
+    expect(await statusOf("run-0")).toBe("stopped");
+
+    // Recording run-0 again makes run-1 the oldest.
+    await newRunner().stop("run-0");
+    await newRunner().stop("run-new");
+    expect(await statusOf("run-1")).toBe("unknown");
+    expect(await statusOf("run-0")).toBe("stopped");
+    expect(await statusOf("run-2")).toBe("stopped");
+    expect(await statusOf("run-new")).toBe("stopped");
   });
 
   test("re-dispatching a job id clears the destroyed-run latch so the next container is destroyed too", async () => {

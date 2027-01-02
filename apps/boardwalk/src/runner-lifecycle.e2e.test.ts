@@ -758,7 +758,7 @@ describe("Worker-side runners", () => {
         writeFile: async (path, content) => {
           files.set(path, content);
         },
-        readFile: async (path) => files.get(path) ?? "",
+        readFile: async (path) => ({ content: files.get(path) ?? "" }),
         destroy: async () => {},
       }),
     };

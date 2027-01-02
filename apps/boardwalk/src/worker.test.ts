@@ -418,7 +418,7 @@ describe("apps/boardwalk flagship Worker (/swarm, /factory, /webhooks, /inspect,
           async readFile(path: string) {
             if (path.endsWith("status.json")) {
               const stored = sandboxStatuses.get(name);
-              if (stored !== undefined) return stored;
+              if (stored !== undefined) return { content: stored };
             }
             throw new Error("ENOENT");
           },

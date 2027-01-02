@@ -34,6 +34,8 @@ import {
 
 export const DEFAULT_SANDBOX_MAX_OUTPUT_BYTES = 65_536;
 export const DEFAULT_SANDBOX_DETAIL_BYTES = 500;
+/** Failed or stopped runs remembered per namespace binding; the oldest is dropped first. */
+export const MAX_CACHED_TERMINAL_STATUSES = 500;
 const OUTPUT_TRUNCATED_MARKER = "\n[output truncated]";
 const DETAIL_TRUNCATED_SUFFIX = "...";
 
@@ -50,6 +52,11 @@ export interface CloudflareSandboxExecResult {
   success?: boolean;
 }
 
+/** The part of the `@cloudflare/sandbox` `readFile()` result this runner uses. */
+export interface CloudflareSandboxReadFileResult {
+  content: string;
+}
+
 export interface CloudflareSandboxInstance {
   exec(
     command: string,
@@ -57,7 +64,7 @@ export interface CloudflareSandboxInstance {
   ): Promise<CloudflareSandboxExecResult>;
   writeFile(path: string, content: string): Promise<void>;
   /** Optional file read used to recover durable status across Worker isolates. */
-  readFile?(path: string): Promise<string>;
+  readFile?(path: string): Promise<CloudflareSandboxReadFileResult>;
   destroy(): Promise<void>;
 }
 
@@ -205,10 +212,16 @@ function rememberTerminalStatus(
     entries = new Map<string, CachedTerminalStatus>();
     terminalStatusByNamespace.set(namespace, entries);
   }
+  // Re-inserting moves the run to the end, so map order is oldest first.
+  entries.delete(runId);
   entries.set(runId, {
     status,
     ...(detail ? { detail } : {}),
   });
+  if (entries.size > MAX_CACHED_TERMINAL_STATUSES) {
+    const oldest = entries.keys().next();
+    if (!oldest.done) entries.delete(oldest.value);
+  }
 }
 
 function readCachedTerminalStatus(
@@ -875,8 +888,8 @@ export class CloudflareSandboxRunner implements Runner {
     const sandbox = this.namespace.get(this.namespace.idFromName(runId));
     if (typeof sandbox.readFile === "function") {
       try {
-        const raw = await sandbox.readFile(this.statusPath());
-        const parsed = parsePersistedStatus(raw);
+        const file = await sandbox.readFile(this.statusPath());
+        const parsed = parsePersistedStatus(file.content);
         if (parsed) {
           const detail = parsed.detail
             ? truncateUtf8Bytes(
@@ -986,8 +999,8 @@ export class CloudflareSandboxRunner implements Runner {
     const sandbox = this.namespace.get(this.namespace.idFromName(runId));
     if (typeof sandbox.readFile === "function") {
       try {
-        const raw = await sandbox.readFile(this.statusPath());
-        const parsed = parsePersistedStatus(raw);
+        const file = await sandbox.readFile(this.statusPath());
+        const parsed = parsePersistedStatus(file.content);
         if (parsed) {
           const detail = parsed.detail
             ? truncateUtf8Bytes(
