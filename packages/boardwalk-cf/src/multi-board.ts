@@ -239,7 +239,15 @@ function jsonError(error: unknown): Response {
           ...(error.hint !== undefined ? { hint: error.hint } : {}),
         },
       },
-      { status: error.status, headers: ADMIN_SECURITY_HEADERS },
+      {
+        status: error.status,
+        headers: {
+          ...ADMIN_SECURITY_HEADERS,
+          ...(error.retryAfter !== undefined
+            ? { "retry-after": String(error.retryAfter) }
+            : {}),
+        },
+      },
     );
   }
   return Response.json(

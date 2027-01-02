@@ -40,6 +40,40 @@ Send an `Idempotency-Key` header with `POST /boards` (or `idempotencyKey` to `Bo
 - A unique index on the key settles concurrent retries: one insert wins, and the others return its board.
 - The key lives in the board's row. Deleting the board frees it, so a retry that arrives after the delete creates a new board.
 
+## Validation
+
+`POST /boards` and `PATCH /boards/:slug` check what they are sent before writing anything. Each refusal is a `400`:
+
+| Code                   | Refused                                                                                                                          |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `invalid_board`        | A slug that is not 1-63 lowercase letters, digits, or hyphens starting with a letter or digit                                    |
+| `invalid_board`        | A title that is not a string of 1-200 characters after trimming, or has control characters                                       |
+| `invalid_board`        | Metadata that is not a JSON object                                                                                               |
+| `reserved_slug`        | Creating a board named `admin`, `boards`, `inspect`, or `uploads`, the Worker's own paths                                        |
+| `metadata_too_large`   | Metadata over 64 KiB as JSON                                                                                                     |
+| `metadata_too_deep`    | Objects and arrays nested more than 16 levels, counting the metadata object as the first                                         |
+| `invalid_metadata_key` | A key, at any level, that is empty, over 128 characters, or has control characters                                               |
+| `unsafe_metadata_key`  | The key `__proto__`, `constructor`, or `prototype` at any level, which could change an object's prototype in code that merges it |
+
+The rules apply to new values only. A board that already has a reserved slug, or metadata that breaks a rule, can still be read, routed to, retitled, and deleted.
+
+## Database errors
+
+When D1 fails, every `/boards` route, and every `BoardDirectory` method, answers with one of these:
+
+| Status | Code                     | Means                                                                                                       |
+| ------ | ------------------------ | ----------------------------------------------------------------------------------------------------------- |
+| `409`  | `directory_conflict`     | A constraint other than the unique slug or idempotency key refused the write, such as one you added         |
+| `503`  | `directory_not_migrated` | The table or a column is missing: [apply the migrations](#migrations)                                       |
+| `503`  | `directory_busy`         | The database is locked, overloaded, restarting, or unreachable. `Retry-After` says how many seconds to wait |
+| `507`  | `directory_full`         | The database or the account is at its D1 storage limit. Existing boards still work                          |
+| `503`  | `directory_read_only`    | The database is not accepting writes                                                                        |
+| `500`  | `directory_corrupt`      | The database file is damaged: restore it with D1 Time Travel                                                |
+
+- Any other D1 failure is `500 internal`.
+- A write that answered `directory_busy` may still have been applied, because the connection can drop after D1 commits. Retry a create with its `Idempotency-Key`.
+- In code, these are `HttpError`s, and `retryAfter` holds the wait.
+
 ## Delete order
 
 `DELETE /boards/:slug` removes the board in this order:
@@ -59,6 +93,6 @@ If step 1 or 2 fails, the answer is `502 board_purge_failed` and the row stays, 
 
 The files are in `apps/boardwalk/migrations/` and `templates/worker/migrations/`, and `directory/schema.ts` holds the same SQL. A test keeps the three in step.
 
-Production Workers apply them with `wrangler d1 migrations apply BOARDS_DB --remote`. When upgrading `boardwalk-cf` in a Worker made from the template, copy `0001` into its `migrations/` and apply it before deploying: until then existing boards keep working, but creating one fails.
+Production Workers apply them with `wrangler d1 migrations apply BOARDS_DB --remote`. When upgrading `boardwalk-cf` in a Worker made from the template, copy `0001` into its `migrations/` and apply it before deploying: until then existing boards keep working, but creating one answers `503 directory_not_migrated`.
 
 `applyDirectoryMigrations()` does the same for tests and programmatic bootstrap. It can be run again, and on a database already at `0000`. It does not record anything in Wrangler's `d1_migrations` table, and SQLite cannot skip a column that already exists, so Wrangler fails on `0001` after it. Use one or the other for a given database; to move one to Wrangler, run `wrangler d1 migrations list BOARDS_DB --remote`, which creates that table, then insert the name `0001_boards_lifecycle_and_idempotency.sql` into it before applying.
