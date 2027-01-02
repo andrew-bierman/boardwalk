@@ -63,7 +63,7 @@ bunx wrangler secret put BOARD_TOKEN
 # bunx wrangler secret put CF_ACCESS_AUD
 ```
 
-`bun run cf:deploy` runs `bun run cf:build` first, then `wrangler d1 migrations apply BOARDS_DB --remote` and `wrangler deploy` from `apps/boardwalk`. The migration uses `CREATE TABLE IF NOT EXISTS`, so re-applying it to a database whose tables already exist is safe.
+`bun run cf:deploy` runs `bun run cf:build` first, then `wrangler d1 migrations apply BOARDS_DB --remote` and `wrangler deploy` from `apps/boardwalk`. Wrangler records the migrations it has applied and runs only the new ones. [`docs/multi-board.md`](./docs/multi-board.md#migrations) explains what to do with a database `applyDirectoryMigrations()` created.
 
 Point `vb` at the root board or any D1-managed tenant. `vb` is the bin of `@vercel/board`, so run it from a directory where `@vercel/board` is installed (this repo's root, `apps/boardwalk`, or a template after `bun install`) — or install it yourself first (`bun add @vercel/board`):
 
@@ -234,5 +234,6 @@ Cloudflare Durable Object SQLite caps individual values at 8 MB (`boardwalk-cf` 
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md) — Monorepo workflow and contribution guidelines
 - [`ROADMAP.md`](./ROADMAP.md) — Release baseline and roadmap
 - [`docs/runners.md`](./docs/runners.md) — Pluggable runner architecture, security, and lifecycle design
+- [`docs/multi-board.md`](./docs/multi-board.md) — D1 board directory, Durable Object routing, idempotent creates, and delete order
 - [`docs/RELEASING.md`](./docs/RELEASING.md) — Pre-release verification and npm provenance publishing runbook
 - [`LICENSE`](./LICENSE) — MPL-2.0

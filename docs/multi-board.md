@@ -1,0 +1,64 @@
+# Multi-board directory: architecture
+
+One Worker can serve many boards. A thin D1 database (`BOARDS_DB`) says which boards exist; each board's messages, tasks, grants, and events live in its own SQLite Durable Object. Without `BOARDS_DB` the Worker serves a single board at `/`, and `/boards` answers `501 directory_not_configured`.
+
+The directory is in `packages/boardwalk-cf/src/directory/`, and the routes over it are in `packages/boardwalk-cf/src/multi-board.ts`.
+
+## The directory
+
+The `boards` table has one row per board:
+
+| Column                                | Holds                                                                       |
+| ------------------------------------- | --------------------------------------------------------------------------- |
+| `id`                                  | The board's immutable identity, a UUID made at creation                     |
+| `slug`                                | The unique name in the URL                                                  |
+| `title`, `metadata`                   | Display title and a JSON object, both changed by `PATCH /boards/:slug`      |
+| `created_at`, `updated_at`            | ISO timestamps                                                              |
+| `archived_at`                         | Reserved for archiving: null means active. Nothing sets or reads it yet     |
+| `idempotency_key`, `idempotency_hash` | The key a create was sent with and the SHA-256 of its payload, null if none |
+
+The last three columns are storage only: the API does not return them.
+
+## Routing to a Durable Object
+
+A request to `/boards/:slug/*` looks the slug up in D1 and goes to the Durable Object named by the row's `id`, never by its slug. The same `id` decides where the board's files go: the R2 key prefix is the Durable Object ID derived from it.
+
+Because both come from `id`, a board deleted and created again under the same slug is a new board, with a new Durable Object and a new R2 prefix. It sees nothing of the old one.
+
+## Idempotent creates
+
+Send an `Idempotency-Key` header with `POST /boards` (or `idempotencyKey` to `BoardDirectory.create()`) to make a create safe to retry. A key is 1-255 printable ASCII characters without spaces; anything else answers `400 invalid_idempotency_key`.
+
+| Request                               | Answer                                      |
+| ------------------------------------- | ------------------------------------------- |
+| Same key, same payload                | `201` with the original board, as it is now |
+| Same key, different payload           | `409 idempotency_conflict`                  |
+| New key or no key, slug already taken | `409 board_exists`                          |
+
+- The payload is the validated slug, title, and metadata. The order of metadata keys does not matter, and leaving the title out is the same as sending the slug as the title.
+- Keys are shared by everyone who can create boards in the directory, so use a random value such as a UUID.
+- A unique index on the key settles concurrent retries: one insert wins, and the others return its board.
+- The key lives in the board's row. Deleting the board frees it, so a retry that arrives after the delete creates a new board.
+
+## Delete order
+
+`DELETE /boards/:slug` removes the board in this order:
+
+1. **R2 files** under the board's prefix. Sweeping them can be repeated safely.
+2. **Durable Object storage**, including its alarm.
+3. **The directory row**, by `id`, so a board created under the same slug in the meantime is never the one removed.
+
+If step 1 or 2 fails, the answer is `502 board_purge_failed` and the row stays, so the board can still be reached and the delete retried. After step 3 the Worker repeats steps 1 and 2 once, best effort, to clear anything written by a request that raced the delete.
+
+## Migrations
+
+| File                                        | Adds                                           |
+| ------------------------------------------- | ---------------------------------------------- |
+| `0000_create_boards_directory.sql`          | The `boards` table and its creation-time index |
+| `0001_boards_lifecycle_and_idempotency.sql` | The archive and idempotency columns            |
+
+The files are in `apps/boardwalk/migrations/` and `templates/worker/migrations/`, and `directory/schema.ts` holds the same SQL. A test keeps the three in step.
+
+Production Workers apply them with `wrangler d1 migrations apply BOARDS_DB --remote`. When upgrading `boardwalk-cf` in a Worker made from the template, copy `0001` into its `migrations/` and apply it before deploying: until then existing boards keep working, but creating one fails.
+
+`applyDirectoryMigrations()` does the same for tests and programmatic bootstrap. It can be run again, and on a database already at `0000`. It does not record anything in Wrangler's `d1_migrations` table, and SQLite cannot skip a column that already exists, so Wrangler fails on `0001` after it. Use one or the other for a given database; to move one to Wrangler, run `wrangler d1 migrations list BOARDS_DB --remote`, which creates that table, then insert the name `0001_boards_lifecycle_and_idempotency.sql` into it before applying.

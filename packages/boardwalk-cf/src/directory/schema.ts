@@ -1,9 +1,10 @@
-import { index, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 /**
  * Thin Cloudflare D1 board directory table: tracks each board's immutable DO
  * identity (`id`), URL slug (`slug`), display title, arbitrary JSON metadata,
- * and timestamps. All live board state (messages, tasks, leases, events, sync)
+ * and timestamps, plus when it was archived (null while active) and the
+ * idempotency key and payload hash it was created with, if any. All live board state (messages, tasks, leases, events, sync)
  * remains isolated inside each board's own SQLite Durable Object.
  */
 export const boards = sqliteTable(
@@ -17,8 +18,14 @@ export const boards = sqliteTable(
       .notNull(),
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),
+    archivedAt: text("archived_at"),
+    idempotencyKey: text("idempotency_key"),
+    idempotencyHash: text("idempotency_hash"),
   },
-  (table) => [index("boards_created_at_idx").on(table.createdAt, table.slug)],
+  (table) => [
+    index("boards_created_at_idx").on(table.createdAt, table.slug),
+    uniqueIndex("boards_idempotency_key_idx").on(table.idempotencyKey),
+  ],
 );
 
 export const directorySchema = { boards };
@@ -40,4 +47,16 @@ export const DIRECTORY_MIGRATION_SQL: readonly string[] = [
     updated_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS boards_created_at_idx ON boards (created_at, slug)`,
+];
+
+/**
+ * SQL DDL matching `templates/worker/migrations/0001_boards_lifecycle_and_idempotency.sql`.
+ * SQLite has no `ADD COLUMN IF NOT EXISTS`, so unlike `DIRECTORY_MIGRATION_SQL` these
+ * statements fail when run twice; `applyDirectoryMigrations()` handles that.
+ */
+export const DIRECTORY_LIFECYCLE_MIGRATION_SQL: readonly string[] = [
+  `ALTER TABLE boards ADD COLUMN archived_at TEXT`,
+  `ALTER TABLE boards ADD COLUMN idempotency_key TEXT`,
+  `ALTER TABLE boards ADD COLUMN idempotency_hash TEXT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS boards_idempotency_key_idx ON boards (idempotency_key)`,
 ];
