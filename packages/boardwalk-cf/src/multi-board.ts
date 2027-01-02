@@ -16,6 +16,7 @@ import {
   type BoardDirectoryEntry,
   type CreateBoardInput,
   type D1DatabaseLike,
+  type ListBoardsOptions,
   type UpdateBoardInput,
 } from "./directory/directory.ts";
 import {
@@ -960,8 +961,8 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         });
         try {
           if (request.method === "GET") {
-            const prefix = parsed.searchParams.get("prefix") ?? undefined;
-            const after = parsed.searchParams.get("after") ?? undefined;
+            const param = (name: string): string | undefined =>
+              parsed.searchParams.get(name) ?? undefined;
             const rawLimit = parsed.searchParams.get("limit");
             const limit =
               rawLimit === null
@@ -969,7 +970,14 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
                 : /^\d+$/.test(rawLimit)
                   ? Number(rawLimit)
                   : Number.NaN;
-            const page = await directory.list({ prefix, after, limit });
+            const page = await directory.list({
+              prefix: param("prefix"),
+              sort: param("sort") as ListBoardsOptions["sort"],
+              order: param("order") as ListBoardsOptions["order"],
+              status: param("status") as ListBoardsOptions["status"],
+              after: param("after"),
+              limit,
+            });
             return Response.json({
               boards: page.boards.map((entry) => withBoardUrl(entry, baseUrl)),
               next: page.next,
@@ -1421,7 +1429,12 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
           const directory = createBoardDirectory(env.BOARDS_DB);
           let after: string | undefined;
           for (;;) {
-            const page = await directory.list({ limit: 100, after });
+            const page = await directory.list({
+              // An archived board still has rows and files to expire.
+              status: "all",
+              limit: 100,
+              after,
+            });
             for (const entry of page.boards) {
               boardNames.add(entry.id);
             }

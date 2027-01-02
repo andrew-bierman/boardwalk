@@ -25,7 +25,7 @@ export function decodeMessageCursor(raw: string): CursorResult<string> {
   return MESSAGE_ID_PATTERN.test(raw) ? { ok: true, value: raw } : invalid;
 }
 
-function encodeBase64url(text: string): string {
+export function encodeBase64url(text: string): string {
   const bytes = new TextEncoder().encode(text);
   let binary = "";
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -35,7 +35,7 @@ function encodeBase64url(text: string): string {
     .replace(/=+$/, "");
 }
 
-function decodeBase64url(raw: string): string {
+export function decodeBase64url(raw: string): string {
   let base64 = raw.replace(/-/g, "+").replace(/_/g, "/");
   while (base64.length % 4 !== 0) base64 += "=";
   const binary = atob(base64);

@@ -14,7 +14,7 @@ The `boards` table has one row per board:
 | `slug`                                | The unique name in the URL                                                  |
 | `title`, `metadata`                   | Display title and a JSON object, both changed by `PATCH /boards/:slug`      |
 | `created_at`, `updated_at`            | ISO timestamps                                                              |
-| `archived_at`                         | Reserved for archiving: null means active. Nothing sets or reads it yet     |
+| `archived_at`                         | Reserved for archiving: null means active. Nothing sets it yet              |
 | `idempotency_key`, `idempotency_hash` | The key a create was sent with and the SHA-256 of its payload, null if none |
 
 The last three columns are storage only: the API does not return them.
@@ -39,6 +39,27 @@ Send an `Idempotency-Key` header with `POST /boards` (or `idempotencyKey` to `Bo
 - Keys are shared by everyone who can create boards in the directory, so use a random value such as a UUID.
 - A unique index on the key settles concurrent retries: one insert wins, and the others return its board.
 - The key lives in the board's row. Deleting the board frees it, so a retry that arrives after the delete creates a new board.
+
+## Listing boards
+
+`GET /boards` and `BoardDirectory.list()` take the same options:
+
+| Option   | Values                                               | Default |
+| -------- | ---------------------------------------------------- | ------- |
+| `sort`   | `slug`, `createdAt`, `updatedAt`                     | `slug`  |
+| `order`  | `asc`, `desc`                                        | `asc`   |
+| `status` | `active`, `archived`, `all`                          | `all`   |
+| `prefix` | The start of the slug                                | none    |
+| `limit`  | Boards per page, at least 1; above 500 counts as 500 | `100`   |
+| `after`  | The `next` of the page before                        | none    |
+
+- Boards with the same timestamp are ordered by slug, in the same direction, so a page can end between them without losing or repeating one.
+- `next` is null on the last page. Otherwise it is an opaque cursor: send it back as `after` with the same `sort`, `order`, `status`, and `prefix`. `limit` may change.
+- A cursor that is malformed, or that came from a listing with other options, answers `400 invalid_cursor`. That includes a bare slug, which `after` used to take. An unknown `sort`, `order`, or `status`, or a bad `limit`, answers `400 invalid_request`.
+- Paging is not a snapshot. Updating a board while someone pages by `updatedAt` moves it, so that reader can miss it or see it twice. `slug` and `createdAt` do not change. `updatedAt` also has no index, so each page reads the whole table.
+- `active` and `archived` need migration `0001`; `all` works without it.
+
+The scheduled garbage collection pages through `all`, so archived boards are still cleaned up. The inspect board switcher shows the first 50 boards by slug, archived ones included.
 
 ## Validation
 

@@ -4,7 +4,11 @@ import { resolve } from "node:path";
 import { HttpError } from "@vercel/board";
 import { getTableColumns } from "drizzle-orm";
 import { ShimD1Database } from "../storage/d1-shim.ts";
-import { applyDirectoryMigrations, createBoardDirectory } from "./directory.ts";
+import {
+  applyDirectoryMigrations,
+  createBoardDirectory,
+  type ListBoardsOptions,
+} from "./directory.ts";
 import {
   boards,
   DIRECTORY_LIFECYCLE_MIGRATION_SQL,
@@ -57,7 +61,7 @@ describe("D1 BoardDirectory over drizzle-orm/d1", () => {
       // List ordering + pagination + prefix
       const page1 = await dir.list({ limit: 2 });
       expect(page1.boards.map((b) => b.slug)).toEqual(["alpha", "alpha-ops"]);
-      expect(page1.next).toBe("alpha-ops");
+      expect(page1.next).not.toBeNull();
 
       const page2 = await dir.list({ after: page1.next!, limit: 2 });
       expect(page2.boards.map((b) => b.slug)).toEqual(["beta"]);
@@ -97,6 +101,145 @@ describe("D1 BoardDirectory over drizzle-orm/d1", () => {
 
       const recreated = await dir.create({ slug: "beta", title: "Beta v2" });
       expect(recreated.id).not.toBe(beta.id);
+    } finally {
+      d1.close();
+    }
+  });
+
+  /** Boards in which every timestamp is shared by several, in both states. */
+  async function seedTiedBoards(d1: ShimD1Database) {
+    await applyDirectoryMigrations(d1);
+    const rows = Array.from({ length: 12 }, (_, i) => ({
+      slug: `${i % 2 === 0 ? "a" : "b"}-${(i * 5) % 12}`,
+      createdAt: `t${i % 3}`,
+      updatedAt: `t${i % 4 === 0 ? 1 : 0}`,
+      archivedAt: i % 5 < 2 ? "t9" : null,
+    }));
+    for (const row of rows) {
+      await d1
+        .prepare(
+          "INSERT INTO boards (id, slug, title, created_at, updated_at, archived_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(
+          `id-${row.slug}`,
+          row.slug,
+          row.slug,
+          row.createdAt,
+          row.updatedAt,
+          row.archivedAt,
+        )
+        .run();
+    }
+    return rows;
+  }
+
+  test("paging any sort, order, status, and prefix returns each matching board once, in order, across ties", async () => {
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      const rows = await seedTiedBoards(d1);
+      const dir = createBoardDirectory(d1);
+      for (const sort of ["slug", "createdAt", "updatedAt"] as const) {
+        for (const order of ["asc", "desc"] as const) {
+          for (const status of ["active", "archived", "all"] as const) {
+            for (const prefix of [undefined, "b-"]) {
+              const expected = rows
+                .filter(
+                  (row) =>
+                    (status === "all" ||
+                      (row.archivedAt !== null) === (status === "archived")) &&
+                    row.slug.startsWith(prefix ?? ""),
+                )
+                .map((row) => [row[sort], row.slug].join(" "))
+                .sort();
+              if (order === "desc") expected.reverse();
+              expect(expected.length).toBeGreaterThan(1);
+              for (const limit of [1, 2, 5, expected.length]) {
+                const seen: string[] = [];
+                let after: string | undefined;
+                let pages = 0;
+                do {
+                  const page = await dir.list({
+                    sort,
+                    order,
+                    status,
+                    prefix,
+                    limit,
+                    after,
+                  });
+                  seen.push(
+                    ...page.boards.map((b) => [b[sort], b.slug].join(" ")),
+                  );
+                  after = page.next ?? undefined;
+                  pages += 1;
+                } while (after !== undefined && pages <= rows.length);
+                expect(seen).toEqual(expected);
+                expect(pages).toBe(Math.ceil(expected.length / limit));
+              }
+            }
+          }
+        }
+      }
+    } finally {
+      d1.close();
+    }
+  });
+
+  test("refuses a malformed cursor, one from another listing, and unknown list options", async () => {
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      await seedTiedBoards(d1);
+      const dir = createBoardDirectory(d1);
+      const listing = {
+        sort: "createdAt",
+        order: "desc",
+        status: "active",
+        prefix: "a",
+        limit: 1,
+      } as const;
+      const after = (await dir.list(listing)).next!;
+      // Only the page size may change between pages.
+      expect(
+        (await dir.list({ ...listing, after, limit: 5 })).boards.length,
+      ).toBeGreaterThan(1);
+
+      const encode = (value: unknown) =>
+        Buffer.from(JSON.stringify(value)).toString("base64url");
+      const scope = ["createdAt", "desc", "active", "a"];
+      for (const bad of [
+        { ...listing, after, sort: "updatedAt" as const },
+        { ...listing, after, order: "asc" as const },
+        { ...listing, after, status: "all" as const },
+        { ...listing, after, prefix: "a-" },
+        { limit: 1, after },
+        ...[
+          "a-0",
+          "%%%",
+          after.slice(0, -4),
+          encode(null),
+          encode({ length: 6 }),
+          encode([...scope, "t0"]),
+          encode([...scope, "t0", 1]),
+          encode([...scope, null, "a-0"]),
+          encode([...scope, "t0", "a-0", "x"]),
+        ].map((raw) => ({ ...listing, after: raw })),
+      ]) {
+        await expect(dir.list(bad)).rejects.toMatchObject({
+          status: 400,
+          code: "invalid_cursor",
+        });
+      }
+
+      for (const bad of [
+        { sort: "title" },
+        { sort: "toString" },
+        { order: "DESC" },
+        { status: "" },
+      ]) {
+        await expect(dir.list(bad as ListBoardsOptions)).rejects.toMatchObject({
+          status: 400,
+          code: "invalid_request",
+        });
+      }
     } finally {
       d1.close();
     }
@@ -337,6 +480,12 @@ describe("D1 BoardDirectory over drizzle-orm/d1", () => {
         const before = await dir.getBySlug("old");
         expect(before?.id).toBe("old-id");
         expect((await dir.list()).boards).toEqual([before!]);
+        if (applied === 0) {
+          await expect(dir.list({ status: "active" })).rejects.toMatchObject({
+            status: 503,
+            code: "directory_not_migrated",
+          });
+        }
 
         await applyDirectoryMigrations(d1);
         await applyDirectoryMigrations(d1);

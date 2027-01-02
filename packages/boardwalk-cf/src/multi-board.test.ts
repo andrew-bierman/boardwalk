@@ -393,6 +393,89 @@ describe("multi-board router (DO SQLite + thin D1 directory)", () => {
     }
   });
 
+  test("GET /boards pages by sort, order, and status, and the scheduled GC and the switcher still reach archived boards", async () => {
+    const d1 = new ShimD1Database(":memory:");
+    try {
+      await applyDirectoryMigrations(d1);
+      let nextId = 0;
+      const directory = createBoardDirectory(d1, {
+        now: () => "2026-12-20T00:00:00.000Z",
+        id: () => `id-${nextId++}`,
+      });
+      // More than one page of the GC loop, all created at the same instant.
+      for (let i = 0; i < 130; i += 1) {
+        await directory.create({ slug: `b-${String(i).padStart(3, "0")}` });
+      }
+      await d1
+        .prepare(
+          "UPDATE boards SET archived_at = 't' WHERE slug IN ('b-001', 'b-099', 'b-100', 'b-129')",
+        )
+        .run();
+
+      const { binding, transportFor } = createInProcessCluster();
+      const collected: string[] = [];
+      const worker = createBoardWorker({
+        transportFor,
+        adminFor: (name) => async () => {
+          collected.push(name);
+          return Response.json({ ok: true });
+        },
+      });
+      const env: BoardWorkerEnv = {
+        BOARD: binding,
+        BOARDS_DB: d1,
+        BOARD_TOKEN: "secret-token",
+        BOARD_URL: "https://boards.example",
+      };
+      const get = (path: string) =>
+        worker.fetch(
+          new Request(`https://boards.example${path}`, {
+            headers: { authorization: "Bearer secret-token" },
+          }),
+          env,
+        );
+      const list = async (query: string) =>
+        (await (await get(`/boards?${query}`)).json()) as {
+          boards: Array<{ slug: string }>;
+          next: string | null;
+        };
+
+      const query = "sort=createdAt&order=desc&status=archived&limit=3";
+      const first = await list(query);
+      expect(first.boards.map((b) => b.slug)).toEqual([
+        "b-129",
+        "b-100",
+        "b-099",
+      ]);
+      const second = await list(`${query}&after=${first.next}`);
+      expect(second.boards.map((b) => b.slug)).toEqual(["b-001"]);
+      expect(second.next).toBeNull();
+
+      for (const [bad, code] of [
+        [`limit=3&after=${first.next}`, "invalid_cursor"],
+        ["after=b-001", "invalid_cursor"],
+        ["sort=title", "invalid_request"],
+        ["order=up", "invalid_request"],
+        ["status=deleted", "invalid_request"],
+      ]) {
+        const response = await get(`/boards?${bad}`);
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({ error: { code } });
+      }
+
+      expect(await (await get("/inspect")).text()).toContain(
+        "/boards/b-001/inspect",
+      );
+
+      await worker.scheduled({ cron: "0 3 * * *" }, env);
+      expect(collected.sort()).toEqual(
+        ["general", ...Array.from({ length: 130 }, (_, i) => `id-${i}`)].sort(),
+      );
+    } finally {
+      d1.close();
+    }
+  });
+
   test("creates, lists, updates, isolates, and deletes multiple boards via D1 directory", async () => {
     const d1 = new ShimD1Database(":memory:");
     try {
