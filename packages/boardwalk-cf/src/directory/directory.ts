@@ -15,7 +15,7 @@ import {
 import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
 import { decodeBase64url, encodeBase64url } from "../model/cursors.ts";
 import { sha256Hex } from "../storage/blob.ts";
-import { d1ErrorText, directoryError } from "./errors.ts";
+import { d1ErrorText, directoryBusy, directoryError } from "./errors.ts";
 import {
   boards,
   DIRECTORY_LIFECYCLE_MIGRATION_SQL,
@@ -67,8 +67,13 @@ export interface CreateBoardInput {
 }
 
 export interface UpdateBoardInput {
+  /** Renames the board. Its id stays, and with it the board's data and files. */
+  slug?: string;
   title?: string;
+  /** Replaces the metadata. */
   metadata?: Record<string, unknown>;
+  /** Merges into the metadata as RFC 7396 says: null removes a key. Not together with `metadata`. */
+  metadataPatch?: Record<string, unknown>;
 }
 
 /** The field a listing is ordered by. Boards equal in it are ordered by slug. */
@@ -138,6 +143,8 @@ const UNSAFE_METADATA_KEYS: ReadonlySet<string> = new Set([
   "constructor",
   "prototype",
 ]);
+/** How often a merge starts over because another write changed the metadata under it. */
+const MERGE_ATTEMPTS = 10;
 const LIST_LIMIT_DEFAULT = 100;
 const LIST_LIMIT_MAX = 500;
 const encoder = new TextEncoder();
@@ -158,7 +165,7 @@ export function validateBoardSlug(raw: unknown): string {
   return raw;
 }
 
-/** Only creation refuses a reserved slug, so a board that already has one keeps working. */
+/** Only creating and renaming refuse a reserved slug, so a board that already has one keeps working. */
 function validateNewBoardSlug(raw: unknown): string {
   const slug = validateBoardSlug(raw);
   if (RESERVED_SLUGS.has(slug)) {
@@ -231,8 +238,8 @@ function checkMetadataTree(value: unknown, depth: number): void {
   for (const child of Object.values(value)) checkMetadataTree(child, depth + 1);
 }
 
-function validateMetadata(raw: unknown): Record<string, unknown> {
-  if (raw === undefined) return {};
+/** The JSON text of a metadata object, or of a patch to one. */
+function serializeMetadata(raw: unknown): string {
   if (!isPlainRecord(raw)) {
     throw new HttpError(
       400,
@@ -240,9 +247,8 @@ function validateMetadata(raw: unknown): Record<string, unknown> {
       "board metadata must be a JSON object",
     );
   }
-  let serialized: string;
   try {
-    serialized = JSON.stringify(raw);
+    return JSON.stringify(raw);
   } catch (error) {
     // Nesting deep enough to overflow the stack.
     if (error instanceof RangeError) throw metadataTooDeep();
@@ -252,6 +258,11 @@ function validateMetadata(raw: unknown): Record<string, unknown> {
       "board metadata must be JSON-serializable",
     );
   }
+}
+
+function validateMetadata(raw: unknown): Record<string, unknown> {
+  if (raw === undefined) return {};
+  const serialized = serializeMetadata(raw);
   if (encoder.encode(serialized).length > METADATA_MAX_BYTES) {
     throw new HttpError(
       400,
@@ -262,6 +273,22 @@ function validateMetadata(raw: unknown): Record<string, unknown> {
   const metadata = JSON.parse(serialized) as Record<string, unknown>;
   checkMetadataTree(metadata, 1);
   return metadata;
+}
+
+/**
+ * Applies an RFC 7396 merge patch. The result is built from entries, never by assignment,
+ * so a `__proto__` key stays an ordinary key for validation to find.
+ */
+function mergePatch(target: unknown, patch: unknown, depth = 1): unknown {
+  if (!isPlainRecord(patch)) return patch;
+  // Each object in a patch puts one at the same level of the result.
+  if (depth > METADATA_MAX_DEPTH) throw metadataTooDeep();
+  const merged = new Map(isPlainRecord(target) ? Object.entries(target) : []);
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === null) merged.delete(key);
+    else merged.set(key, mergePatch(merged.get(key), value, depth + 1));
+  }
+  return Object.fromEntries(merged);
 }
 
 function validateIdempotencyKey(raw: unknown): string | undefined {
@@ -372,6 +399,18 @@ function isUniqueConstraintError(text: string): boolean {
   );
 }
 
+function isSlugTakenError(text: string): boolean {
+  return isUniqueConstraintError(text) && text.includes("boards.slug");
+}
+
+function slugTaken(slug: string): HttpError {
+  return new HttpError(
+    409,
+    "board_exists",
+    `a board with slug "${slug}" already exists`,
+  );
+}
+
 /** Runs a directory query, turning a D1 failure into its typed protocol error. */
 async function typed<T>(query: Promise<T>): Promise<T> {
   try {
@@ -394,6 +433,18 @@ const ENTRY_COLUMNS = {
   updatedAt: boards.updatedAt,
 };
 
+/** Stored metadata as an object, empty when what is stored is not one. */
+function normalizeMetadata(stored: unknown): Record<string, unknown> {
+  if (isPlainRecord(stored)) return stored;
+  if (typeof stored !== "string") return {};
+  try {
+    const parsed = JSON.parse(stored) as unknown;
+    return isPlainRecord(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
 function normalizeEntry(row: {
   id: string;
   slug: string;
@@ -402,22 +453,11 @@ function normalizeEntry(row: {
   createdAt: string;
   updatedAt: string;
 }): BoardDirectoryEntry {
-  let metadata: Record<string, unknown> = {};
-  if (isPlainRecord(row.metadata)) {
-    metadata = row.metadata;
-  } else if (typeof row.metadata === "string") {
-    try {
-      const parsed = JSON.parse(row.metadata) as unknown;
-      if (isPlainRecord(parsed)) metadata = parsed;
-    } catch {
-      metadata = {};
-    }
-  }
   return {
     id: row.id,
     slug: row.slug,
     title: row.title,
-    metadata,
+    metadata: normalizeMetadata(row.metadata),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -474,21 +514,75 @@ export function createBoardDirectory(
   const now = options.now ?? (() => new Date().toISOString());
   const nextId = options.id ?? (() => crypto.randomUUID());
 
-  const patchFrom = (
+  /** Changes the one row `row` selects; `name` is what a 404 calls it. */
+  const change = async (
+    row: SQL,
+    name: string,
     input: UpdateBoardInput,
-  ): Partial<{
-    title: string;
-    metadata: Record<string, unknown>;
-    updatedAt: string;
-  }> => ({
-    updatedAt: now(),
-    ...(input.title !== undefined
-      ? { title: validateTitle(input.title, "") }
-      : {}),
-    ...(input.metadata !== undefined
-      ? { metadata: validateMetadata(input.metadata) }
-      : {}),
-  });
+  ): Promise<BoardDirectoryEntry> => {
+    const { slug, title, metadata, metadataPatch } = input;
+    if (metadata !== undefined && metadataPatch !== undefined) {
+      throw new HttpError(
+        400,
+        "invalid_request",
+        "send either metadata or metadataPatch, not both",
+      );
+    }
+    const values = {
+      updatedAt: now(),
+      ...(slug !== undefined ? { slug: validateNewBoardSlug(slug) } : {}),
+      ...(title !== undefined ? { title: validateTitle(title, "") } : {}),
+      ...(metadata !== undefined
+        ? { metadata: validateMetadata(metadata) }
+        : {}),
+    };
+    const write = async (
+      where: SQL | undefined,
+      set: typeof values,
+    ): Promise<BoardDirectoryEntry | undefined> => {
+      try {
+        const updated = await db
+          .update(boards)
+          .set(set)
+          .where(where)
+          .returning(ENTRY_COLUMNS)
+          .get();
+        return updated && normalizeEntry(updated);
+      } catch (error) {
+        if (slug !== undefined && isSlugTakenError(d1ErrorText(error))) {
+          throw slugTaken(slug);
+        }
+        throw directoryError(error);
+      }
+    };
+    const notFound = (): HttpError =>
+      new HttpError(404, "board_not_found", `board not found: ${name}`);
+
+    if (metadataPatch === undefined) {
+      const updated = await write(row, values);
+      if (updated === undefined) throw notFound();
+      return updated;
+    }
+    const patch: unknown = JSON.parse(serializeMetadata(metadataPatch));
+    for (let attempt = 0; attempt < MERGE_ATTEMPTS; attempt += 1) {
+      const current = await typed(
+        db
+          .select({ metadata: sql<string>`${boards.metadata}` })
+          .from(boards)
+          .where(row)
+          .get(),
+      );
+      if (current === undefined) throw notFound();
+      const merged = mergePatch(normalizeMetadata(current.metadata), patch);
+      // Written only over the text it was merged from, so no concurrent change is lost.
+      const updated = await write(
+        and(row, sql`${boards.metadata} = ${current.metadata}`),
+        { ...values, metadata: validateMetadata(merged) },
+      );
+      if (updated !== undefined) return updated;
+    }
+    throw directoryBusy();
+  };
 
   return {
     async list(listOptions: ListBoardsOptions = {}): Promise<ListBoardsResult> {
@@ -609,14 +703,8 @@ export function createBoardDirectory(
               "this idempotency key already created a board from a different payload",
             );
           }
-          if (text.includes("boards.slug")) {
-            throw new HttpError(
-              409,
-              "board_exists",
-              `a board with slug "${slug}" already exists`,
-            );
-          }
         }
+        if (isSlugTakenError(text)) throw slugTaken(slug);
         throw directoryError(error);
       }
       return entry;
@@ -627,40 +715,14 @@ export function createBoardDirectory(
       input: UpdateBoardInput,
     ): Promise<BoardDirectoryEntry> {
       const validSlug = validateBoardSlug(slug);
-      const updated = await typed(
-        db
-          .update(boards)
-          .set(patchFrom(input))
-          .where(eq(boards.slug, validSlug))
-          .returning(ENTRY_COLUMNS)
-          .get(),
-      );
-      if (updated === undefined) {
-        throw new HttpError(
-          404,
-          "board_not_found",
-          `board not found: ${validSlug}`,
-        );
-      }
-      return normalizeEntry(updated);
+      return change(eq(boards.slug, validSlug), validSlug, input);
     },
 
     async updateById(
       id: string,
       input: UpdateBoardInput,
     ): Promise<BoardDirectoryEntry> {
-      const updated = await typed(
-        db
-          .update(boards)
-          .set(patchFrom(input))
-          .where(eq(boards.id, id))
-          .returning(ENTRY_COLUMNS)
-          .get(),
-      );
-      if (updated === undefined) {
-        throw new HttpError(404, "board_not_found", `board not found: ${id}`);
-      }
-      return normalizeEntry(updated);
+      return change(eq(boards.id, id), id, input);
     },
 
     async delete(

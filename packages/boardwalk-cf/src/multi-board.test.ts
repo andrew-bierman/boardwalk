@@ -866,6 +866,7 @@ describe("multi-board router (DO SQLite + thin D1 directory)", () => {
       const refusals: Array<[string, string, unknown]> = [
         ["/boards", "GET", undefined],
         ["/boards", "POST", { slug: "sneaky", title: "Sneaky" }],
+        ["/boards/alpha/admin/entry", "GET", undefined],
         ["/boards/alpha", "PATCH", { title: "Defaced" }],
         ["/boards/alpha", "DELETE", undefined],
       ];
@@ -931,6 +932,180 @@ describe("multi-board router (DO SQLite + thin D1 directory)", () => {
       expect(
         (await call("/boards/alpha/messages", "GET", operator)).status,
       ).toBe(404);
+    } finally {
+      d1.close();
+      cluster.closeAll();
+    }
+  });
+
+  test("reads, merge-patches, and renames an entry, and the renamed board keeps its messages and files", async () => {
+    const d1 = new ShimD1Database(":memory:");
+    const cluster = createStorageCluster();
+    try {
+      await applyDirectoryMigrations(d1);
+      const worker = createBoardWorker({
+        transportFor: cluster.transportFor,
+        blobsFor: cluster.blobsFor,
+      });
+      const env: BoardWorkerEnv = {
+        BOARD: cluster.binding,
+        BOARDS_DB: d1,
+        BOARD_TOKEN: "multi-secret",
+        BOARD_URL: "https://boards.example",
+      };
+      const fetchBoard = (
+        method: string,
+        path: string,
+        body?: string,
+        headers: Record<string, string> = {},
+      ): Promise<Response> =>
+        worker.fetch(
+          new Request(`https://boards.example${path}`, {
+            method,
+            headers: {
+              authorization: "Bearer multi-secret",
+              "content-type": "application/json",
+              ...headers,
+            },
+            ...(body !== undefined ? { body } : {}),
+          }),
+          env,
+        );
+      const call = async (...args: Parameters<typeof fetchBoard>) => {
+        const response = await fetchBoard(...args);
+        return { status: response.status, body: await response.json() };
+      };
+      const merge = (body: unknown) =>
+        call("PATCH", "/boards/alpha", JSON.stringify(body), {
+          "content-type": "Application/Merge-Patch+JSON; charset=utf-8",
+        });
+
+      const created = (await call(
+        "POST",
+        "/boards",
+        '{"slug":"alpha","title":"Alpha","metadata":{"tier":"core","seats":5}}',
+      )) as { status: number; body: { board: { id: string } } };
+      expect(created.status).toBe(201);
+      await call("POST", "/boards", '{"slug":"beta"}');
+
+      // The entry has its own path, so the board root still answers discovery to everyone.
+      expect(await call("GET", "/boards/alpha/admin/entry")).toEqual({
+        status: 200,
+        body: created.body,
+      });
+      expect(
+        (await fetchBoard("HEAD", "/boards/alpha/admin/entry")).status,
+      ).toBe(200);
+      const post = await fetchBoard("POST", "/boards/alpha/admin/entry", "{}");
+      expect([post.status, post.headers.get("allow")]).toEqual([
+        405,
+        "GET, HEAD",
+      ]);
+      expect(await call("GET", "/boards/nope/admin/entry")).toMatchObject({
+        status: 404,
+        body: { error: { code: "board_not_found" } },
+      });
+      const anonymous = { authorization: "" };
+      expect(
+        (
+          await fetchBoard(
+            "GET",
+            "/boards/alpha/admin/entry",
+            undefined,
+            anonymous,
+          )
+        ).status,
+      ).toBe(401);
+      const discovery = await call(
+        "GET",
+        "/boards/alpha",
+        undefined,
+        anonymous,
+      );
+      expect(discovery).toMatchObject({
+        status: 200,
+        body: { url: "https://boards.example/boards/alpha" },
+      });
+      expect(discovery.body).not.toHaveProperty("board.metadata");
+      expect(await call("GET", "/boards/alpha")).toEqual(discovery);
+
+      // A merge patch merges, and plain JSON replaces.
+      expect(
+        await merge({ title: "Core", metadata: { seats: null, region: "eu" } }),
+      ).toMatchObject({ status: 200, body: { board: { title: "Core" } } });
+      const metadata = async () =>
+        (
+          (await call("GET", "/boards/alpha/admin/entry")).body as {
+            board: { metadata: unknown };
+          }
+        ).board.metadata;
+      expect(await metadata()).toEqual({ tier: "core", region: "eu" });
+      expect((await merge({ metadata: null })).status).toBe(200);
+      expect(await metadata()).toEqual({});
+      for (const refused of [
+        await merge({ title: null }),
+        await merge({ metadata: [1] }),
+        await call("PATCH", "/boards/alpha", '{"metadata":null}'),
+      ]) {
+        expect(refused).toMatchObject({
+          status: 400,
+          body: { error: { code: "invalid_board" } },
+        });
+      }
+      await merge({ metadata: { tier: "core" } });
+      await call("PATCH", "/boards/alpha", '{"metadata":{"v":2}}');
+      expect(await metadata()).toEqual({ v: 2 });
+
+      // Give the board a message and a stored file, then rename it.
+      expect(
+        (
+          await call(
+            "POST",
+            "/boards/alpha/messages",
+            '{"channel":"general","text":"keep me"}',
+          )
+        ).status,
+      ).toBe(201);
+      const uploaded = (await call(
+        "POST",
+        "/boards/alpha/attachments?name=keep.txt",
+        "keep this file",
+        { "content-type": "text/plain" },
+      )) as { status: number; body: { attachment: { id: string } } };
+      expect(uploaded.status).toBe(201);
+      const filePath = `/attachments/${uploaded.body.attachment.id}`;
+
+      expect(
+        await call("PATCH", "/boards/alpha", '{"slug":"beta"}'),
+      ).toMatchObject({
+        status: 409,
+        body: { error: { code: "board_exists" } },
+      });
+      expect(
+        await call("PATCH", "/boards/alpha", '{"slug":"gamma"}'),
+      ).toMatchObject({
+        status: 200,
+        body: {
+          board: {
+            id: created.body.board.id,
+            slug: "gamma",
+            url: "https://boards.example/boards/gamma",
+          },
+        },
+      });
+
+      for (const path of ["", "/me", "/admin/entry", filePath]) {
+        expect((await call("GET", `/boards/alpha${path}`)).status).toBe(404);
+      }
+      expect(
+        await call("GET", "/boards/gamma/messages?channel=general"),
+      ).toMatchObject({
+        status: 200,
+        body: { messages: [{ text: "keep me" }] },
+      });
+      const download = await fetchBoard("GET", `/boards/gamma${filePath}`);
+      expect(download.status).toBe(200);
+      expect(await download.text()).toBe("keep this file");
     } finally {
       d1.close();
       cluster.closeAll();

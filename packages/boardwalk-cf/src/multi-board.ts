@@ -98,6 +98,8 @@ export interface MultiBoardHandlerOptions {
 
 const DEFAULT_BOARD_NAME = "general";
 const BOARDS_ITEM_ROUTE = /^\/boards\/([^/]+)(\/.*)?$/;
+/** Under `/admin`, which is already the Worker's: `GET /boards/:slug` is Board's own discovery. */
+const DIRECTORY_ENTRY_ROUTE = /^\/admin\/entry\/?$/;
 const DIRECT_UPLOAD_ROUTE = /^\/uploads\/([A-Za-z0-9_][A-Za-z0-9_-]{0,127})$/;
 /** The principal the layered authenticator returns for a verified `BOARD_TOKEN` bearer. */
 const OPERATOR_PRINCIPAL_ID = "vercel:user:operator";
@@ -306,6 +308,29 @@ function withBoardUrl(
   };
 }
 
+function isMergePatch(request: Request): boolean {
+  const type = request.headers.get("content-type")?.split(";")[0];
+  return type?.trim().toLowerCase() === "application/merge-patch+json";
+}
+
+/** What a PATCH body asks for. A merge patch merges the metadata; any other body replaces it. */
+function boardUpdateFrom(
+  body: Record<string, unknown>,
+  merge: boolean,
+): UpdateBoardInput {
+  const metadata = body.metadata as UpdateBoardInput["metadata"] | null;
+  return {
+    slug: body.slug as UpdateBoardInput["slug"],
+    title: body.title as UpdateBoardInput["title"],
+    // A merge patch's null removes the metadata, and a board without any has {}.
+    ...(!merge
+      ? { metadata: metadata as UpdateBoardInput["metadata"] }
+      : metadata === null
+        ? { metadata: {} }
+        : { metadataPatch: metadata }),
+  };
+}
+
 async function readJsonBody(
   request: Request,
 ): Promise<Record<string, unknown>> {
@@ -358,7 +383,8 @@ async function readJsonBody(
  * - Single-board backwards compatibility at `/` and all top-level Board routes
  *   (routed to `BOARD_NAME` or `"general"`, requiring no D1 binding).
  * - Thin D1 board directory management at `/boards` (`GET`, `POST`) and
- *   `/boards/:slug` (`PATCH`, `DELETE`) backed by `drizzle-orm/d1`.
+ *   `/boards/:slug` (`PATCH`, `DELETE`), with single entries read at
+ *   `/boards/:slug/admin/entry` (`GET`), backed by `drizzle-orm/d1`.
  * - Isolated per-board Durable Object routing at `/boards/:slug` and
  *   `/boards/:slug/*` backed by `cf(env.BOARD, { name: entry.id })`.
  * - Fail-closed layered authentication (`BOARD_TOKEN` bearer + optional
@@ -1027,11 +1053,13 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
         const rest = boardMatch[2] ?? "";
         const isRootOfBoard = rest === "" || rest === "/";
 
-        // PATCH /boards/:slug and DELETE /boards/:slug manage the D1 directory entry,
-        // and need `manage` on the board they retitle or destroy.
+        // PATCH /boards/:slug, DELETE /boards/:slug, and GET /boards/:slug/admin/entry
+        // manage the D1 directory entry, and need `manage` on the board it names.
+        const isEntryRoute = DIRECTORY_ENTRY_ROUTE.test(rest);
         if (
-          isRootOfBoard &&
-          (request.method === "PATCH" || request.method === "DELETE")
+          isEntryRoute ||
+          (isRootOfBoard &&
+            (request.method === "PATCH" || request.method === "DELETE"))
         ) {
           const guarded = await requireGuardedAuth();
           if (!guarded.ok) return guarded.response;
@@ -1056,13 +1084,30 @@ export function createBoardWorker(options: MultiBoardHandlerOptions = {}): {
               `${baseUrl}/boards/${entry.slug}`,
             );
             if (directoryDenied !== null) return directoryDenied;
+            if (isEntryRoute) {
+              if (request.method !== "GET" && request.method !== "HEAD") {
+                return Response.json(
+                  {
+                    error: {
+                      code: "method_not_allowed",
+                      message: `method ${request.method} not allowed on /admin/entry`,
+                    },
+                  },
+                  { status: 405, headers: { allow: "GET, HEAD" } },
+                );
+              }
+              return Response.json(
+                { board: withBoardUrl(entry, baseUrl) },
+                { headers: ADMIN_SECURITY_HEADERS },
+              );
+            }
             if (request.method === "PATCH") {
               const body = await readJsonBody(request);
               // By id: the slug may name another board since the check above.
-              const updated = await directory.updateById(entry.id, {
-                title: body.title as UpdateBoardInput["title"],
-                metadata: body.metadata as UpdateBoardInput["metadata"],
-              });
+              const updated = await directory.updateById(
+                entry.id,
+                boardUpdateFrom(body, isMergePatch(request)),
+              );
               return Response.json({ board: withBoardUrl(updated, baseUrl) });
             }
             // Order matters. The stored files go first: sweeping them is idempotent
