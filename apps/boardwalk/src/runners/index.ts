@@ -30,6 +30,7 @@ export type {
   CloudflareSandboxExecResult,
   CloudflareSandboxInstance,
   CloudflareSandboxNamespace,
+  CloudflareSandboxReadFileResult,
   CloudflareSandboxRunnerOptions,
 } from "./sandbox.ts";
 export {
